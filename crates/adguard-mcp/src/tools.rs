@@ -1,0 +1,607 @@
+use std::net::IpAddr;
+use std::sync::{Arc, OnceLock};
+
+use async_trait::async_trait;
+use mcp_core::error::McpError;
+use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
+use mcp_core::validate::validate_no_control_chars;
+use regex::Regex;
+use reqwest::Method;
+use serde_json::{json, Value};
+
+use crate::client::AdGuardClient;
+
+fn re_domain() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^(\*\.)?[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+            .expect("domain regex")
+    })
+}
+
+pub fn validate_rewrite_domain(raw: &str) -> Result<String, McpError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(McpError::Validation(
+            "domain must be 1..=253 characters".to_string(),
+        ));
+    }
+    if !re_domain().is_match(trimmed) {
+        return Err(McpError::Validation(
+            "domain must be a valid DNS hostname or wildcard (*.example.com)".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_rewrite_answer(raw: &str) -> Result<String, McpError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(McpError::Validation(
+            "answer must be 1..=253 characters".to_string(),
+        ));
+    }
+    if trimmed == "A" || trimmed == "AAAA" || trimmed.parse::<IpAddr>().is_ok() {
+        return Ok(trimmed.to_string());
+    }
+    if re_domain().is_match(trimmed) && !trimmed.starts_with("*.") {
+        return Ok(trimmed.to_string());
+    }
+    Err(McpError::Validation(
+        "answer must be an IPv4/IPv6 address, valid hostname, 'A', or 'AAAA'".to_string(),
+    ))
+}
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, McpError> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| McpError::Validation(format!("Missing required string '{key}'")))
+}
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, McpError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(McpError::Validation(format!("'{key}' must be a string"))),
+    }
+}
+
+fn opt_i64(args: &Value, key: &str) -> Result<Option<i64>, McpError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| McpError::Validation(format!("'{key}' must be an integer"))),
+    }
+}
+
+fn req_bool(args: &Value, key: &str) -> Result<bool, McpError> {
+    args.get(key)
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| McpError::Validation(format!("Missing required boolean '{key}'")))
+}
+
+// 1. get_status
+struct GetStatusTool(Arc<AdGuardClient>);
+
+#[async_trait]
+impl ToolHandler for GetStatusTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "get_status".to_string(),
+            description:
+                "Fetch AdGuard Home service status, version, DNS addresses, and protection state."
+                    .to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, _args: Value) -> Result<Value, McpError> {
+        self.0
+            .request(Method::GET, "/control/status", &[], None)
+            .await
+    }
+}
+
+// 2. get_stats
+struct GetStatsTool(Arc<AdGuardClient>);
+
+#[async_trait]
+impl ToolHandler for GetStatsTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "get_stats".to_string(),
+            description: "Fetch AdGuard Home DNS statistics (queries, blocked ratio, top domains, avg processing time)."
+                .to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, _args: Value) -> Result<Value, McpError> {
+        self.0
+            .request(Method::GET, "/control/stats", &[], None)
+            .await
+    }
+}
+
+// 3. get_query_log
+struct GetQueryLogTool(Arc<AdGuardClient>);
+
+#[async_trait]
+impl ToolHandler for GetQueryLogTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "get_query_log".to_string(),
+            description: "Query recent AdGuard Home DNS query log entries with optional search/status filter."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "search": { "type": "string" },
+                    "response_status": { "type": "string", "enum": ["all", "filtered", "blocked", "blocked_safebrowsing", "blocked_parental", "whitelisted", "rewritten", "safe_search", "processed"] },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 },
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 100000, "default": 0 }
+                }
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let mut query = Vec::new();
+        if let Some(s) = opt_str(&args, "search")? {
+            let clean = validate_no_control_chars(s.trim(), "search", 128)?;
+            if !clean.is_empty() {
+                query.push(("search".to_string(), clean));
+            }
+        }
+        if let Some(rs) = opt_str(&args, "response_status")? {
+            const ALLOWED: &[&str] = &[
+                "all",
+                "filtered",
+                "blocked",
+                "blocked_safebrowsing",
+                "blocked_parental",
+                "whitelisted",
+                "rewritten",
+                "safe_search",
+                "processed",
+            ];
+            if !ALLOWED.contains(&rs) {
+                return Err(McpError::Validation(
+                    "Invalid response_status value".to_string(),
+                ));
+            }
+            query.push(("response_status".to_string(), rs.to_string()));
+        }
+        let limit = opt_i64(&args, "limit")?.unwrap_or(50);
+        if !(1..=500).contains(&limit) {
+            return Err(McpError::Validation("limit must be 1..=500".to_string()));
+        }
+        let offset = opt_i64(&args, "offset")?.unwrap_or(0);
+        if !(0..=100_000).contains(&offset) {
+            return Err(McpError::Validation(
+                "offset must be 0..=100000".to_string(),
+            ));
+        }
+        query.push(("limit".to_string(), limit.to_string()));
+        query.push(("offset".to_string(), offset.to_string()));
+
+        self.0
+            .request(Method::GET, "/control/querylog", &query, None)
+            .await
+    }
+}
+
+// 4. get_filtering_status
+struct GetFilteringStatusTool(Arc<AdGuardClient>);
+
+#[async_trait]
+impl ToolHandler for GetFilteringStatusTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "get_filtering_status".to_string(),
+            description:
+                "Fetch AdGuard Home filtering configuration, blocklists, and custom user rules."
+                    .to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, _args: Value) -> Result<Value, McpError> {
+        self.0
+            .request(Method::GET, "/control/filtering/status", &[], None)
+            .await
+    }
+}
+
+// 5. list_rewrites
+struct ListRewritesTool(Arc<AdGuardClient>);
+
+#[async_trait]
+impl ToolHandler for ListRewritesTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "list_rewrites".to_string(),
+            description: "List all configured AdGuard Home DNS rewrite rules.".to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, _args: Value) -> Result<Value, McpError> {
+        self.0
+            .request(Method::GET, "/control/rewrite/list", &[], None)
+            .await
+    }
+}
+
+// 6. get_blocked_services
+struct GetBlockedServicesTool(Arc<AdGuardClient>);
+
+#[async_trait]
+impl ToolHandler for GetBlockedServicesTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "get_blocked_services".to_string(),
+            description: "Fetch the list of currently blocked services in AdGuard Home."
+                .to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, _args: Value) -> Result<Value, McpError> {
+        self.0
+            .request(Method::GET, "/control/blocked_services/get", &[], None)
+            .await
+    }
+}
+
+// 7. add_rewrite (write, control)
+struct AddRewriteTool(Arc<AdGuardClient>);
+
+#[async_trait]
+impl ToolHandler for AddRewriteTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "add_rewrite".to_string(),
+            description:
+                "Add a validated DNS rewrite rule (domain -> IP/hostname) in AdGuard Home."
+                    .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "domain": { "type": "string" },
+                    "answer": { "type": "string" }
+                },
+                "required": ["domain", "answer"]
+            }),
+            annotations: ToolAnnotations::control(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let domain = validate_rewrite_domain(req_str(&args, "domain")?)?;
+        let answer = validate_rewrite_answer(req_str(&args, "answer")?)?;
+        let payload = json!({ "domain": domain, "answer": answer });
+        let res = self
+            .0
+            .request(Method::POST, "/control/rewrite/add", &[], Some(&payload))
+            .await;
+
+        match res {
+            Ok(data) => {
+                self.0
+                    .audit()
+                    .log("add_rewrite", &domain, "post_rewrite_add", "ok", &payload);
+                Ok(data)
+            }
+            Err(e) => {
+                self.0.audit().log(
+                    "add_rewrite",
+                    &domain,
+                    "post_rewrite_add",
+                    "error",
+                    &json!({ "error": e.to_string() }),
+                );
+                Err(e)
+            }
+        }
+    }
+}
+
+// 8. delete_rewrite (write, destructive)
+struct DeleteRewriteTool(Arc<AdGuardClient>);
+
+#[async_trait]
+impl ToolHandler for DeleteRewriteTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "delete_rewrite".to_string(),
+            description: "Delete an existing DNS rewrite rule from AdGuard Home.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "domain": { "type": "string" },
+                    "answer": { "type": "string" }
+                },
+                "required": ["domain", "answer"]
+            }),
+            annotations: ToolAnnotations::destructive(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let domain = validate_rewrite_domain(req_str(&args, "domain")?)?;
+        let answer = validate_rewrite_answer(req_str(&args, "answer")?)?;
+        let payload = json!({ "domain": domain, "answer": answer });
+        let res = self
+            .0
+            .request(Method::POST, "/control/rewrite/delete", &[], Some(&payload))
+            .await;
+
+        match res {
+            Ok(data) => {
+                self.0.audit().log(
+                    "delete_rewrite",
+                    &domain,
+                    "post_rewrite_delete",
+                    "ok",
+                    &payload,
+                );
+                Ok(data)
+            }
+            Err(e) => {
+                self.0.audit().log(
+                    "delete_rewrite",
+                    &domain,
+                    "post_rewrite_delete",
+                    "error",
+                    &json!({ "error": e.to_string() }),
+                );
+                Err(e)
+            }
+        }
+    }
+}
+
+// 9. toggle_protection (write, idempotent)
+struct ToggleProtectionTool(Arc<AdGuardClient>);
+
+#[async_trait]
+impl ToolHandler for ToggleProtectionTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "toggle_protection".to_string(),
+            description: "Enable or disable AdGuard Home global DNS protection (optional pause duration in ms)."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "enabled": { "type": "boolean" },
+                    "duration_ms": { "type": "integer", "minimum": 0, "maximum": 86400000 }
+                },
+                "required": ["enabled"]
+            }),
+            annotations: ToolAnnotations::write_idempotent(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let enabled = req_bool(&args, "enabled")?;
+        let duration_ms = opt_i64(&args, "duration_ms")?.unwrap_or(0);
+        if !(0..=86_400_000).contains(&duration_ms) {
+            return Err(McpError::Validation(
+                "duration_ms must be 0..=86400000".to_string(),
+            ));
+        }
+        let payload = if enabled {
+            json!({ "enabled": true })
+        } else if duration_ms > 0 {
+            json!({ "enabled": false, "duration": duration_ms })
+        } else {
+            json!({ "enabled": false })
+        };
+
+        let res = self
+            .0
+            .request(Method::POST, "/control/protection", &[], Some(&payload))
+            .await;
+
+        match res {
+            Ok(data) => {
+                self.0.audit().log(
+                    "toggle_protection",
+                    "global",
+                    "post_protection",
+                    "ok",
+                    &payload,
+                );
+                Ok(data)
+            }
+            Err(e) => {
+                self.0.audit().log(
+                    "toggle_protection",
+                    "global",
+                    "post_protection",
+                    "error",
+                    &json!({ "error": e.to_string() }),
+                );
+                Err(e)
+            }
+        }
+    }
+}
+
+// 10. toggle_filtering (write, idempotent)
+struct ToggleFilteringTool(Arc<AdGuardClient>);
+
+#[async_trait]
+impl ToolHandler for ToggleFilteringTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "toggle_filtering".to_string(),
+            description: "Enable or disable AdGuard Home DNS filtering and set filter update interval (hours)."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "enabled": { "type": "boolean" },
+                    "interval_hours": { "type": "integer", "minimum": 1, "maximum": 168, "default": 24 }
+                },
+                "required": ["enabled"]
+            }),
+            annotations: ToolAnnotations::write_idempotent(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let enabled = req_bool(&args, "enabled")?;
+        let interval = opt_i64(&args, "interval_hours")?.unwrap_or(24);
+        if !(1..=168).contains(&interval) {
+            return Err(McpError::Validation(
+                "interval_hours must be 1..=168".to_string(),
+            ));
+        }
+        let payload = json!({ "enabled": enabled, "interval": interval });
+        let res = self
+            .0
+            .request(
+                Method::POST,
+                "/control/filtering/config",
+                &[],
+                Some(&payload),
+            )
+            .await;
+
+        match res {
+            Ok(data) => {
+                self.0.audit().log(
+                    "toggle_filtering",
+                    "filtering",
+                    "post_filtering_config",
+                    "ok",
+                    &payload,
+                );
+                Ok(data)
+            }
+            Err(e) => {
+                self.0.audit().log(
+                    "toggle_filtering",
+                    "filtering",
+                    "post_filtering_config",
+                    "error",
+                    &json!({ "error": e.to_string() }),
+                );
+                Err(e)
+            }
+        }
+    }
+}
+
+// 11. add_custom_rule (write, control)
+struct AddCustomRuleTool(Arc<AdGuardClient>);
+
+#[async_trait]
+impl ToolHandler for AddCustomRuleTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "add_custom_rule".to_string(),
+            description:
+                "Append a single validated custom filtering rule to AdGuard Home user_rules."
+                    .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "rule": { "type": "string", "description": "AdGuard filtering rule, e.g. '||ads.example.com^'" }
+                },
+                "required": ["rule"]
+            }),
+            annotations: ToolAnnotations::control(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let rule = validate_no_control_chars(req_str(&args, "rule")?.trim(), "rule", 256)?;
+        if rule.is_empty() {
+            return Err(McpError::Validation("rule must not be empty".to_string()));
+        }
+
+        let status = self
+            .0
+            .request(Method::GET, "/control/filtering/status", &[], None)
+            .await?;
+        let mut rules: Vec<String> = status
+            .get("user_rules")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let already_present = rules.iter().any(|r| r == &rule);
+        if !already_present {
+            rules.push(rule.clone());
+        }
+
+        let payload = json!({ "rules": rules });
+        let res = self
+            .0
+            .request(
+                Method::POST,
+                "/control/filtering/set_rules",
+                &[],
+                Some(&payload),
+            )
+            .await;
+
+        match res {
+            Ok(_) => {
+                self.0.audit().log(
+                    "add_custom_rule",
+                    &rule,
+                    "post_set_rules",
+                    "ok",
+                    &json!({ "rule": rule, "already_present": already_present, "total_rules": rules.len() }),
+                );
+                Ok(json!({
+                    "ok": true,
+                    "rule": rule,
+                    "already_present": already_present,
+                    "total_rules": rules.len()
+                }))
+            }
+            Err(e) => {
+                self.0.audit().log(
+                    "add_custom_rule",
+                    &rule,
+                    "post_set_rules",
+                    "error",
+                    &json!({ "error": e.to_string() }),
+                );
+                Err(e)
+            }
+        }
+    }
+}
+
+pub fn register_all(registry: &mut ToolRegistry, client: Arc<AdGuardClient>) {
+    registry.register(GetStatusTool(Arc::clone(&client)));
+    registry.register(GetStatsTool(Arc::clone(&client)));
+    registry.register(GetQueryLogTool(Arc::clone(&client)));
+    registry.register(GetFilteringStatusTool(Arc::clone(&client)));
+    registry.register(ListRewritesTool(Arc::clone(&client)));
+    registry.register(GetBlockedServicesTool(Arc::clone(&client)));
+    registry.register(AddRewriteTool(Arc::clone(&client)));
+    registry.register(DeleteRewriteTool(Arc::clone(&client)));
+    registry.register(ToggleProtectionTool(Arc::clone(&client)));
+    registry.register(ToggleFilteringTool(Arc::clone(&client)));
+    registry.register(AddCustomRuleTool(client));
+}

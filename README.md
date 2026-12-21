@@ -4,14 +4,20 @@ Production-grade, defense-in-depth **Model Context Protocol (MCP)** Streamable H
 
 Dual-licensed under **MIT** and **Apache-2.0**.
 
-## Workspace Crates (Wave 1)
+## Workspace Crates
 
 | Crate | Default Port | Tools | Security Highlights |
 | --- | --- | --- | --- |
 | `mcp-core` | — | Shared library | Streamable HTTP JSON-RPC 2.0 (`/mcp`), `/healthz`, constant-time Bearer auth (`subtle`), DNS rebinding `Host` allowlist, custom `rustls` SHA-256 leaf cert pinning, structured JSON audit logger with secret redaction, strict input validators |
-| `proxmox-mcp` | `8769` | **20** (16 RO + 4 audited writes) | `PVEAPIToken` auth, SHA-256 TLS pinning, strict node/VMID/disk/UPID/snapshot validation, destructive rollback `confirm=true` guard |
 | `unifi-mcp` | `8765` | **25** (20 RO + 5 audited writes) | Local gateway `X-API-KEY` + SHA-256 TLS pinning, blocks `SYSTEM_DEFINED` firewall edits, protected-policy `confirm_protected=true` guard, uplink switch-port `confirm_uplink=true` guard |
 | `hetzner-mcp` | `8766` | **14** (strictly GET-only) | Compile-time and runtime GET-only HTTP client; no mutating methods exist |
+| `teslamate-mcp` | `8768` | **12** (strictly read-only SQL) | `sqlx` PostgreSQL pool enforcing `default_transaction_read_only=on` and `statement_timeout=5000ms`, 100% parameterized queries, zero raw SQL input |
+| `proxmox-mcp` | `8769` | **20** (16 RO + 4 audited writes) | `PVEAPIToken` auth, SHA-256 TLS pinning, strict node/VMID/disk/UPID/snapshot validation, destructive rollback `confirm=true` guard |
+| `paperless-mcp` | `8770` | **11** (8 RO + 3 audited writes) | Paperless-ngx token auth, strict pagination/ordering/color/ID validation, audited metadata & tag updates |
+| `adguard-mcp` | `8771` | **11** (6 RO + 5 audited writes) | AdGuard Home Basic auth, strict DNS rewrite domain/answer & custom rule validation, audited protection/filtering/rewrite mutations |
+| `immich-mcp` | `8772` | **10** (8 RO + 2 audited writes) | Immich `x-api-key` auth, strict UUID validation, smart/metadata search, audited album creation & asset assignment |
+| `metrics-mcp` | `8773` | **7** (strictly read-only) | Prometheus/VictoriaMetrics PromQL queries with timeout & 1000-point cap + Uptime Kuma `/metrics` exposition parser |
+| `nextcloud-mcp` | `8775` | **13** (9 RO + 4 audited writes) | Nextcloud WebDAV + OCS v2 API (`OCS-APIRequest: true`), strict WebDAV path normalization & traversal protection, `quick-xml` PROPFIND parser, audited MKCOL/share/MOVE |
 
 ## Security Model
 
@@ -32,11 +38,10 @@ cargo test --workspace
 
 # Run an individual server locally
 export MCP_BEARER_TOKEN="replace-with-strong-random-token"
-export PROXMOX_BASE_URL="https://192.0.2.10:8006"
-export PROXMOX_API_TOKEN_ID="mcp@pve!monitor"
-export PROXMOX_API_TOKEN_SECRET="replace-with-token-secret"
-export PROXMOX_TLS_FINGERPRINT="aa:bb:..." # optional 64-hex SHA-256 leaf digest
-cargo run --release --bin proxmox-mcp
+export NEXTCLOUD_BASE_URL="https://cloud.example.com"
+export NEXTCLOUD_USERNAME="mcp-service"
+export NEXTCLOUD_APP_PASSWORD="replace-with-app-password"
+cargo run --release --bin nextcloud-mcp
 ```
 
 See `docker-compose.example.yml` for hardened Docker Compose deployment templates.

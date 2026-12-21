@@ -49,6 +49,31 @@ services:
     mem_limit: 64m
     cpus: 0.5
 
+  teslamate-mcp:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        BIN_NAME: teslamate-mcp
+    container_name: teslamate-mcp
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8768:8768"
+    environment:
+      MCP_BIND_HOST: "0.0.0.0"
+      MCP_PORT: "8768"
+      MCP_BEARER_TOKEN: "${TESLAMATE_MCP_BEARER_TOKEN}"
+      MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,teslamate-mcp.example.com"
+      TESLAMATE_DATABASE_URL: "${TESLAMATE_DATABASE_URL}"
+      TESLAMATE_STATEMENT_TIMEOUT_MS: "5000"
+    mem_limit: 64m
+    cpus: 0.5
+
   proxmox-mcp:
     build:
       context: .
@@ -73,5 +98,133 @@ services:
       PROXMOX_API_TOKEN_ID: "${PROXMOX_API_TOKEN_ID}"
       PROXMOX_API_TOKEN_SECRET: "${PROXMOX_API_TOKEN_SECRET}"
       PROXMOX_TLS_FINGERPRINT: "${PROXMOX_TLS_FINGERPRINT}"
+    mem_limit: 64m
+    cpus: 0.5
+
+  paperless-mcp:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        BIN_NAME: paperless-mcp
+    container_name: paperless-mcp
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8770:8770"
+    environment:
+      MCP_BIND_HOST: "0.0.0.0"
+      MCP_PORT: "8770"
+      MCP_BEARER_TOKEN: "${PAPERLESS_MCP_BEARER_TOKEN}"
+      MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,paperless-mcp.example.com"
+      PAPERLESS_BASE_URL: "http://192.0.2.20:8000"
+      PAPERLESS_API_TOKEN: "${PAPERLESS_API_TOKEN}"
+    mem_limit: 64m
+    cpus: 0.5
+
+  adguard-mcp:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        BIN_NAME: adguard-mcp
+    container_name: adguard-mcp
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8771:8771"
+    environment:
+      MCP_BIND_HOST: "0.0.0.0"
+      MCP_PORT: "8771"
+      MCP_BEARER_TOKEN: "${ADGUARD_MCP_BEARER_TOKEN}"
+      MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,adguard-mcp.example.com"
+      ADGUARD_BASE_URL: "http://192.0.2.53:3000"
+      ADGUARD_USERNAME: "${ADGUARD_USERNAME}"
+      ADGUARD_PASSWORD: "${ADGUARD_PASSWORD}"
+    mem_limit: 64m
+    cpus: 0.5
+
+  immich-mcp:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        BIN_NAME: immich-mcp
+    container_name: immich-mcp
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8772:8772"
+    environment:
+      MCP_BIND_HOST: "0.0.0.0"
+      MCP_PORT: "8772"
+      MCP_BEARER_TOKEN: "${IMMICH_MCP_BEARER_TOKEN}"
+      MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,immich-mcp.example.com"
+      IMMICH_BASE_URL: "http://192.0.2.30:2283"
+      IMMICH_API_KEY: "${IMMICH_API_KEY}"
+    mem_limit: 64m
+    cpus: 0.5
+
+  metrics-mcp:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        BIN_NAME: metrics-mcp
+    container_name: metrics-mcp
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8773:8773"
+    environment:
+      MCP_BIND_HOST: "0.0.0.0"
+      MCP_PORT: "8773"
+      MCP_BEARER_TOKEN: "${METRICS_MCP_BEARER_TOKEN}"
+      MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,metrics-mcp.example.com"
+      PROMETHEUS_BASE_URL: "http://192.0.2.40:9090"
+      UPTIME_KUMA_METRICS_URL: "http://192.0.2.41:3001/metrics"
+      UPTIME_KUMA_API_KEY: "${UPTIME_KUMA_API_KEY}"
+    mem_limit: 64m
+    cpus: 0.5
+
+  nextcloud-mcp:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        BIN_NAME: nextcloud-mcp
+    container_name: nextcloud-mcp
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8775:8775"
+    environment:
+      MCP_BIND_HOST: "0.0.0.0"
+      MCP_PORT: "8775"
+      MCP_BEARER_TOKEN: "${NEXTCLOUD_MCP_BEARER_TOKEN}"
+      MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,nextcloud-mcp.example.com"
+      NEXTCLOUD_BASE_URL: "https://cloud.example.com"
+      NEXTCLOUD_USERNAME: "${NEXTCLOUD_USERNAME}"
+      NEXTCLOUD_APP_PASSWORD: "${NEXTCLOUD_APP_PASSWORD}"
     mem_limit: 64m
     cpus: 0.5
