@@ -46,6 +46,8 @@ jobs:
           - proxmox-mcp
           - unifi-mcp
           - hetzner-mcp
+          - evcc-mcp
+          - home-assistant-mcp
           - nextcloud-mcp
           - teslamate-mcp
           - paperless-mcp

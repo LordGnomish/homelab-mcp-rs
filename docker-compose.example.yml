@@ -49,31 +49,6 @@ services:
     mem_limit: 64m
     cpus: 0.5
 
-  teslamate-mcp:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile
-      args:
-        BIN_NAME: teslamate-mcp
-    container_name: teslamate-mcp
-    restart: unless-stopped
-    read_only: true
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    ports:
-      - "127.0.0.1:8768:8768"
-    environment:
-      MCP_BIND_HOST: "0.0.0.0"
-      MCP_PORT: "8768"
-      MCP_BEARER_TOKEN: "${TESLAMATE_MCP_BEARER_TOKEN}"
-      MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,teslamate-mcp.example.com"
-      TESLAMATE_DATABASE_URL: "${TESLAMATE_DATABASE_URL}"
-      TESLAMATE_STATEMENT_TIMEOUT_MS: "5000"
-    mem_limit: 64m
-    cpus: 0.5
-
   proxmox-mcp:
     build:
       context: .
@@ -98,6 +73,83 @@ services:
       PROXMOX_API_TOKEN_ID: "${PROXMOX_API_TOKEN_ID}"
       PROXMOX_API_TOKEN_SECRET: "${PROXMOX_API_TOKEN_SECRET}"
       PROXMOX_TLS_FINGERPRINT: "${PROXMOX_TLS_FINGERPRINT}"
+    mem_limit: 64m
+    cpus: 0.5
+
+  evcc-mcp:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        BIN_NAME: evcc-mcp
+    container_name: evcc-mcp
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8767:8767"
+    environment:
+      MCP_BIND_HOST: "0.0.0.0"
+      MCP_PORT: "8767"
+      MCP_BEARER_TOKEN: "${EVCC_MCP_BEARER_TOKEN}"
+      MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,evcc-mcp.example.com"
+      EVCC_BASE_URL: "http://192.0.2.20:7070"
+      EVCC_API_TOKEN: "${EVCC_API_TOKEN:-}"
+      EVCC_TLS_FINGERPRINT: "${EVCC_TLS_FINGERPRINT:-}"
+    mem_limit: 64m
+    cpus: 0.5
+
+  home-assistant-mcp:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        BIN_NAME: home-assistant-mcp
+    container_name: home-assistant-mcp
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8774:8774"
+    environment:
+      MCP_BIND_HOST: "0.0.0.0"
+      MCP_PORT: "8774"
+      MCP_BEARER_TOKEN: "${HOME_ASSISTANT_MCP_BEARER_TOKEN}"
+      MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,ha-mcp.example.com"
+      HOME_ASSISTANT_URL: "http://192.0.2.21:8123"
+      HOME_ASSISTANT_TOKEN: "${HOME_ASSISTANT_TOKEN}"
+      HOME_ASSISTANT_TLS_FINGERPRINT: "${HOME_ASSISTANT_TLS_FINGERPRINT:-}"
+    mem_limit: 64m
+    cpus: 0.5
+
+  teslamate-mcp:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        BIN_NAME: teslamate-mcp
+    container_name: teslamate-mcp
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8768:8768"
+    environment:
+      MCP_BIND_HOST: "0.0.0.0"
+      MCP_PORT: "8768"
+      MCP_BEARER_TOKEN: "${TESLAMATE_MCP_BEARER_TOKEN}"
+      MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,teslamate-mcp.example.com"
+      TESLAMATE_DATABASE_URL: "${TESLAMATE_DATABASE_URL}"
+      TESLAMATE_STATEMENT_TIMEOUT_MS: "5000"
     mem_limit: 64m
     cpus: 0.5
 

@@ -4,6 +4,8 @@ members = [
     "crates/proxmox-mcp",
     "crates/unifi-mcp",
     "crates/hetzner-mcp",
+    "crates/evcc-mcp",
+    "crates/home-assistant-mcp",
     "crates/nextcloud-mcp",
     "crates/teslamate-mcp",
     "crates/paperless-mcp",

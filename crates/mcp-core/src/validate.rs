@@ -244,3 +244,147 @@ pub fn clamp_pagination(
     let clamped = per_page.min(max_per_page) as u32;
     Ok((page as u32, clamped))
 }
+
+/// Strict RFC 3339 timestamp parser (zero dependencies). Returns the instant
+/// normalised to UTC as YYYY-MM-DDTHH:MM:SSZ (fractional seconds truncated).
+pub fn rfc3339_to_utc(input: &str) -> Option<String> {
+    let b = input.as_bytes();
+    if b.len() < 20 || !b.is_ascii() {
+        return None;
+    }
+    let num = |s: &[u8]| -> Option<i64> {
+        if s.is_empty() || !s.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(s).ok()?.parse().ok()
+    };
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let (y, mo, d) = (num(&b[0..4])?, num(&b[5..7])?, num(&b[8..10])?);
+    let (h, mi, s) = (num(&b[11..13])?, num(&b[14..16])?, num(&b[17..19])?);
+    let mut i = 19;
+    if b[i] == b'.' {
+        i += 1;
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+    }
+    let rest = &b[i..];
+    let offset_min: i64 = match rest {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let oh = num(&[*h1, *h2])?;
+            let om = num(&[*m1, *m2])?;
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let v = oh * 60 + om;
+            if *sign == b'-' {
+                -v
+            } else {
+                v
+            }
+        }
+        _ => return None,
+    };
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let dim = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if !(1..=12).contains(&mo) || d < 1 || d > dim[(mo - 1) as usize] || h > 23 || mi > 59 || s > 60
+    {
+        return None;
+    }
+    let s = s.min(59);
+    // days_from_civil (Howard Hinnant)
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + h * 3600 + mi * 60 + s - offset_min * 60;
+    // civil_from_days
+    let z = secs.div_euclid(86_400) + 719_468;
+    let tod = secs.rem_euclid(86_400);
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let dd = doy - (153 * mp + 2) / 5 + 1;
+    let mm = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = yoe + era * 400 + if mm <= 2 { 1 } else { 0 };
+    if !(0..=9999).contains(&yr) {
+        return None;
+    }
+    Some(format!(
+        "{yr:04}-{mm:02}-{dd:02}T{:02}:{:02}:{:02}Z",
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    ))
+}
+
+#[cfg(test)]
+mod rfc3339_tests {
+    use super::rfc3339_to_utc;
+
+    #[test]
+    fn parses_and_normalises() {
+        assert_eq!(
+            rfc3339_to_utc("2026-12-22T08:00:00Z").as_deref(),
+            Some("2026-12-22T08:00:00Z")
+        );
+        assert_eq!(
+            rfc3339_to_utc("2026-12-22T08:00:00+01:00").as_deref(),
+            Some("2026-12-22T07:00:00Z")
+        );
+        assert_eq!(
+            rfc3339_to_utc("2026-12-31T23:30:00.123-01:00").as_deref(),
+            Some("2027-01-01T00:30:00Z")
+        );
+        assert_eq!(
+            rfc3339_to_utc("2024-02-29T00:00:00Z").as_deref(),
+            Some("2024-02-29T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid() {
+        for bad in [
+            "",
+            "2026-12-22",
+            "2026-12-22T08:00:00",
+            "2026-13-01T00:00:00Z",
+            "2025-02-29T00:00:00Z",
+            "2026-12-22T25:00:00Z",
+            "2026-12-22T08:00:00+0100",
+            "not a date at all!!",
+        ] {
+            assert!(rfc3339_to_utc(bad).is_none(), "{bad}");
+        }
+    }
+}
