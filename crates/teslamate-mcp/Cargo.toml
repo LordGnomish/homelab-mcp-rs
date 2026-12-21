@@ -1,0 +1,18 @@
+[package]
+name = "teslamate-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Hardened strictly read-only Streamable HTTP MCP server for TeslaMate PostgreSQL."
+
+[dependencies]
+async-trait.workspace = true
+mcp-core = { path = "../mcp-core" }
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

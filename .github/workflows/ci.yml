@@ -42,7 +42,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        bin: [proxmox-mcp, unifi-mcp, hetzner-mcp, evcc-mcp, home-assistant-mcp]
+        bin:
+          - proxmox-mcp
+          - unifi-mcp
+          - hetzner-mcp
+          - evcc-mcp
+          - home-assistant-mcp
+          - nextcloud-mcp
+          - teslamate-mcp
+          - paperless-mcp
+          - adguard-mcp
+          - immich-mcp
+          - metrics-mcp
     steps:
       - uses: actions/checkout@v4
       - name: Build ${{ matrix.bin }} image
