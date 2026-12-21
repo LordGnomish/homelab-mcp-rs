@@ -8,7 +8,7 @@ description = "Production-grade Streamable HTTP MCP server for UniFi Network (25
 
 [dependencies]
 async-trait.workspace = true
-mcp-core = { path = "../mcp-core" }
+mcp-core = { version = "0.1.0", path = "../mcp-core" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
