@@ -58,19 +58,24 @@ jobs:
           test "${IMG_USER}" = "65532:65532"
           docker images ${{ matrix.bin }}:ci --format "table {{.Repository}}:{{.Tag}}\t{{.Size}}"
       - name: Generate CycloneDX SBOM with Syft
-        uses: anchore/sbom-action@v0
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            anchore/syft:latest \
+            "docker:${{ matrix.bin }}:ci" -o cyclonedx-json > "${{ matrix.bin }}-sbom.cdx.json"
+          ls -lh "${{ matrix.bin }}-sbom.cdx.json"
+      - name: Upload CycloneDX SBOM artifact
+        uses: actions/upload-artifact@v4
         with:
-          image: ${{ matrix.bin }}:ci
-          format: cyclonedx-json
-          output-file: ${{ matrix.bin }}-sbom.cdx.json
-          upload-artifact: true
-          artifact-name: ${{ matrix.bin }}-sbom-cyclonedx
+          name: ${{ matrix.bin }}-sbom-cyclonedx
+          path: ${{ matrix.bin }}-sbom.cdx.json
       - name: Scan image with Trivy
-        uses: aquasecurity/trivy-action@0.30.0
-        with:
-          image-ref: ${{ matrix.bin }}:ci
-          format: table
-          exit-code: "1"
-          ignore-unfixed: true
-          vuln-type: os,library
-          severity: CRITICAL,HIGH
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:latest image \
+            --exit-code 1 \
+            --ignore-unfixed \
+            --vuln-type os,library \
+            --severity CRITICAL,HIGH \
+            "${{ matrix.bin }}:ci"
