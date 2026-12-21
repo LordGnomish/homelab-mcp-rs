@@ -1,0 +1,998 @@
+use async_trait::async_trait;
+use mcp_core::audit::AuditLogger;
+use mcp_core::error::McpError;
+use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
+use reqwest::Method;
+use serde_json::{json, Map, Value};
+use urlencoding::encode;
+
+use crate::client::HomeAssistantClient;
+use crate::validate::{
+    is_sensitive_domain, sanitize_log_line, validate_domain, validate_entity_id,
+    validate_entity_with_domain, validate_event_type, validate_iso_timestamp, validate_prefix,
+    validate_service, validate_template, INPUT_HELPER_DOMAINS, SENSITIVE_DOMAINS,
+};
+
+pub const TOOL_COUNT: usize = 16;
+
+/// Register all 16 Home Assistant MCP tools (11 read-only + 5 validated, audited write tools).
+pub fn register_tools(
+    registry: &mut ToolRegistry,
+    client: HomeAssistantClient,
+    audit: AuditLogger,
+) {
+    // Read-only tools (11)
+    registry.register(GetConfigTool {
+        client: client.clone(),
+    });
+    registry.register(ListStatesTool {
+        client: client.clone(),
+    });
+    registry.register(GetStateTool {
+        client: client.clone(),
+    });
+    registry.register(ListServicesTool {
+        client: client.clone(),
+    });
+    registry.register(GetHistoryTool {
+        client: client.clone(),
+    });
+    registry.register(GetLogbookTool {
+        client: client.clone(),
+    });
+    registry.register(ListCalendarsTool {
+        client: client.clone(),
+    });
+    registry.register(GetCalendarEventsTool {
+        client: client.clone(),
+    });
+    registry.register(RenderTemplateTool {
+        client: client.clone(),
+    });
+    registry.register(CheckConfigTool {
+        client: client.clone(),
+    });
+    registry.register(ListErrorLogSummaryTool {
+        client: client.clone(),
+    });
+
+    // Validated & audited write tools (5)
+    registry.register(CallServiceTool {
+        client: client.clone(),
+        audit: audit.clone(),
+    });
+    registry.register(FireEventTool {
+        client: client.clone(),
+        audit: audit.clone(),
+    });
+    registry.register(TriggerAutomationTool {
+        client: client.clone(),
+        audit: audit.clone(),
+    });
+    registry.register(RunScriptTool {
+        client: client.clone(),
+        audit: audit.clone(),
+    });
+    registry.register(SetInputHelperTool { client, audit });
+}
+
+fn require_str<'a>(args: &'a Value, field: &str) -> Result<&'a str, McpError> {
+    args.get(field)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| McpError::Validation(format!("{field} must be a string")))
+}
+
+fn optional_str<'a>(args: &'a Value, field: &str) -> Result<Option<&'a str>, McpError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(McpError::Validation(format!("{field} must be a string"))),
+    }
+}
+
+fn optional_bool(args: &Value, field: &str) -> Result<Option<bool>, McpError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(McpError::Validation(format!("{field} must be a boolean"))),
+    }
+}
+
+fn optional_i64(args: &Value, field: &str) -> Result<Option<i64>, McpError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| McpError::Validation(format!("{field} must be an integer"))),
+    }
+}
+
+fn optional_object(args: &Value, field: &str) -> Result<Map<String, Value>, McpError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(Map::new()),
+        Some(Value::Object(map)) => Ok(map.clone()),
+        Some(_) => Err(McpError::Validation(format!(
+            "{field} must be a JSON object"
+        ))),
+    }
+}
+
+async fn audited_write(
+    client: &HomeAssistantClient,
+    audit: &AuditLogger,
+    tool: &str,
+    target: &str,
+    path: &str,
+    payload: &Value,
+    audit_details: Value,
+) -> Result<Value, McpError> {
+    let action = format!("POST {path}");
+    match client
+        .request_json(Method::POST, path, &[], Some(payload))
+        .await
+    {
+        Ok(result) => {
+            audit.log(tool, target, &action, "ok", &audit_details);
+            Ok(json!({
+                "status": "ok",
+                "tool": tool,
+                "target": target,
+                "result": result,
+            }))
+        }
+        Err(err) => {
+            let err_details = json!({
+                "details": audit_details,
+                "error": err.to_string(),
+            });
+            audit.log(tool, target, &action, "error", &err_details);
+            Err(err)
+        }
+    }
+}
+
+// =========================================================================
+// Read-only tools (11)
+// =========================================================================
+
+struct GetConfigTool {
+    client: HomeAssistantClient,
+}
+
+#[async_trait]
+impl ToolHandler for GetConfigTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "get_config".to_string(),
+            description: "Get Home Assistant core configuration metadata from /api/config."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, _args: Value) -> Result<Value, McpError> {
+        self.client
+            .request_json(Method::GET, "/api/config", &[], None)
+            .await
+    }
+}
+
+struct ListStatesTool {
+    client: HomeAssistantClient,
+}
+
+#[async_trait]
+impl ToolHandler for ListStatesTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "list_states".to_string(),
+            description: "List Home Assistant entity states with optional domain and entity_id prefix filters."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "domain": { "type": "string", "description": "Optional domain filter (e.g. light, sensor, climate)" },
+                    "prefix": { "type": "string", "description": "Optional entity_id prefix filter (e.g. light.living_)" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let domain = optional_str(&args, "domain")?
+            .map(validate_domain)
+            .transpose()?;
+        let prefix = optional_str(&args, "prefix")?
+            .map(validate_prefix)
+            .transpose()?;
+        let limit = match optional_i64(&args, "limit")? {
+            Some(v) if (1..=500).contains(&v) => v as usize,
+            Some(_) => {
+                return Err(McpError::Validation(
+                    "limit must be an integer between 1 and 500".to_string(),
+                ))
+            }
+            None => 100,
+        };
+
+        let raw = self
+            .client
+            .request_json(Method::GET, "/api/states", &[], None)
+            .await?;
+        let all = raw.as_array().cloned().unwrap_or_default();
+
+        let domain_prefix = domain.as_ref().map(|d| format!("{d}."));
+        let filtered: Vec<Value> = all
+            .into_iter()
+            .filter(|item| {
+                let Some(eid) = item.get("entity_id").and_then(|v| v.as_str()) else {
+                    return false;
+                };
+                if let Some(ref dp) = domain_prefix {
+                    if !eid.starts_with(dp) {
+                        return false;
+                    }
+                }
+                if let Some(ref p) = prefix {
+                    if !eid.starts_with(p) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        let total = filtered.len();
+        let states: Vec<Value> = filtered.into_iter().take(limit).collect();
+
+        Ok(json!({
+            "total": total,
+            "returned": states.len(),
+            "states": states,
+        }))
+    }
+}
+
+struct GetStateTool {
+    client: HomeAssistantClient,
+}
+
+#[async_trait]
+impl ToolHandler for GetStateTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "get_state".to_string(),
+            description: "Get the current state and attributes of a single Home Assistant entity."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "entity_id": { "type": "string", "description": "Entity ID such as light.living_room" }
+                },
+                "required": ["entity_id"],
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let entity_id = validate_entity_id(require_str(&args, "entity_id")?)?;
+        let path = format!("/api/states/{}", encode(&entity_id));
+        self.client
+            .request_json(Method::GET, &path, &[], None)
+            .await
+    }
+}
+
+struct ListServicesTool {
+    client: HomeAssistantClient,
+}
+
+#[async_trait]
+impl ToolHandler for ListServicesTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "list_services".to_string(),
+            description: "List available Home Assistant service domains and their services (optional domain filter)."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "domain": { "type": "string", "description": "Optional domain filter" }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let domain = optional_str(&args, "domain")?
+            .map(validate_domain)
+            .transpose()?;
+
+        let raw = self
+            .client
+            .request_json(Method::GET, "/api/services", &[], None)
+            .await?;
+        let all = raw.as_array().cloned().unwrap_or_default();
+
+        let filtered: Vec<Value> = match domain {
+            Some(d) => all
+                .into_iter()
+                .filter(|item| item.get("domain").and_then(|v| v.as_str()) == Some(d.as_str()))
+                .collect(),
+            None => all,
+        };
+
+        Ok(json!({
+            "count": filtered.len(),
+            "services": filtered,
+        }))
+    }
+}
+
+struct GetHistoryTool {
+    client: HomeAssistantClient,
+}
+
+#[async_trait]
+impl ToolHandler for GetHistoryTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "get_history".to_string(),
+            description: "Get historical state changes for an entity over a time period."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "entity_id": { "type": "string", "description": "Entity ID to query history for" },
+                    "start_time": { "type": "string", "description": "Optional RFC 3339 start timestamp" },
+                    "end_time": { "type": "string", "description": "Optional RFC 3339 end timestamp" },
+                    "minimal_response": { "type": "boolean", "default": true },
+                    "significant_changes_only": { "type": "boolean", "default": true }
+                },
+                "required": ["entity_id"],
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let entity_id = validate_entity_id(require_str(&args, "entity_id")?)?;
+        let start_time = optional_str(&args, "start_time")?
+            .map(|s| validate_iso_timestamp(s, "start_time"))
+            .transpose()?;
+        let end_time = optional_str(&args, "end_time")?
+            .map(|s| validate_iso_timestamp(s, "end_time"))
+            .transpose()?;
+        let minimal = optional_bool(&args, "minimal_response")?.unwrap_or(true);
+        let significant = optional_bool(&args, "significant_changes_only")?.unwrap_or(true);
+
+        let path = match start_time {
+            Some(ref ts) => format!("/api/history/period/{}", encode(ts)),
+            None => "/api/history/period".to_string(),
+        };
+
+        let mut query = vec![("filter_entity_id", entity_id)];
+        if let Some(et) = end_time {
+            query.push(("end_time", et));
+        }
+        if minimal {
+            query.push(("minimal_response", "1".to_string()));
+        }
+        if significant {
+            query.push(("significant_changes_only", "1".to_string()));
+        }
+
+        self.client
+            .request_json(Method::GET, &path, &query, None)
+            .await
+    }
+}
+
+struct GetLogbookTool {
+    client: HomeAssistantClient,
+}
+
+#[async_trait]
+impl ToolHandler for GetLogbookTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "get_logbook".to_string(),
+            description:
+                "Get Home Assistant logbook entries with optional time range and entity filter."
+                    .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "start_time": { "type": "string", "description": "Optional RFC 3339 start timestamp" },
+                    "end_time": { "type": "string", "description": "Optional RFC 3339 end timestamp" },
+                    "entity_id": { "type": "string", "description": "Optional entity_id filter" }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let start_time = optional_str(&args, "start_time")?
+            .map(|s| validate_iso_timestamp(s, "start_time"))
+            .transpose()?;
+        let end_time = optional_str(&args, "end_time")?
+            .map(|s| validate_iso_timestamp(s, "end_time"))
+            .transpose()?;
+        let entity_id = optional_str(&args, "entity_id")?
+            .map(validate_entity_id)
+            .transpose()?;
+
+        let path = match start_time {
+            Some(ref ts) => format!("/api/logbook/{}", encode(ts)),
+            None => "/api/logbook".to_string(),
+        };
+
+        let mut query = Vec::new();
+        if let Some(et) = end_time {
+            query.push(("end_time", et));
+        }
+        if let Some(eid) = entity_id {
+            query.push(("entity", eid));
+        }
+
+        self.client
+            .request_json(Method::GET, &path, &query, None)
+            .await
+    }
+}
+
+struct ListCalendarsTool {
+    client: HomeAssistantClient,
+}
+
+#[async_trait]
+impl ToolHandler for ListCalendarsTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "list_calendars".to_string(),
+            description: "List all calendar entities configured in Home Assistant.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, _args: Value) -> Result<Value, McpError> {
+        let raw = self
+            .client
+            .request_json(Method::GET, "/api/calendars", &[], None)
+            .await?;
+        let calendars = raw.as_array().cloned().unwrap_or_default();
+        Ok(json!({
+            "count": calendars.len(),
+            "calendars": calendars,
+        }))
+    }
+}
+
+struct GetCalendarEventsTool {
+    client: HomeAssistantClient,
+}
+
+#[async_trait]
+impl ToolHandler for GetCalendarEventsTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "get_calendar_events".to_string(),
+            description: "Get events from a Home Assistant calendar entity within a start/end RFC 3339 window."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "entity_id": { "type": "string", "description": "Calendar entity ID (e.g. calendar.family)" },
+                    "start": { "type": "string", "description": "RFC 3339 window start timestamp" },
+                    "end": { "type": "string", "description": "RFC 3339 window end timestamp" }
+                },
+                "required": ["entity_id", "start", "end"],
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let entity_id = validate_entity_with_domain(require_str(&args, "entity_id")?, "calendar")?;
+        let start = validate_iso_timestamp(require_str(&args, "start")?, "start")?;
+        let end = validate_iso_timestamp(require_str(&args, "end")?, "end")?;
+        let path = format!("/api/calendars/{}", encode(&entity_id));
+        let query = vec![("start", start), ("end", end)];
+        let raw = self
+            .client
+            .request_json(Method::GET, &path, &query, None)
+            .await?;
+        let events = raw.as_array().cloned().unwrap_or_default();
+        Ok(json!({
+            "entity_id": entity_id,
+            "count": events.len(),
+            "events": events,
+        }))
+    }
+}
+
+struct RenderTemplateTool {
+    client: HomeAssistantClient,
+}
+
+#[async_trait]
+impl ToolHandler for RenderTemplateTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "render_template".to_string(),
+            description: "Render a read-only Home Assistant Jinja2 template via /api/template."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "template": { "type": "string", "description": "Jinja2 template expression (1..=4096 chars)" }
+                },
+                "required": ["template"],
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let template = validate_template(require_str(&args, "template")?)?;
+        let payload = json!({ "template": template });
+        let rendered = self
+            .client
+            .request_text(Method::POST, "/api/template", Some(&payload))
+            .await?;
+        Ok(json!({ "rendered": rendered }))
+    }
+}
+
+struct CheckConfigTool {
+    client: HomeAssistantClient,
+}
+
+#[async_trait]
+impl ToolHandler for CheckConfigTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "check_config".to_string(),
+            description:
+                "Validate Home Assistant configuration files via /api/config/core/check_config."
+                    .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, _args: Value) -> Result<Value, McpError> {
+        self.client
+            .request_json(Method::POST, "/api/config/core/check_config", &[], None)
+            .await
+    }
+}
+
+struct ListErrorLogSummaryTool {
+    client: HomeAssistantClient,
+}
+
+#[async_trait]
+impl ToolHandler for ListErrorLogSummaryTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "list_error_log_summary".to_string(),
+            description: "Fetch Home Assistant /api/error_log and return severity counts plus sanitized tail lines."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "max_lines": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let max_lines = match optional_i64(&args, "max_lines")? {
+            Some(v) if (1..=200).contains(&v) => v as usize,
+            Some(_) => {
+                return Err(McpError::Validation(
+                    "max_lines must be an integer between 1 and 200".to_string(),
+                ))
+            }
+            None => 50,
+        };
+
+        let raw = self
+            .client
+            .request_text(Method::GET, "/api/error_log", None)
+            .await?;
+
+        let all_lines: Vec<&str> = raw.lines().collect();
+        let mut critical_count = 0usize;
+        let mut error_count = 0usize;
+        let mut warning_count = 0usize;
+
+        for line in &all_lines {
+            if line.contains(" CRITICAL ") {
+                critical_count += 1;
+            } else if line.contains(" ERROR ") {
+                error_count += 1;
+            } else if line.contains(" WARNING ") {
+                warning_count += 1;
+            }
+        }
+
+        let start = all_lines.len().saturating_sub(max_lines);
+        let tail: Vec<String> = all_lines[start..]
+            .iter()
+            .map(|l| sanitize_log_line(l))
+            .collect();
+
+        Ok(json!({
+            "total_lines": all_lines.len(),
+            "critical_count": critical_count,
+            "error_count": error_count,
+            "warning_count": warning_count,
+            "returned_lines": tail.len(),
+            "tail": tail,
+        }))
+    }
+}
+
+// =========================================================================
+// Validated & audited write tools (5)
+// =========================================================================
+
+struct CallServiceTool {
+    client: HomeAssistantClient,
+    audit: AuditLogger,
+}
+
+#[async_trait]
+impl ToolHandler for CallServiceTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "call_service".to_string(),
+            description: format!(
+                "Call a Home Assistant service (/api/services/<domain>/<service>). Sensitive domains ({}) require confirm_sensitive=true.",
+                SENSITIVE_DOMAINS.join(", ")
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "domain": { "type": "string" },
+                    "service": { "type": "string" },
+                    "entity_id": { "type": "string" },
+                    "service_data": { "type": "object" },
+                    "confirm_sensitive": { "type": "boolean", "default": false }
+                },
+                "required": ["domain", "service"],
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::destructive(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let domain = validate_domain(require_str(&args, "domain")?)?;
+        let service = validate_service(require_str(&args, "service")?)?;
+        let entity_id = optional_str(&args, "entity_id")?
+            .map(validate_entity_id)
+            .transpose()?;
+        let mut service_data = optional_object(&args, "service_data")?;
+        let confirm_sensitive = optional_bool(&args, "confirm_sensitive")?.unwrap_or(false);
+
+        if is_sensitive_domain(&domain) && !confirm_sensitive {
+            return Err(McpError::Forbidden(format!(
+                "domain '{domain}' is sensitive and requires explicit confirm_sensitive=true"
+            )));
+        }
+
+        if let Some(ref eid) = entity_id {
+            service_data.insert("entity_id".to_string(), Value::String(eid.clone()));
+        }
+
+        let path = format!("/api/services/{domain}/{service}");
+        let target = entity_id
+            .clone()
+            .unwrap_or_else(|| format!("{domain}.{service}"));
+        let payload = Value::Object(service_data.clone());
+        let audit_details = json!({
+            "domain": domain,
+            "service": service,
+            "entity_id": entity_id,
+            "confirm_sensitive": confirm_sensitive,
+            "service_data": Value::Object(service_data),
+        });
+
+        audited_write(
+            &self.client,
+            &self.audit,
+            "call_service",
+            &target,
+            &path,
+            &payload,
+            audit_details,
+        )
+        .await
+    }
+}
+
+struct FireEventTool {
+    client: HomeAssistantClient,
+    audit: AuditLogger,
+}
+
+#[async_trait]
+impl ToolHandler for FireEventTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "fire_event".to_string(),
+            description:
+                "Fire a validated custom Home Assistant event via /api/events/<event_type>."
+                    .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "event_type": { "type": "string" },
+                    "event_data": { "type": "object" }
+                },
+                "required": ["event_type"],
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::destructive(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let event_type = validate_event_type(require_str(&args, "event_type")?)?;
+        let event_data = optional_object(&args, "event_data")?;
+        let path = format!("/api/events/{}", encode(&event_type));
+        let payload = Value::Object(event_data.clone());
+        let audit_details = json!({
+            "event_type": event_type,
+            "event_data": Value::Object(event_data),
+        });
+
+        audited_write(
+            &self.client,
+            &self.audit,
+            "fire_event",
+            &event_type,
+            &path,
+            &payload,
+            audit_details,
+        )
+        .await
+    }
+}
+
+struct TriggerAutomationTool {
+    client: HomeAssistantClient,
+    audit: AuditLogger,
+}
+
+#[async_trait]
+impl ToolHandler for TriggerAutomationTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "trigger_automation".to_string(),
+            description: "Trigger a Home Assistant automation entity (automation.*).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "entity_id": { "type": "string", "description": "Automation entity ID (automation.*)" },
+                    "skip_condition": { "type": "boolean", "default": true }
+                },
+                "required": ["entity_id"],
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::destructive(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let entity_id =
+            validate_entity_with_domain(require_str(&args, "entity_id")?, "automation")?;
+        let skip_condition = optional_bool(&args, "skip_condition")?.unwrap_or(true);
+        let payload = json!({
+            "entity_id": entity_id,
+            "skip_condition": skip_condition,
+        });
+
+        audited_write(
+            &self.client,
+            &self.audit,
+            "trigger_automation",
+            &entity_id,
+            "/api/services/automation/trigger",
+            &payload,
+            payload.clone(),
+        )
+        .await
+    }
+}
+
+struct RunScriptTool {
+    client: HomeAssistantClient,
+    audit: AuditLogger,
+}
+
+#[async_trait]
+impl ToolHandler for RunScriptTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "run_script".to_string(),
+            description:
+                "Execute a Home Assistant script entity (script.*) with optional variables."
+                    .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "entity_id": { "type": "string", "description": "Script entity ID (script.*)" },
+                    "variables": { "type": "object" }
+                },
+                "required": ["entity_id"],
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::destructive(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let entity_id = validate_entity_with_domain(require_str(&args, "entity_id")?, "script")?;
+        let variables = optional_object(&args, "variables")?;
+        let mut payload = Map::new();
+        payload.insert("entity_id".to_string(), Value::String(entity_id.clone()));
+        if !variables.is_empty() {
+            payload.insert("variables".to_string(), Value::Object(variables));
+        }
+        let payload_val = Value::Object(payload);
+
+        audited_write(
+            &self.client,
+            &self.audit,
+            "run_script",
+            &entity_id,
+            "/api/services/script/turn_on",
+            &payload_val,
+            payload_val.clone(),
+        )
+        .await
+    }
+}
+
+struct SetInputHelperTool {
+    client: HomeAssistantClient,
+    audit: AuditLogger,
+}
+
+#[async_trait]
+impl ToolHandler for SetInputHelperTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "set_input_helper".to_string(),
+            description: format!(
+                "Update a Home Assistant input helper entity ({}).",
+                INPUT_HELPER_DOMAINS.join(", ")
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "entity_id": { "type": "string", "description": "Input helper entity ID" },
+                    "value": { "description": "Boolean for input_boolean, number for input_number, string for input_select/input_text" }
+                },
+                "required": ["entity_id", "value"],
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::destructive(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let entity_id = validate_entity_id(require_str(&args, "entity_id")?)?;
+        let value = args
+            .get("value")
+            .ok_or_else(|| McpError::Validation("value is required".to_string()))?;
+
+        let domain = entity_id.split('.').next().unwrap_or("");
+        let (path, payload) = match domain {
+            "input_boolean" => {
+                let on = value.as_bool().ok_or_else(|| {
+                    McpError::Validation("input_boolean requires a boolean value".to_string())
+                })?;
+                let svc = if on { "turn_on" } else { "turn_off" };
+                (
+                    format!("/api/services/input_boolean/{svc}"),
+                    json!({ "entity_id": entity_id }),
+                )
+            }
+            "input_number" => {
+                let num = value.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
+                    McpError::Validation("input_number requires a finite numeric value".to_string())
+                })?;
+                (
+                    "/api/services/input_number/set_value".to_string(),
+                    json!({ "entity_id": entity_id, "value": num }),
+                )
+            }
+            "input_select" => {
+                let opt = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 255)
+                    .ok_or_else(|| {
+                        McpError::Validation(
+                            "input_select requires a non-empty string option (<= 255 chars)"
+                                .to_string(),
+                        )
+                    })?;
+                (
+                    "/api/services/input_select/select_option".to_string(),
+                    json!({ "entity_id": entity_id, "option": opt }),
+                )
+            }
+            "input_text" => {
+                let txt = value.as_str().filter(|s| s.len() <= 255).ok_or_else(|| {
+                    McpError::Validation(
+                        "input_text requires a string value (<= 255 chars)".to_string(),
+                    )
+                })?;
+                (
+                    "/api/services/input_text/set_value".to_string(),
+                    json!({ "entity_id": entity_id, "value": txt }),
+                )
+            }
+            _ => {
+                return Err(McpError::Validation(format!(
+                    "entity_id domain must be one of: {}",
+                    INPUT_HELPER_DOMAINS.join(", ")
+                )));
+            }
+        };
+
+        let audit_details = json!({
+            "entity_id": entity_id,
+            "domain": domain,
+            "value": value,
+        });
+
+        audited_write(
+            &self.client,
+            &self.audit,
+            "set_input_helper",
+            &entity_id,
+            &path,
+            &payload,
+            audit_details,
+        )
+        .await
+    }
+}

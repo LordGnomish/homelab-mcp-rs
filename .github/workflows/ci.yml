@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, "feat/**"]
 
 permissions:
   contents: read
@@ -42,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        bin: [proxmox-mcp, unifi-mcp, hetzner-mcp]
+        bin: [proxmox-mcp, unifi-mcp, hetzner-mcp, evcc-mcp, home-assistant-mcp]
     steps:
       - uses: actions/checkout@v4
       - name: Build ${{ matrix.bin }} image
