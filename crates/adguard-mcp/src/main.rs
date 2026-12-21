@@ -115,7 +115,7 @@ mod tests {
     #[tokio::test]
     async fn registers_all_11_tools_and_executes_read_write() {
         let base = spawn_mock_adguard().await;
-        let client = Arc::new(AdGuardClient::new_for_test(base, "admin", "example-pass"));
+        let client = Arc::new(AdGuardClient::new_for_test(base));
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
 

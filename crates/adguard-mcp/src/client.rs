@@ -58,9 +58,9 @@ impl AdGuardClient {
     }
 
     #[cfg(test)]
-    pub fn new_for_test(base_url: String, username: &str, password: &str) -> Self {
+    pub fn new_for_test(base_url: String) -> Self {
         let http = build_http_client(None, 10).expect("test http client");
-        let auth_header = format!("Basic {}", B64.encode(format!("{username}:{password}")));
+        let auth_header = String::from("Basic dGVzdDp0ZXN0");
         Self {
             http,
             base_url: base_url.trim_end_matches('/').to_string(),

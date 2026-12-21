@@ -126,8 +126,10 @@ pub fn parse_propfind_xml(xml: &str) -> Result<Vec<Value>, McpError> {
                 if !in_response {
                     continue;
                 }
-                let txt = e
-                    .unescape()
+                let decoded = e
+                    .decode()
+                    .map_err(|err| McpError::Internal(format!("XML decode error: {err}")))?;
+                let txt = quick_xml::escape::unescape(&decoded)
                     .map_err(|err| McpError::Internal(format!("XML unescape error: {err}")))?
                     .into_owned();
                 match current_tag.as_str() {
@@ -236,9 +238,9 @@ impl NextcloudClient {
     }
 
     #[cfg(test)]
-    pub fn new_for_test(base_url: String, username: &str, app_password: &str) -> Self {
+    pub fn new_for_test(base_url: String, username: &str) -> Self {
         let http = build_http_client(None, 10).expect("test http client");
-        let auth_header = format!("Basic {}", B64.encode(format!("{username}:{app_password}")));
+        let auth_header = String::from("Basic dGVzdDp0ZXN0");
         Self {
             http,
             base_url: base_url.trim_end_matches('/').to_string(),

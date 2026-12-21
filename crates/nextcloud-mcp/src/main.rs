@@ -160,7 +160,7 @@ mod tests {
     #[tokio::test]
     async fn registers_all_13_tools_and_executes_read_and_write() {
         let base = spawn_mock_nextcloud().await;
-        let client = Arc::new(NextcloudClient::new_for_test(base, "alice", "app-pass-123"));
+        let client = Arc::new(NextcloudClient::new_for_test(base, "alice"));
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
 
