@@ -439,8 +439,11 @@ mod tests {
     #[tokio::test]
     async fn sensitive_domain_guard_and_write_tools_emit_audit_logs() {
         let (base_url, mock) = spawn_mock_ha().await;
-        let audit_path =
-            std::env::temp_dir().join(format!("ha-mcp-audit-{}.jsonl", std::process::id()));
+        // Private, per-crate directory under the build tree (never the shared system temp dir).
+        let audit_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-audit");
+        std::fs::create_dir_all(&audit_dir).unwrap();
+        let audit_path = audit_dir.join(format!("ha-mcp-audit-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&audit_path);
         let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
         let (reg, _) = build_test_registry(base_url, MOCK_HA_TOKEN, audit);

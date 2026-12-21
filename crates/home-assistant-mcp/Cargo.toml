@@ -8,7 +8,7 @@ description = "Production-grade Streamable HTTP MCP server for Home Assistant RE
 
 [dependencies]
 async-trait.workspace = true
-mcp-core = { path = "../mcp-core" }
+mcp-core = { version = "0.1.0", path = "../mcp-core" }
 regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
