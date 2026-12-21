@@ -1,0 +1,125 @@
+name: Security (SAST, SCA, DAST)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    name: Secrets (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Run Gitleaks scan
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/repo:ro" \
+            ghcr.io/gitleaks/gitleaks:latest \
+            detect --source /repo --verbose --redact
+
+  semgrep:
+    name: SAST (Semgrep Rust)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Semgrep Rust & secrets ruleset
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/src:ro" \
+            semgrep/semgrep:latest \
+            semgrep scan --config p/rust --config p/secrets --error --metrics=off /src
+
+  codeql:
+    name: SAST (GitHub CodeQL Rust)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.85.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: rust
+      - name: Build workspace for CodeQL
+        run: cargo build --workspace --all-targets
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+
+  sca:
+    name: SCA (cargo-audit & cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.85.1
+      - name: Run cargo-audit
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources
+
+  dast-zap:
+    name: DAST (OWASP ZAP Baseline)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.85.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build hetzner-mcp for DAST target
+        run: cargo build --bin hetzner-mcp
+      - name: Start MCP server on loopback and run OWASP ZAP Baseline
+        run: |
+          export MCP_BIND_HOST="127.0.0.1"
+          export MCP_PORT="8766"
+          export MCP_BEARER_TOKEN="dast-ephemeral-ci-token-000000"
+          export MCP_ALLOWED_HOSTS="127.0.0.1:*,localhost:*"
+          ./target/debug/hetzner-mcp &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8766/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:8766/healthz
+          echo ""
+
+          mkdir -p zap-report
+          chmod 777 zap-report
+          docker run --rm --network host \
+            -v "${{ github.workspace }}/zap-report:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py \
+            -t http://127.0.0.1:8766/healthz \
+            -r zap-healthz.html \
+            -J zap-healthz.json \
+            -I
+
+          # Verify /mcp rejects unauthenticated requests with 401
+          HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' http://127.0.0.1:8766/mcp)"
+          echo "Unauthenticated /mcp status: ${HTTP_CODE}"
+          test "${HTTP_CODE}" = "401"
+      - name: Upload ZAP Baseline report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zap-baseline-report
+          path: zap-report/

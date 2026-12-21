@@ -1,0 +1,77 @@
+services:
+  unifi-mcp:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        BIN_NAME: unifi-mcp
+    container_name: unifi-mcp
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8765:8765"
+    environment:
+      MCP_BIND_HOST: "0.0.0.0"
+      MCP_PORT: "8765"
+      MCP_BEARER_TOKEN: "${UNIFI_MCP_BEARER_TOKEN}"
+      MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,unifi-mcp.example.com"
+      UNIFI_LOCAL_BASE_URL: "https://192.0.2.1"
+      UNIFI_LOCAL_API_KEY: "${UNIFI_LOCAL_API_KEY}"
+      UNIFI_TLS_FINGERPRINT: "${UNIFI_TLS_FINGERPRINT}"
+    mem_limit: 64m
+    cpus: 0.5
+
+  hetzner-mcp:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        BIN_NAME: hetzner-mcp
+    container_name: hetzner-mcp
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8766:8766"
+    environment:
+      MCP_BIND_HOST: "0.0.0.0"
+      MCP_PORT: "8766"
+      MCP_BEARER_TOKEN: "${HETZNER_MCP_BEARER_TOKEN}"
+      MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,hetzner-mcp.example.com"
+      HETZNER_API_TOKEN: "${HETZNER_API_TOKEN}"
+    mem_limit: 64m
+    cpus: 0.5
+
+  proxmox-mcp:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        BIN_NAME: proxmox-mcp
+    container_name: proxmox-mcp
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8769:8769"
+    environment:
+      MCP_BIND_HOST: "0.0.0.0"
+      MCP_PORT: "8769"
+      MCP_BEARER_TOKEN: "${PROXMOX_MCP_BEARER_TOKEN}"
+      MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,proxmox-mcp.example.com"
+      PROXMOX_BASE_URL: "https://192.0.2.10:8006"
+      PROXMOX_API_TOKEN_ID: "${PROXMOX_API_TOKEN_ID}"
+      PROXMOX_API_TOKEN_SECRET: "${PROXMOX_API_TOKEN_SECRET}"
+      PROXMOX_TLS_FINGERPRINT: "${PROXMOX_TLS_FINGERPRINT}"
+    mem_limit: 64m
+    cpus: 0.5
