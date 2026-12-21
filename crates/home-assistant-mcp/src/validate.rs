@@ -1,6 +1,5 @@
 use std::sync::OnceLock;
 
-use chrono::DateTime;
 use mcp_core::error::McpError;
 use regex::Regex;
 
@@ -115,7 +114,7 @@ pub fn validate_iso_timestamp(ts: &str, field: &str) -> Result<String, McpError>
             "{field} must be a non-empty RFC 3339 / ISO-8601 timestamp"
         )));
     }
-    DateTime::parse_from_rfc3339(trimmed).map_err(|_| {
+    mcp_core::validate::rfc3339_to_utc(trimmed).ok_or_else(|| {
         McpError::Validation(format!(
             "{field} must be a valid RFC 3339 / ISO-8601 timestamp with timezone (e.g. 2026-12-21T00:00:00Z)"
         ))

@@ -8,7 +8,6 @@ description = "Production-grade Streamable HTTP MCP server for evcc solar energy
 
 [dependencies]
 async-trait.workspace = true
-chrono.workspace = true
 mcp-core = { path = "../mcp-core" }
 regex.workspace = true
 reqwest.workspace = true

@@ -9,7 +9,6 @@ description = "Shared production-grade Streamable HTTP MCP server core with defe
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
-chrono.workspace = true
 hex.workspace = true
 regex.workspace = true
 reqwest.workspace = true

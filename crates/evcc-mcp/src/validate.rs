@@ -1,6 +1,5 @@
 use std::sync::OnceLock;
 
-use chrono::{DateTime, Utc};
 use mcp_core::error::McpError;
 use regex::Regex;
 
@@ -82,16 +81,12 @@ pub fn validate_iso_timestamp(ts: &str) -> Result<String, McpError> {
             "target_time must be a non-empty ISO-8601 timestamp with timezone".to_string(),
         ));
     }
-    let parsed = DateTime::parse_from_rfc3339(trimmed).map_err(|_| {
+    mcp_core::validate::rfc3339_to_utc(trimmed).ok_or_else(|| {
         McpError::Validation(
             "target_time must be a valid RFC 3339 / ISO-8601 timestamp with timezone (e.g. 2026-12-22T08:00:00Z)"
                 .to_string(),
         )
-    })?;
-    Ok(parsed
-        .with_timezone(&Utc)
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string())
+    })
 }
 
 pub fn validate_cost(cost: f64) -> Result<f64, McpError> {
