@@ -11,7 +11,7 @@ Dual-licensed under **MIT** and **Apache-2.0**.
 | `mcp-core` | — | Shared library | Streamable HTTP JSON-RPC 2.0 (`/mcp`), `/healthz`, constant-time Bearer auth (`subtle`), DNS rebinding `Host` allowlist, custom `rustls` SHA-256 leaf cert pinning, structured JSON audit logger with secret redaction, strict input validators |
 | `proxmox-mcp` | `8769` | **20** (16 RO + 4 audited writes) | `PVEAPIToken` auth, SHA-256 TLS pinning, strict node/VMID/disk/UPID/snapshot validation, destructive rollback `confirm=true` guard |
 | `unifi-mcp` | `8765` | **25** (20 RO + 5 audited writes) | Local gateway `X-API-KEY` + SHA-256 TLS pinning, blocks `SYSTEM_DEFINED` firewall edits, protected-policy `confirm_protected=true` guard, uplink switch-port `confirm_uplink=true` guard |
-| `hetzner-mcp` | `8766` | **14** (strictly GET-only) | Compile-time and runtime GET-only HTTP client; no mutating methods exist |
+| `hetzner-mcp` | `8766` | **18** (14 RO + 4 audited writes; 14 if `HETZNER_READ_ONLY=true`) | Exact `confirm_server_name` guard on delete/resize, `HETZNER_PROTECTED_SERVERS` denylist, optional `HETZNER_READ_ONLY=true` toggle, structured JSON audit logging |
 | `evcc-mcp` | `8767` | **20** (7 RO + 13 audited controls) | Optional Bearer/password auth + SHA-256 TLS pinning, strict numeric/enum/ID bounds validation on all loadpoint, vehicle-plan, and battery controls |
 | `home-assistant-mcp` | `8774` | **16** (11 RO + 5 audited writes) | Long-Lived Access Token Bearer auth + SHA-256 TLS pinning, strict entity/domain/service validation, `confirm_sensitive=true` guard for sensitive domains (`lock`, `alarm_control_panel`, `cover`, `homeassistant`, `hassio`, `update`), redacted error-log summary |
 

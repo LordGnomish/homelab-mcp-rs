@@ -24,12 +24,10 @@ async fn main() {
             std::process::exit(1);
         });
 
-    let client = Arc::new(
-        client::HetznerReadOnlyClient::from_env().unwrap_or_else(|e| {
-            eprintln!("Hetzner client error: {e}");
-            std::process::exit(1);
-        }),
-    );
+    let client = Arc::new(client::HetznerClient::from_env().unwrap_or_else(|e| {
+        eprintln!("Hetzner client error: {e}");
+        std::process::exit(1);
+    }));
 
     let mut registry = ToolRegistry::new();
     tools::register_all(&mut registry, Arc::clone(&client));
@@ -42,62 +40,209 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    use axum::routing::get;
+    use axum::extract::{Path, State};
+    use axum::routing::{get, post};
     use axum::{Json, Router};
+    use mcp_core::audit::AuditLogger;
     use mcp_core::protocol::ToolRegistry;
-    use serde_json::json;
+    use serde_json::{json, Value};
+    use tokio::sync::Mutex;
 
-    use crate::client::HetznerReadOnlyClient;
+    use crate::client::{parse_protected_servers, HetznerClient};
     use crate::tools;
+    use crate::SERVICE_NAME;
 
-    async fn spawn_mock_hetzner() -> String {
+    #[derive(Default)]
+    struct MockState {
+        delete_calls: AtomicUsize,
+        power_calls: Mutex<Vec<(u64, String)>>,
+        change_type_calls: Mutex<Vec<(u64, Value)>>,
+        snapshot_calls: Mutex<Vec<(u64, Value)>>,
+    }
+
+    async fn spawn_mock_hetzner() -> (String, Arc<MockState>) {
+        let state = Arc::new(MockState::default());
+
         let app = Router::new()
             .route(
                 "/servers",
-                get(|| async { Json(json!({ "servers": [{ "id": 101, "name": "edge-01", "status": "running" }] })) }),
+                get(|| async {
+                    Json(json!({
+                        "servers": [
+                            { "id": 101, "name": "edge-01", "status": "running" },
+                            { "id": 202, "name": "hel1", "status": "running" }
+                        ]
+                    }))
+                }),
             )
             .route(
-                "/servers/101",
-                get(|| async { Json(json!({ "server": { "id": 101, "name": "edge-01" } })) }),
+                "/servers/{id}",
+                get(|Path(id): Path<u64>| async move {
+                    let name = match id {
+                        101 => "edge-01",
+                        202 => "hel1",
+                        _ => "unknown",
+                    };
+                    Json(json!({ "server": { "id": id, "name": name } }))
+                })
+                .delete(|State(st): State<Arc<MockState>>, Path(id): Path<u64>| async move {
+                    st.delete_calls.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "action": { "id": 9001, "command": "delete_server", "status": "running", "server_id": id }
+                    }))
+                }),
+            )
+            .route(
+                "/servers/{id}/actions/change_type",
+                post(
+                    |State(st): State<Arc<MockState>>, Path(id): Path<u64>, Json(body): Json<Value>| async move {
+                        st.change_type_calls.lock().await.push((id, body));
+                        Json(json!({
+                            "action": { "id": 9002, "command": "change_server_type", "status": "running" }
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/servers/{id}/actions/create_image",
+                post(
+                    |State(st): State<Arc<MockState>>, Path(id): Path<u64>, Json(body): Json<Value>| async move {
+                        st.snapshot_calls.lock().await.push((id, body));
+                        Json(json!({
+                            "image": { "id": 7001, "type": "snapshot" },
+                            "action": { "id": 9003, "command": "create_image", "status": "running" }
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/servers/{id}/actions/{action}",
+                post(
+                    |State(st): State<Arc<MockState>>, Path((id, action)): Path<(u64, String)>| async move {
+                        st.power_calls.lock().await.push((id, action.clone()));
+                        Json(json!({
+                            "action": { "id": 9004, "command": action, "status": "running" }
+                        }))
+                    },
+                ),
             )
             .route(
                 "/pricing",
                 get(|| async { Json(json!({ "pricing": { "currency": "EUR" } })) }),
-            );
+            )
+            .with_state(Arc::clone(&state));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        format!("http://{addr}")
+        (format!("http://{addr}"), state)
+    }
+
+    fn test_audit_path(label: &str) -> PathBuf {
+        // Private, per-crate directory under the build tree (never the shared system temp dir).
+        let audit_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-audit");
+        std::fs::create_dir_all(&audit_dir).unwrap();
+        let path = audit_dir.join(format!("hetzner-mcp-{label}-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn read_audit_events(path: &PathBuf) -> Vec<Value> {
+        let raw = std::fs::read_to_string(path).unwrap_or_default();
+        raw.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).expect("valid audit json"))
+            .collect()
     }
 
     #[tokio::test]
-    async fn registers_all_14_get_only_tools_and_validates() {
-        let base = spawn_mock_hetzner().await;
-        let client = Arc::new(HetznerReadOnlyClient::new_for_test(
+    async fn registers_18_tools_by_default_and_14_in_read_only_mode() {
+        let (base, _) = spawn_mock_hetzner().await;
+
+        // Default mode (read_only = false): 14 RO + 4 write = 18 tools
+        let client_rw = Arc::new(HetznerClient::new_for_test(
+            base.clone(),
+            "example-rw-token",
+            false,
+            &[],
+            AuditLogger::new(SERVICE_NAME),
+        ));
+        let mut reg_rw = ToolRegistry::new();
+        tools::register_all(&mut reg_rw, client_rw);
+        assert_eq!(reg_rw.len(), 18);
+
+        let ro_count = reg_rw
+            .list()
+            .iter()
+            .filter(|d| d.annotations.read_only_hint)
+            .count();
+        let write_count = reg_rw
+            .list()
+            .iter()
+            .filter(|d| !d.annotations.read_only_hint)
+            .count();
+        assert_eq!(ro_count, 14);
+        assert_eq!(write_count, 4);
+
+        let del_def = reg_rw.get("delete_server").unwrap().definition();
+        assert!(!del_def.annotations.read_only_hint);
+        assert!(del_def.annotations.destructive_hint);
+        assert!(!del_def.annotations.idempotent_hint);
+
+        let pwr_def = reg_rw.get("power_action_server").unwrap().definition();
+        assert!(!pwr_def.annotations.read_only_hint);
+        assert!(pwr_def.annotations.destructive_hint);
+
+        let chg_def = reg_rw.get("change_server_type").unwrap().definition();
+        assert!(!chg_def.annotations.read_only_hint);
+        assert!(!chg_def.annotations.destructive_hint);
+
+        let snap_def = reg_rw.get("create_server_snapshot").unwrap().definition();
+        assert!(!snap_def.annotations.read_only_hint);
+        assert!(!snap_def.annotations.destructive_hint);
+
+        // Read-only mode (HETZNER_READ_ONLY=true): only 14 GET-only tools
+        let client_ro = Arc::new(HetznerClient::new_for_test(
             base,
             "example-ro-token",
+            true,
+            &[],
+            AuditLogger::new(SERVICE_NAME),
+        ));
+        let mut reg_ro = ToolRegistry::new();
+        tools::register_all(&mut reg_ro, Arc::clone(&client_ro));
+        assert_eq!(reg_ro.len(), 14);
+        for def in reg_ro.list() {
+            assert!(def.annotations.read_only_hint);
+            assert!(!def.annotations.destructive_hint);
+        }
+        // Defense-in-depth: client itself rejects mutating HTTP calls in read-only mode
+        assert!(client_ro.delete("/servers/101").await.is_err());
+        assert!(client_ro
+            .post_json("/servers/101/actions/reboot", None)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn read_only_tools_still_work_and_validate() {
+        let (base, _) = spawn_mock_hetzner().await;
+        let client = Arc::new(HetznerClient::new_for_test(
+            base,
+            "example-ro-token",
+            false,
+            &[],
+            AuditLogger::new(SERVICE_NAME),
         ));
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
-
-        assert_eq!(reg.len(), 14);
-        for def in reg.list() {
-            assert!(
-                def.annotations.read_only_hint,
-                "{} must be read-only",
-                def.name
-            );
-            assert!(
-                !def.annotations.destructive_hint,
-                "{} must not be destructive",
-                def.name
-            );
-        }
 
         let servers = reg
             .get("list_servers")
@@ -115,7 +260,6 @@ mod tests {
             .unwrap();
         assert_eq!(detail["server"]["id"], 101);
 
-        // Negative server_id rejected
         assert!(reg
             .get("get_server")
             .unwrap()
@@ -123,7 +267,6 @@ mod tests {
             .await
             .is_err());
 
-        // Invalid sort rejected
         assert!(reg
             .get("list_actions")
             .unwrap()
@@ -138,5 +281,274 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pricing["pricing"]["currency"], "EUR");
+    }
+
+    #[tokio::test]
+    async fn delete_server_guards_and_audit_log() {
+        let (base, mock) = spawn_mock_hetzner().await;
+        let audit_path = test_audit_path("delete");
+        let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
+        let client = Arc::new(HetznerClient::new_for_test(
+            base,
+            "example-rw-token",
+            false,
+            &["hel1", "999"],
+            audit,
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        let tool = reg.get("delete_server").unwrap();
+
+        // 1. Name mismatch (case-sensitive) rejected before DELETE
+        let err = tool
+            .call(json!({ "server_id": 101, "confirm_server_name": "Edge-01" }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("does not match"));
+        assert_eq!(mock.delete_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Protected server rejected even with exact confirm_server_name
+        let err = tool
+            .call(json!({ "server_id": 202, "confirm_server_name": "hel1" }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("HETZNER_PROTECTED_SERVERS"));
+        assert_eq!(mock.delete_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Protected server by numeric ID rejected
+        let err = tool
+            .call(json!({ "server_id": 999, "confirm_server_name": "unknown" }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("HETZNER_PROTECTED_SERVERS"));
+        assert_eq!(mock.delete_calls.load(Ordering::SeqCst), 0);
+
+        // 4. Invalid server_id / empty confirm_server_name rejected
+        assert!(tool
+            .call(json!({ "server_id": 0, "confirm_server_name": "edge-01" }))
+            .await
+            .is_err());
+        assert!(tool
+            .call(json!({ "server_id": 101, "confirm_server_name": "   " }))
+            .await
+            .is_err());
+
+        // 5. Valid delete succeeds and emits structured JSON audit event
+        let resp = tool
+            .call(json!({ "server_id": 101, "confirm_server_name": "edge-01" }))
+            .await
+            .unwrap();
+        assert_eq!(resp["action"]["id"], 9001);
+        assert_eq!(mock.delete_calls.load(Ordering::SeqCst), 1);
+
+        let events = read_audit_events(&audit_path);
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0]["outcome"], "blocked");
+        assert_eq!(events[1]["outcome"], "blocked");
+        assert_eq!(events[2]["outcome"], "blocked");
+        assert_eq!(events[3]["tool"], "delete_server");
+        assert_eq!(events[3]["action"], "delete_server");
+        assert_eq!(events[3]["outcome"], "ok");
+        assert_eq!(events[3]["details"]["server_id"], 101);
+        assert_eq!(events[3]["details"]["server_name"], "edge-01");
+        assert!(events[3]["timestamp"].as_str().unwrap().ends_with('Z'));
+
+        let _ = std::fs::remove_file(&audit_path);
+    }
+
+    #[tokio::test]
+    async fn power_action_server_validates_enum_and_audits() {
+        let (base, mock) = spawn_mock_hetzner().await;
+        let audit_path = test_audit_path("power");
+        let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
+        let client = Arc::new(HetznerClient::new_for_test(
+            base,
+            "example-rw-token",
+            false,
+            &[],
+            audit,
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        let tool = reg.get("power_action_server").unwrap();
+
+        // Invalid enum values rejected
+        assert!(tool
+            .call(json!({ "server_id": 101, "action": "reset" }))
+            .await
+            .is_err());
+        assert!(tool
+            .call(json!({ "server_id": 101, "action": "../delete" }))
+            .await
+            .is_err());
+        assert!(tool
+            .call(json!({ "server_id": 0, "action": "reboot" }))
+            .await
+            .is_err());
+        assert!(mock.power_calls.lock().await.is_empty());
+
+        // Valid actions succeed
+        for act in ["poweron", "shutdown", "reboot", "poweroff"] {
+            let resp = tool
+                .call(json!({ "server_id": 101, "action": act }))
+                .await
+                .unwrap();
+            assert_eq!(resp["action"]["command"], act);
+        }
+
+        assert_eq!(mock.power_calls.lock().await.len(), 4);
+        let events = read_audit_events(&audit_path);
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[2]["tool"], "power_action_server");
+        assert_eq!(events[2]["action"], "reboot");
+        assert_eq!(events[2]["outcome"], "ok");
+
+        let _ = std::fs::remove_file(&audit_path);
+    }
+
+    #[tokio::test]
+    async fn change_server_type_validates_and_audits() {
+        let (base, mock) = spawn_mock_hetzner().await;
+        let audit_path = test_audit_path("change-type");
+        let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
+        let client = Arc::new(HetznerClient::new_for_test(
+            base,
+            "example-rw-token",
+            false,
+            &[],
+            audit,
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        let tool = reg.get("change_server_type").unwrap();
+
+        // Invalid server_type format rejected
+        assert!(tool
+            .call(json!({
+                "server_id": 101,
+                "server_type": "CX22",
+                "upgrade_disk": false,
+                "confirm_server_name": "edge-01"
+            }))
+            .await
+            .is_err());
+        assert!(tool
+            .call(json!({
+                "server_id": 101,
+                "server_type": "cx22;rm",
+                "upgrade_disk": false,
+                "confirm_server_name": "edge-01"
+            }))
+            .await
+            .is_err());
+
+        // Name mismatch rejected
+        assert!(tool
+            .call(json!({
+                "server_id": 101,
+                "server_type": "cx22",
+                "upgrade_disk": false,
+                "confirm_server_name": "wrong-name"
+            }))
+            .await
+            .is_err());
+        assert!(mock.change_type_calls.lock().await.is_empty());
+
+        // Valid resize succeeds
+        let resp = tool
+            .call(json!({
+                "server_id": 101,
+                "server_type": "cx22",
+                "upgrade_disk": false,
+                "confirm_server_name": "edge-01"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(resp["action"]["id"], 9002);
+
+        let calls = mock.change_type_calls.lock().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, 101);
+        assert_eq!(calls[0].1["server_type"], "cx22");
+        assert_eq!(calls[0].1["upgrade_disk"], false);
+
+        let events = read_audit_events(&audit_path);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["outcome"], "blocked");
+        assert_eq!(events[1]["tool"], "change_server_type");
+        assert_eq!(events[1]["outcome"], "ok");
+        assert_eq!(events[1]["details"]["server_type"], "cx22");
+
+        let _ = std::fs::remove_file(&audit_path);
+    }
+
+    #[tokio::test]
+    async fn create_server_snapshot_validates_and_audits() {
+        let (base, mock) = spawn_mock_hetzner().await;
+        let audit_path = test_audit_path("snapshot");
+        let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
+        let client = Arc::new(HetznerClient::new_for_test(
+            base,
+            "example-rw-token",
+            false,
+            &[],
+            audit,
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        let tool = reg.get("create_server_snapshot").unwrap();
+
+        // Empty description rejected
+        assert!(tool
+            .call(json!({ "server_id": 101, "description": "   " }))
+            .await
+            .is_err());
+
+        // Too-long description (> 200 chars) rejected
+        let long_desc = "a".repeat(201);
+        assert!(tool
+            .call(json!({ "server_id": 101, "description": long_desc }))
+            .await
+            .is_err());
+
+        // Control chars rejected
+        assert!(tool
+            .call(json!({ "server_id": 101, "description": "snap\n1" }))
+            .await
+            .is_err());
+        assert!(mock.snapshot_calls.lock().await.is_empty());
+
+        // Valid snapshot succeeds
+        let resp = tool
+            .call(json!({ "server_id": 101, "description": "pre-upgrade-2026-12-22" }))
+            .await
+            .unwrap();
+        assert_eq!(resp["image"]["id"], 7001);
+
+        let calls = mock.snapshot_calls.lock().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, 101);
+        assert_eq!(calls[0].1["type"], "snapshot");
+        assert_eq!(calls[0].1["description"], "pre-upgrade-2026-12-22");
+
+        let events = read_audit_events(&audit_path);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["tool"], "create_server_snapshot");
+        assert_eq!(events[0]["outcome"], "ok");
+        assert_eq!(
+            events[0]["details"]["description"],
+            "pre-upgrade-2026-12-22"
+        );
+
+        let _ = std::fs::remove_file(&audit_path);
+    }
+
+    #[test]
+    fn protected_servers_parser_handles_whitespace_and_case() {
+        let set = parse_protected_servers(" hel1 , , 12345 , Edge-Prod ");
+        assert!(set.contains("hel1"));
+        assert!(set.contains("12345"));
+        assert!(set.contains("edge-prod"));
+        assert_eq!(set.len(), 3);
     }
 }

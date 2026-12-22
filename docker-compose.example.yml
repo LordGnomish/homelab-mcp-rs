@@ -46,6 +46,8 @@ services:
       MCP_BEARER_TOKEN: "${HETZNER_MCP_BEARER_TOKEN}"
       MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,hetzner-mcp.example.com"
       HETZNER_API_TOKEN: "${HETZNER_API_TOKEN}"
+      HETZNER_READ_ONLY: "${HETZNER_READ_ONLY:-false}"
+      HETZNER_PROTECTED_SERVERS: "${HETZNER_PROTECTED_SERVERS:-}"
     mem_limit: 64m
     cpus: 0.5
 
