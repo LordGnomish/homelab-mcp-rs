@@ -1,0 +1,131 @@
+use std::str::FromStr;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use mcp_core::error::McpError;
+use mcp_core::server::HealthProbe;
+use serde_json::{json, Value};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{PgPool, Row};
+
+#[derive(Clone)]
+pub struct TeslaMateClient {
+    pool: PgPool,
+    statement_timeout_ms: u64,
+}
+
+impl TeslaMateClient {
+    pub fn from_env() -> Result<Self, McpError> {
+        let database_url = std::env::var("TESLAMATE_DATABASE_URL")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if database_url.is_empty() {
+            return Err(McpError::Config(
+                "TESLAMATE_DATABASE_URL is required".to_string(),
+            ));
+        }
+
+        let statement_timeout_ms: u64 = std::env::var("TESLAMATE_STATEMENT_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5_000)
+            .clamp(500, 30_000);
+
+        let max_connections: u32 = std::env::var("TESLAMATE_MAX_CONNECTIONS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5)
+            .clamp(1, 20);
+
+        Self::from_url(&database_url, statement_timeout_ms, max_connections)
+    }
+
+    /// Construct a strictly read-only lazy Postgres connection pool.
+    /// Enforces `default_transaction_read_only=on` and `statement_timeout` at session startup.
+    pub fn from_url(
+        database_url: &str,
+        statement_timeout_ms: u64,
+        max_connections: u32,
+    ) -> Result<Self, McpError> {
+        let timeout_str = statement_timeout_ms.to_string();
+        let options = PgConnectOptions::from_str(database_url)
+            .map_err(|e| McpError::Config(format!("Invalid TESLAMATE_DATABASE_URL: {e}")))?
+            .options([
+                ("default_transaction_read_only", "on"),
+                ("statement_timeout", timeout_str.as_str()),
+            ]);
+
+        let pool = PgPoolOptions::new()
+            .max_connections(max_connections)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_lazy_with(options);
+
+        Ok(Self {
+            pool,
+            statement_timeout_ms,
+        })
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    pub fn statement_timeout_ms(&self) -> u64 {
+        self.statement_timeout_ms
+    }
+
+    pub async fn db_health(&self) -> Result<Value, McpError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                current_user::text AS db_user,
+                current_setting('transaction_read_only')::text AS tx_read_only,
+                current_setting('default_transaction_read_only')::text AS default_read_only,
+                current_setting('statement_timeout')::text AS stmt_timeout,
+                (SELECT COUNT(*)::bigint FROM cars) AS cars_count,
+                (SELECT COUNT(*)::bigint FROM drives) AS drives_count,
+                (SELECT COUNT(*)::bigint FROM charging_processes) AS charges_count,
+                (SELECT to_char(MAX(date) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') FROM positions) AS latest_position_utc
+            "#,
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| sanitize_db_error("health check", &e))?;
+
+        Ok(json!({
+            "db_user": row.try_get::<String, _>("db_user").unwrap_or_default(),
+            "transaction_read_only": row.try_get::<String, _>("tx_read_only").unwrap_or_default(),
+            "default_transaction_read_only": row.try_get::<String, _>("default_read_only").unwrap_or_default(),
+            "statement_timeout": row.try_get::<String, _>("stmt_timeout").unwrap_or_default(),
+            "counts": {
+                "cars": row.try_get::<i64, _>("cars_count").unwrap_or(0),
+                "drives": row.try_get::<i64, _>("drives_count").unwrap_or(0),
+                "charging_processes": row.try_get::<i64, _>("charges_count").unwrap_or(0),
+            },
+            "latest_position_utc": row.try_get::<Option<String>, _>("latest_position_utc").unwrap_or(None),
+        }))
+    }
+}
+
+#[async_trait]
+impl HealthProbe for TeslaMateClient {
+    async fn check(&self) -> (bool, bool) {
+        let ok = sqlx::query_scalar::<_, i32>("SELECT 1")
+            .fetch_one(&self.pool)
+            .await
+            .is_ok();
+        (true, ok)
+    }
+}
+
+/// Log raw `sqlx::Error` server-side and return a sanitized upstream error without DB internals.
+pub(crate) fn sanitize_db_error(operation: &str, err: &sqlx::Error) -> McpError {
+    tracing::error!(operation = operation, error = %err, "TeslaMate database query failed");
+    McpError::Upstream {
+        status: 503,
+        message: format!(
+            "TeslaMate database unavailable during {operation}; check server logs for details"
+        ),
+    }
+}

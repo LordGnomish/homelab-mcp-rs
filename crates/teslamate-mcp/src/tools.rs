@@ -1,0 +1,816 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use mcp_core::error::McpError;
+use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
+use serde_json::{json, Value};
+use sqlx::Row;
+
+use crate::client::TeslaMateClient;
+
+fn opt_i32(args: &Value, key: &str) -> Result<Option<i32>, McpError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .ok_or_else(|| McpError::Validation(format!("'{key}' must be an integer")))?;
+            i32::try_from(n)
+                .map(Some)
+                .map_err(|_| McpError::Validation(format!("'{key}' out of 32-bit integer range")))
+        }
+    }
+}
+
+fn req_pos_i32(args: &Value, key: &str) -> Result<i32, McpError> {
+    let n = opt_i32(args, key)?
+        .ok_or_else(|| McpError::Validation(format!("Missing required integer '{key}'")))?;
+    if n <= 0 {
+        return Err(McpError::Validation(format!(
+            "'{key}' must be a positive integer"
+        )));
+    }
+    Ok(n)
+}
+
+fn opt_pos_i32(args: &Value, key: &str) -> Result<Option<i32>, McpError> {
+    match opt_i32(args, key)? {
+        None => Ok(None),
+        Some(n) if n > 0 => Ok(Some(n)),
+        Some(_) => Err(McpError::Validation(format!(
+            "'{key}' must be a positive integer"
+        ))),
+    }
+}
+
+fn clamp_i32(args: &Value, key: &str, default: i32, min: i32, max: i32) -> Result<i32, McpError> {
+    let val = opt_i32(args, key)?.unwrap_or(default);
+    if !(min..=max).contains(&val) {
+        return Err(McpError::Validation(format!(
+            "'{key}' must be between {min} and {max}"
+        )));
+    }
+    Ok(val)
+}
+
+fn map_db_err(e: sqlx::Error) -> McpError {
+    crate::client::sanitize_db_error("query", &e)
+}
+
+// 1. list_cars
+struct ListCarsTool(Arc<TeslaMateClient>);
+
+#[async_trait]
+impl ToolHandler for ListCarsTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "list_cars".to_string(),
+            description:
+                "List all vehicles tracked in TeslaMate with latest odometer and efficiency."
+                    .to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, _args: Value) -> Result<Value, McpError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                c.id,
+                c.name,
+                c.model,
+                c.trim_badging,
+                c.efficiency::double precision AS efficiency,
+                (SELECT p.odometer::double precision FROM positions p WHERE p.car_id = c.id ORDER BY p.date DESC LIMIT 1) AS odometer_km,
+                (SELECT p.battery_level FROM positions p WHERE p.car_id = c.id ORDER BY p.date DESC LIMIT 1) AS battery_level
+            FROM cars c
+            ORDER BY c.id ASC
+            "#,
+        )
+        .fetch_all(self.0.pool())
+        .await
+        .map_err(map_db_err)?;
+
+        let cars: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "id": r.try_get::<i32, _>("id").unwrap_or(0),
+                    "name": r.try_get::<Option<String>, _>("name").unwrap_or(None),
+                    "model": r.try_get::<Option<String>, _>("model").unwrap_or(None),
+                    "trim_badging": r.try_get::<Option<String>, _>("trim_badging").unwrap_or(None),
+                    "efficiency_wh_per_km": r.try_get::<Option<f64>, _>("efficiency").unwrap_or(None),
+                    "odometer_km": r.try_get::<Option<f64>, _>("odometer_km").unwrap_or(None),
+                    "battery_level_pct": r.try_get::<Option<i16>, _>("battery_level").unwrap_or(None),
+                })
+            })
+            .collect();
+        Ok(json!({ "count": cars.len(), "cars": cars }))
+    }
+}
+
+// 2. get_car_status
+struct GetCarStatusTool(Arc<TeslaMateClient>);
+
+#[async_trait]
+impl ToolHandler for GetCarStatusTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "get_car_status".to_string(),
+            description:
+                "Get latest telemetry snapshot for a vehicle (SoC, ranges, state, temps, odometer)."
+                    .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "car_id": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["car_id"]
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let car_id = req_pos_i32(&args, "car_id")?;
+        let row = sqlx::query(
+            r#"
+            SELECT
+                c.id,
+                c.name,
+                c.model,
+                p.battery_level,
+                p.usable_battery_level,
+                p.rated_battery_range_km::double precision AS rated_range_km,
+                p.est_battery_range_km::double precision AS est_range_km,
+                p.odometer::double precision AS odometer_km,
+                p.outside_temp::double precision AS outside_temp_c,
+                p.inside_temp::double precision AS inside_temp_c,
+                p.latitude::double precision AS latitude,
+                p.longitude::double precision AS longitude,
+                to_char(p.date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS recorded_at_utc,
+                (SELECT s.state::text FROM states s WHERE s.car_id = c.id ORDER BY s.start_date DESC LIMIT 1) AS current_state
+            FROM cars c
+            LEFT JOIN LATERAL (
+                SELECT * FROM positions WHERE car_id = c.id ORDER BY date DESC LIMIT 1
+            ) p ON TRUE
+            WHERE c.id = $1
+            "#,
+        )
+        .bind(car_id)
+        .fetch_optional(self.0.pool())
+        .await
+        .map_err(map_db_err)?;
+
+        let r = row.ok_or_else(|| McpError::NotFound(format!("car_id {car_id} not found")))?;
+        Ok(json!({
+            "car_id": r.try_get::<i32, _>("id").unwrap_or(car_id),
+            "name": r.try_get::<Option<String>, _>("name").unwrap_or(None),
+            "model": r.try_get::<Option<String>, _>("model").unwrap_or(None),
+            "state": r.try_get::<Option<String>, _>("current_state").unwrap_or(None),
+            "battery_level_pct": r.try_get::<Option<i16>, _>("battery_level").unwrap_or(None),
+            "usable_battery_level_pct": r.try_get::<Option<i16>, _>("usable_battery_level").unwrap_or(None),
+            "rated_range_km": r.try_get::<Option<f64>, _>("rated_range_km").unwrap_or(None),
+            "est_range_km": r.try_get::<Option<f64>, _>("est_range_km").unwrap_or(None),
+            "odometer_km": r.try_get::<Option<f64>, _>("odometer_km").unwrap_or(None),
+            "outside_temp_c": r.try_get::<Option<f64>, _>("outside_temp_c").unwrap_or(None),
+            "inside_temp_c": r.try_get::<Option<f64>, _>("inside_temp_c").unwrap_or(None),
+            "latitude": r.try_get::<Option<f64>, _>("latitude").unwrap_or(None),
+            "longitude": r.try_get::<Option<f64>, _>("longitude").unwrap_or(None),
+            "recorded_at_utc": r.try_get::<Option<String>, _>("recorded_at_utc").unwrap_or(None),
+        }))
+    }
+}
+
+// 3. list_drives
+struct ListDrivesTool(Arc<TeslaMateClient>);
+
+#[async_trait]
+impl ToolHandler for ListDrivesTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "list_drives".to_string(),
+            description:
+                "List recent drives for a car with distance, duration, speed, and temperature."
+                    .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "car_id": { "type": "integer", "minimum": 1 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 }
+                }
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let car_id = opt_pos_i32(&args, "car_id")?;
+        let limit = clamp_i32(&args, "limit", 20, 1, 200)?;
+
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                d.id,
+                d.car_id,
+                to_char(d.start_date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS start_utc,
+                to_char(d.end_date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS end_utc,
+                d.distance::double precision AS distance_km,
+                d.duration_min,
+                d.speed_max,
+                d.outside_temp_avg::double precision AS outside_temp_avg_c,
+                d.start_rated_range_km::double precision AS start_range_km,
+                d.end_rated_range_km::double precision AS end_range_km
+            FROM drives d
+            WHERE ($1::int IS NULL OR d.car_id = $1)
+            ORDER BY d.start_date DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(car_id)
+        .bind(limit)
+        .fetch_all(self.0.pool())
+        .await
+        .map_err(map_db_err)?;
+
+        let drives: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "id": r.try_get::<i32, _>("id").unwrap_or(0),
+                    "car_id": r.try_get::<i32, _>("car_id").unwrap_or(0),
+                    "start_utc": r.try_get::<Option<String>, _>("start_utc").unwrap_or(None),
+                    "end_utc": r.try_get::<Option<String>, _>("end_utc").unwrap_or(None),
+                    "distance_km": r.try_get::<Option<f64>, _>("distance_km").unwrap_or(None),
+                    "duration_min": r.try_get::<Option<i16>, _>("duration_min").unwrap_or(None),
+                    "speed_max_kmh": r.try_get::<Option<i16>, _>("speed_max").unwrap_or(None),
+                    "outside_temp_avg_c": r.try_get::<Option<f64>, _>("outside_temp_avg_c").unwrap_or(None),
+                    "start_range_km": r.try_get::<Option<f64>, _>("start_range_km").unwrap_or(None),
+                    "end_range_km": r.try_get::<Option<f64>, _>("end_range_km").unwrap_or(None),
+                })
+            })
+            .collect();
+        Ok(json!({ "count": drives.len(), "drives": drives }))
+    }
+}
+
+// 4. get_drive_details
+struct GetDriveDetailsTool(Arc<TeslaMateClient>);
+
+#[async_trait]
+impl ToolHandler for GetDriveDetailsTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "get_drive_details".to_string(),
+            description: "Get detailed telemetry summary for a single drive_id.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "drive_id": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["drive_id"]
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let drive_id = req_pos_i32(&args, "drive_id")?;
+        let row = sqlx::query(
+            r#"
+            SELECT
+                d.id,
+                d.car_id,
+                to_char(d.start_date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS start_utc,
+                to_char(d.end_date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS end_utc,
+                d.distance::double precision AS distance_km,
+                d.duration_min,
+                d.speed_max,
+                d.power_max,
+                d.power_min,
+                d.outside_temp_avg::double precision AS outside_temp_avg_c,
+                d.inside_temp_avg::double precision AS inside_temp_avg_c,
+                d.ascent,
+                d.descent,
+                d.start_km::double precision AS start_odometer_km,
+                d.end_km::double precision AS end_odometer_km
+            FROM drives d
+            WHERE d.id = $1
+            "#,
+        )
+        .bind(drive_id)
+        .fetch_optional(self.0.pool())
+        .await
+        .map_err(map_db_err)?;
+
+        let r = row.ok_or_else(|| McpError::NotFound(format!("drive_id {drive_id} not found")))?;
+        Ok(json!({
+            "id": r.try_get::<i32, _>("id").unwrap_or(drive_id),
+            "car_id": r.try_get::<i32, _>("car_id").unwrap_or(0),
+            "start_utc": r.try_get::<Option<String>, _>("start_utc").unwrap_or(None),
+            "end_utc": r.try_get::<Option<String>, _>("end_utc").unwrap_or(None),
+            "distance_km": r.try_get::<Option<f64>, _>("distance_km").unwrap_or(None),
+            "duration_min": r.try_get::<Option<i16>, _>("duration_min").unwrap_or(None),
+            "speed_max_kmh": r.try_get::<Option<i16>, _>("speed_max").unwrap_or(None),
+            "power_max_kw": r.try_get::<Option<i16>, _>("power_max").unwrap_or(None),
+            "power_min_kw": r.try_get::<Option<i16>, _>("power_min").unwrap_or(None),
+            "outside_temp_avg_c": r.try_get::<Option<f64>, _>("outside_temp_avg_c").unwrap_or(None),
+            "inside_temp_avg_c": r.try_get::<Option<f64>, _>("inside_temp_avg_c").unwrap_or(None),
+            "ascent_m": r.try_get::<Option<i32>, _>("ascent").unwrap_or(None),
+            "descent_m": r.try_get::<Option<i32>, _>("descent").unwrap_or(None),
+            "start_odometer_km": r.try_get::<Option<f64>, _>("start_odometer_km").unwrap_or(None),
+            "end_odometer_km": r.try_get::<Option<f64>, _>("end_odometer_km").unwrap_or(None),
+        }))
+    }
+}
+
+// 5. list_charges
+struct ListChargesTool(Arc<TeslaMateClient>);
+
+#[async_trait]
+impl ToolHandler for ListChargesTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "list_charges".to_string(),
+            description:
+                "List recent charging sessions with kWh added/used, SoC, duration, and cost."
+                    .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "car_id": { "type": "integer", "minimum": 1 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 }
+                }
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let car_id = opt_pos_i32(&args, "car_id")?;
+        let limit = clamp_i32(&args, "limit", 20, 1, 200)?;
+
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                cp.id,
+                cp.car_id,
+                to_char(cp.start_date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS start_utc,
+                to_char(cp.end_date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS end_utc,
+                cp.charge_energy_added::double precision AS kwh_added,
+                cp.charge_energy_used::double precision AS kwh_used,
+                cp.start_battery_level,
+                cp.end_battery_level,
+                cp.duration_min,
+                cp.cost::double precision AS cost,
+                g.name AS geofence_name
+            FROM charging_processes cp
+            LEFT JOIN geofences g ON g.id = cp.geofence_id
+            WHERE ($1::int IS NULL OR cp.car_id = $1)
+            ORDER BY cp.start_date DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(car_id)
+        .bind(limit)
+        .fetch_all(self.0.pool())
+        .await
+        .map_err(map_db_err)?;
+
+        let charges: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "id": r.try_get::<i32, _>("id").unwrap_or(0),
+                    "car_id": r.try_get::<i32, _>("car_id").unwrap_or(0),
+                    "start_utc": r.try_get::<Option<String>, _>("start_utc").unwrap_or(None),
+                    "end_utc": r.try_get::<Option<String>, _>("end_utc").unwrap_or(None),
+                    "kwh_added": r.try_get::<Option<f64>, _>("kwh_added").unwrap_or(None),
+                    "kwh_used": r.try_get::<Option<f64>, _>("kwh_used").unwrap_or(None),
+                    "start_battery_level": r.try_get::<Option<i16>, _>("start_battery_level").unwrap_or(None),
+                    "end_battery_level": r.try_get::<Option<i16>, _>("end_battery_level").unwrap_or(None),
+                    "duration_min": r.try_get::<Option<i16>, _>("duration_min").unwrap_or(None),
+                    "cost": r.try_get::<Option<f64>, _>("cost").unwrap_or(None),
+                    "geofence_name": r.try_get::<Option<String>, _>("geofence_name").unwrap_or(None),
+                })
+            })
+            .collect();
+        Ok(json!({ "count": charges.len(), "charges": charges }))
+    }
+}
+
+// 6. get_battery_health
+struct GetBatteryHealthTool(Arc<TeslaMateClient>);
+
+#[async_trait]
+impl ToolHandler for GetBatteryHealthTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "get_battery_health".to_string(),
+            description:
+                "Analyze battery capacity/degradation from charging_processes and positions."
+                    .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "car_id": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["car_id"]
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let car_id = req_pos_i32(&args, "car_id")?;
+        let row = sqlx::query(
+            r#"
+            SELECT
+                COUNT(*)::bigint AS total_charges,
+                COALESCE(SUM(charge_energy_added), 0)::double precision AS total_kwh_added,
+                MAX(end_rated_range_km)::double precision AS max_rated_range_km,
+                AVG(CASE WHEN end_battery_level > 0 THEN (end_rated_range_km * 100.0 / end_battery_level) END)::double precision AS avg_100pct_rated_range_km
+            FROM charging_processes
+            WHERE car_id = $1 AND end_battery_level >= 50
+            "#,
+        )
+        .bind(car_id)
+        .fetch_one(self.0.pool())
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(json!({
+            "car_id": car_id,
+            "total_charges_over_50pct": row.try_get::<i64, _>("total_charges").unwrap_or(0),
+            "total_kwh_added": row.try_get::<f64, _>("total_kwh_added").unwrap_or(0.0),
+            "max_rated_range_km": row.try_get::<Option<f64>, _>("max_rated_range_km").unwrap_or(None),
+            "avg_projected_100pct_range_km": row.try_get::<Option<f64>, _>("avg_100pct_rated_range_km").unwrap_or(None),
+        }))
+    }
+}
+
+// 7. get_efficiency_stats
+struct GetEfficiencyStatsTool(Arc<TeslaMateClient>);
+
+#[async_trait]
+impl ToolHandler for GetEfficiencyStatsTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "get_efficiency_stats".to_string(),
+            description: "Get driving efficiency breakdown over the past N days (1..=365)."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "car_id": { "type": "integer", "minimum": 1 },
+                    "days": { "type": "integer", "minimum": 1, "maximum": 365, "default": 30 }
+                },
+                "required": ["car_id"]
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let car_id = req_pos_i32(&args, "car_id")?;
+        let days = clamp_i32(&args, "days", 30, 1, 365)?;
+
+        let row = sqlx::query(
+            r#"
+            SELECT
+                COUNT(*)::bigint AS drive_count,
+                COALESCE(SUM(distance), 0)::double precision AS total_km,
+                COALESCE(SUM(start_rated_range_km - end_rated_range_km), 0)::double precision AS rated_range_used_km,
+                AVG(outside_temp_avg)::double precision AS avg_outside_temp_c
+            FROM drives
+            WHERE car_id = $1
+              AND start_date >= NOW() - make_interval(days => $2)
+              AND distance > 0.5
+            "#,
+        )
+        .bind(car_id)
+        .bind(days)
+        .fetch_one(self.0.pool())
+        .await
+        .map_err(map_db_err)?;
+
+        let total_km = row.try_get::<f64, _>("total_km").unwrap_or(0.0);
+        let range_used = row.try_get::<f64, _>("rated_range_used_km").unwrap_or(0.0);
+        let efficiency_ratio = if range_used > 0.0 {
+            Some((total_km / range_used) * 100.0)
+        } else {
+            None
+        };
+
+        Ok(json!({
+            "car_id": car_id,
+            "days": days,
+            "drive_count": row.try_get::<i64, _>("drive_count").unwrap_or(0),
+            "total_km": total_km,
+            "rated_range_used_km": range_used,
+            "efficiency_pct": efficiency_ratio,
+            "avg_outside_temp_c": row.try_get::<Option<f64>, _>("avg_outside_temp_c").unwrap_or(None),
+        }))
+    }
+}
+
+// 8. get_vampire_drain
+struct GetVampireDrainTool(Arc<TeslaMateClient>);
+
+#[async_trait]
+impl ToolHandler for GetVampireDrainTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "get_vampire_drain".to_string(),
+            description: "Analyze parked/standby vampire drain over the past N days (1..=365)."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "car_id": { "type": "integer", "minimum": 1 },
+                    "days": { "type": "integer", "minimum": 1, "maximum": 365, "default": 30 }
+                },
+                "required": ["car_id"]
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let car_id = req_pos_i32(&args, "car_id")?;
+        let days = clamp_i32(&args, "days", 30, 1, 365)?;
+
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                s.state::text AS state,
+                COUNT(*)::bigint AS intervals,
+                COALESCE(SUM(EXTRACT(EPOCH FROM (COALESCE(s.end_date, NOW()) - s.start_date)) / 3600.0), 0)::double precision AS total_hours
+            FROM states s
+            WHERE s.car_id = $1
+              AND s.start_date >= NOW() - make_interval(days => $2)
+              AND s.state IN ('asleep', 'online', 'suspended')
+            GROUP BY s.state
+            ORDER BY total_hours DESC
+            "#,
+        )
+        .bind(car_id)
+        .bind(days)
+        .fetch_all(self.0.pool())
+        .await
+        .map_err(map_db_err)?;
+
+        let breakdown: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "state": r.try_get::<String, _>("state").unwrap_or_default(),
+                    "intervals": r.try_get::<i64, _>("intervals").unwrap_or(0),
+                    "total_hours": r.try_get::<f64, _>("total_hours").unwrap_or(0.0),
+                })
+            })
+            .collect();
+
+        Ok(json!({ "car_id": car_id, "days": days, "parked_states": breakdown }))
+    }
+}
+
+// 9. get_monthly_summary
+struct GetMonthlySummaryTool(Arc<TeslaMateClient>);
+
+#[async_trait]
+impl ToolHandler for GetMonthlySummaryTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "get_monthly_summary".to_string(),
+            description:
+                "Monthly rollup of km driven, drive count, kWh charged, and charging cost."
+                    .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "car_id": { "type": "integer", "minimum": 1 },
+                    "months": { "type": "integer", "minimum": 1, "maximum": 60, "default": 12 }
+                },
+                "required": ["car_id"]
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let car_id = req_pos_i32(&args, "car_id")?;
+        let months = clamp_i32(&args, "months", 12, 1, 60)?;
+
+        let rows = sqlx::query(
+            r#"
+            WITH drive_m AS (
+                SELECT
+                    to_char(date_trunc('month', start_date), 'YYYY-MM') AS month,
+                    COUNT(*)::bigint AS drives,
+                    COALESCE(SUM(distance), 0)::double precision AS km_driven
+                FROM drives
+                WHERE car_id = $1 AND start_date >= NOW() - make_interval(months => $2)
+                GROUP BY 1
+            ),
+            charge_m AS (
+                SELECT
+                    to_char(date_trunc('month', start_date), 'YYYY-MM') AS month,
+                    COUNT(*)::bigint AS charges,
+                    COALESCE(SUM(charge_energy_added), 0)::double precision AS kwh_added,
+                    COALESCE(SUM(cost), 0)::double precision AS total_cost
+                FROM charging_processes
+                WHERE car_id = $1 AND start_date >= NOW() - make_interval(months => $2)
+                GROUP BY 1
+            )
+            SELECT
+                COALESCE(d.month, c.month) AS month,
+                COALESCE(d.drives, 0) AS drives,
+                COALESCE(d.km_driven, 0.0) AS km_driven,
+                COALESCE(c.charges, 0) AS charges,
+                COALESCE(c.kwh_added, 0.0) AS kwh_added,
+                COALESCE(c.total_cost, 0.0) AS total_cost
+            FROM drive_m d
+            FULL OUTER JOIN charge_m c ON d.month = c.month
+            ORDER BY month DESC
+            "#,
+        )
+        .bind(car_id)
+        .bind(months)
+        .fetch_all(self.0.pool())
+        .await
+        .map_err(map_db_err)?;
+
+        let summary: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "month": r.try_get::<String, _>("month").unwrap_or_default(),
+                    "drives": r.try_get::<i64, _>("drives").unwrap_or(0),
+                    "km_driven": r.try_get::<f64, _>("km_driven").unwrap_or(0.0),
+                    "charges": r.try_get::<i64, _>("charges").unwrap_or(0),
+                    "kwh_added": r.try_get::<f64, _>("kwh_added").unwrap_or(0.0),
+                    "total_cost": r.try_get::<f64, _>("total_cost").unwrap_or(0.0),
+                })
+            })
+            .collect();
+
+        Ok(json!({ "car_id": car_id, "months": months, "summary": summary }))
+    }
+}
+
+// 10. list_geofences
+struct ListGeofencesTool(Arc<TeslaMateClient>);
+
+#[async_trait]
+impl ToolHandler for ListGeofencesTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "list_geofences".to_string(),
+            description:
+                "List saved TeslaMate geofences with coordinates, radius, and cost per kWh."
+                    .to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, _args: Value) -> Result<Value, McpError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id,
+                name,
+                latitude::double precision AS latitude,
+                longitude::double precision AS longitude,
+                radius,
+                cost_per_unit::double precision AS cost_per_unit
+            FROM geofences
+            ORDER BY name ASC
+            "#,
+        )
+        .fetch_all(self.0.pool())
+        .await
+        .map_err(map_db_err)?;
+
+        let geofences: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "id": r.try_get::<i32, _>("id").unwrap_or(0),
+                    "name": r.try_get::<String, _>("name").unwrap_or_default(),
+                    "latitude": r.try_get::<Option<f64>, _>("latitude").unwrap_or(None),
+                    "longitude": r.try_get::<Option<f64>, _>("longitude").unwrap_or(None),
+                    "radius_m": r.try_get::<Option<i16>, _>("radius").unwrap_or(None),
+                    "cost_per_unit": r.try_get::<Option<f64>, _>("cost_per_unit").unwrap_or(None),
+                })
+            })
+            .collect();
+
+        Ok(json!({ "count": geofences.len(), "geofences": geofences }))
+    }
+}
+
+// 11. list_software_updates
+struct ListSoftwareUpdatesTool(Arc<TeslaMateClient>);
+
+#[async_trait]
+impl ToolHandler for ListSoftwareUpdatesTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "list_software_updates".to_string(),
+            description: "List Tesla software update history recorded by TeslaMate.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "car_id": { "type": "integer", "minimum": 1 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 }
+                }
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let car_id = opt_pos_i32(&args, "car_id")?;
+        let limit = clamp_i32(&args, "limit", 25, 1, 100)?;
+
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id,
+                car_id,
+                version,
+                to_char(start_date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS start_utc,
+                to_char(end_date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS end_utc
+            FROM updates
+            WHERE ($1::int IS NULL OR car_id = $1)
+            ORDER BY start_date DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(car_id)
+        .bind(limit)
+        .fetch_all(self.0.pool())
+        .await
+        .map_err(map_db_err)?;
+
+        let updates: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "id": r.try_get::<i32, _>("id").unwrap_or(0),
+                    "car_id": r.try_get::<i32, _>("car_id").unwrap_or(0),
+                    "version": r.try_get::<Option<String>, _>("version").unwrap_or(None),
+                    "start_utc": r.try_get::<Option<String>, _>("start_utc").unwrap_or(None),
+                    "end_utc": r.try_get::<Option<String>, _>("end_utc").unwrap_or(None),
+                })
+            })
+            .collect();
+
+        Ok(json!({ "count": updates.len(), "updates": updates }))
+    }
+}
+
+// 12. get_teslamate_health
+struct GetTeslamateHealthTool(Arc<TeslaMateClient>);
+
+#[async_trait]
+impl ToolHandler for GetTeslamateHealthTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "get_teslamate_health".to_string(),
+            description: "Return TeslaMate DB health, read-only enforcement status, row counts, and latest timestamps."
+                .to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, _args: Value) -> Result<Value, McpError> {
+        let mut info = self.0.db_health().await?;
+        if let Some(obj) = info.as_object_mut() {
+            obj.insert(
+                "configured_statement_timeout_ms".to_string(),
+                json!(self.0.statement_timeout_ms()),
+            );
+        }
+        Ok(info)
+    }
+}
+
+pub fn register_all(registry: &mut ToolRegistry, client: Arc<TeslaMateClient>) {
+    registry.register(ListCarsTool(Arc::clone(&client)));
+    registry.register(GetCarStatusTool(Arc::clone(&client)));
+    registry.register(ListDrivesTool(Arc::clone(&client)));
+    registry.register(GetDriveDetailsTool(Arc::clone(&client)));
+    registry.register(ListChargesTool(Arc::clone(&client)));
+    registry.register(GetBatteryHealthTool(Arc::clone(&client)));
+    registry.register(GetEfficiencyStatsTool(Arc::clone(&client)));
+    registry.register(GetVampireDrainTool(Arc::clone(&client)));
+    registry.register(GetMonthlySummaryTool(Arc::clone(&client)));
+    registry.register(ListGeofencesTool(Arc::clone(&client)));
+    registry.register(ListSoftwareUpdatesTool(Arc::clone(&client)));
+    registry.register(GetTeslamateHealthTool(client));
+}
