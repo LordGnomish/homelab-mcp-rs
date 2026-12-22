@@ -194,3 +194,48 @@ pub async fn serve(
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await
 }
+
+/// Initialize structured JSON tracing with `RUST_LOG` env filter (defaults to `info`).
+pub fn init_tracing() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .json()
+        .init();
+}
+
+/// Standard MCP server entrypoint: initializes JSON tracing, loads `ServerConfig`,
+/// constructs the tool registry and health probe via `build`, and starts the HTTP server.
+pub async fn run_service<F, E>(service_name: &str, version: &str, default_port: u16, build: F)
+where
+    F: FnOnce() -> Result<(ToolRegistry, Arc<dyn HealthProbe>), E>,
+    E: std::fmt::Display,
+{
+    init_tracing();
+
+    let config = match ServerConfig::from_env(service_name, version, default_port) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::error!(service = service_name, error = %err, "configuration error");
+            eprintln!("Configuration error: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let (registry, health_probe) = match build() {
+        Ok(parts) => parts,
+        Err(err) => {
+            tracing::error!(service = service_name, error = %err, "client initialization error");
+            eprintln!("{service_name} client error: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(err) = serve(config, registry, health_probe).await {
+        tracing::error!(service = service_name, error = %err, "server exited with error");
+        eprintln!("Server error: {err}");
+        std::process::exit(1);
+    }
+}

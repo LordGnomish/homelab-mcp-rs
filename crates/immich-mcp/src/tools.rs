@@ -1,6 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use mcp_core::args::{opt_bool, opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::validate_no_control_chars;
@@ -26,38 +27,6 @@ pub fn validate_uuid(raw: &str, field: &str) -> Result<String, McpError> {
         )));
     }
     Ok(trimmed.to_ascii_lowercase())
-}
-
-fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, McpError> {
-    args.get(key)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| McpError::Validation(format!("Missing required string '{key}'")))
-}
-
-fn opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, McpError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(McpError::Validation(format!("'{key}' must be a string"))),
-    }
-}
-
-fn opt_bool(args: &Value, key: &str) -> Result<Option<bool>, McpError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(McpError::Validation(format!("'{key}' must be a boolean"))),
-    }
-}
-
-fn opt_i64(args: &Value, key: &str) -> Result<Option<i64>, McpError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_i64()
-            .map(Some)
-            .ok_or_else(|| McpError::Validation(format!("'{key}' must be an integer"))),
-    }
 }
 
 fn validate_uuid_array(args: &Value, key: &str, max_len: usize) -> Result<Vec<String>, McpError> {

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::{validate_no_control_chars, validate_positive_i64};
@@ -9,38 +10,6 @@ use serde_json::{json, Value};
 use urlencoding::encode;
 
 use crate::client::{normalize_webdav_path, NextcloudClient};
-
-fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, McpError> {
-    args.get(key)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| McpError::Validation(format!("Missing required string '{key}'")))
-}
-
-fn opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, McpError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(McpError::Validation(format!("'{key}' must be a string"))),
-    }
-}
-
-fn opt_bool(args: &Value, key: &str, default: bool) -> Result<bool, McpError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(McpError::Validation(format!("'{key}' must be a boolean"))),
-    }
-}
-
-fn opt_i64(args: &Value, key: &str) -> Result<Option<i64>, McpError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_i64()
-            .map(Some)
-            .ok_or_else(|| McpError::Validation(format!("'{key}' must be an integer"))),
-    }
-}
 
 fn validate_date_ymd(raw: &str, field: &str) -> Result<String, McpError> {
     let trimmed = raw.trim();
@@ -232,10 +201,10 @@ impl ToolHandler for ListSharesTool {
         if let Some(p) = opt_str(&args, "path")? {
             query.push(("path".to_string(), normalize_webdav_path(p)?));
         }
-        if opt_bool(&args, "reshares", false)? {
+        if opt_bool_or(&args, "reshares", false)? {
             query.push(("reshares".to_string(), "true".to_string()));
         }
-        if opt_bool(&args, "subfiles", false)? {
+        if opt_bool_or(&args, "subfiles", false)? {
             query.push(("subfiles".to_string(), "true".to_string()));
         }
         self.0
@@ -606,7 +575,7 @@ impl ToolHandler for MovePathTool {
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let src = normalize_webdav_path(req_str(&args, "source_path")?)?;
         let dst = normalize_webdav_path(req_str(&args, "destination_path")?)?;
-        let overwrite = opt_bool(&args, "overwrite", false)?;
+        let overwrite = opt_bool_or(&args, "overwrite", false)?;
         let res = self.0.move_path(&src, &dst, overwrite).await;
         match res {
             Ok(status) => {

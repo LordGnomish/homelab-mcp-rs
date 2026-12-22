@@ -71,6 +71,18 @@ impl ProxmoxClient {
     }
 
     #[cfg(test)]
+    pub fn new_for_test_with_audit(
+        base_url: String,
+        token_id: &str,
+        token_secret: &str,
+        audit: AuditLogger,
+    ) -> Self {
+        let mut client = Self::new_for_test(base_url, token_id, token_secret);
+        client.audit = audit;
+        client
+    }
+
+    #[cfg(test)]
     pub fn new_for_test(base_url: String, token_id: &str, token_secret: &str) -> Self {
         let http = build_http_client(None, 10).expect("test http client");
         Self {

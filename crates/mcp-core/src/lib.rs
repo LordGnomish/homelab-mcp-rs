@@ -1,3 +1,4 @@
+pub mod args;
 pub mod audit;
 pub mod error;
 pub mod protocol;

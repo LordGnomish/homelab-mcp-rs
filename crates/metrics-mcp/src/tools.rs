@@ -1,6 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use mcp_core::args::{opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::validate_no_control_chars;
@@ -45,30 +46,6 @@ fn step_to_seconds(step: &str) -> Option<u64> {
         _ => return None,
     };
     num.checked_mul(mult)
-}
-
-fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, McpError> {
-    args.get(key)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| McpError::Validation(format!("Missing required string '{key}'")))
-}
-
-fn opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, McpError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(McpError::Validation(format!("'{key}' must be a string"))),
-    }
-}
-
-fn opt_i64(args: &Value, key: &str) -> Result<Option<i64>, McpError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_i64()
-            .map(Some)
-            .ok_or_else(|| McpError::Validation(format!("'{key}' must be an integer"))),
-    }
 }
 
 // 1. promql_instant_query
