@@ -11,6 +11,23 @@ use serde_json::{json, Value};
 
 pub const DEFAULT_PROXMOX_BASE_URL: &str = "https://192.0.2.10:8006";
 
+pub fn parse_bool_env(var_name: &str, default: bool) -> Result<bool, McpError> {
+    match std::env::var(var_name) {
+        Err(_) => Ok(default),
+        Ok(raw) => {
+            let v = raw.trim().to_ascii_lowercase();
+            match v.as_str() {
+                "" => Ok(default),
+                "1" | "true" | "yes" => Ok(true),
+                "0" | "false" | "no" => Ok(false),
+                _ => Err(McpError::Config(format!(
+                    "{var_name} must be a boolean (true/false/1/0), got '{raw}'"
+                ))),
+            }
+        }
+    }
+}
+
 fn re_token_id() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -24,6 +41,7 @@ pub struct ProxmoxClient {
     auth_header: String,
     http: reqwest::Client,
     audit: AuditLogger,
+    read_only: bool,
 }
 
 impl ProxmoxClient {
@@ -61,12 +79,14 @@ impl ProxmoxClient {
 
         let fingerprint = std::env::var("PROXMOX_TLS_FINGERPRINT").ok();
         let http = build_http_client(fingerprint.as_deref(), 20)?;
+        let read_only = parse_bool_env("PROXMOX_READ_ONLY", false)?;
 
         Ok(Self {
             base_url,
             auth_header,
             http,
             audit: AuditLogger::new("proxmox-mcp"),
+            read_only,
         })
     }
 
@@ -83,6 +103,18 @@ impl ProxmoxClient {
     }
 
     #[cfg(test)]
+    pub fn new_for_test_read_only(
+        base_url: String,
+        token_id: &str,
+        token_secret: &str,
+        read_only: bool,
+    ) -> Self {
+        let mut client = Self::new_for_test(base_url, token_id, token_secret);
+        client.read_only = read_only;
+        client
+    }
+
+    #[cfg(test)]
     pub fn new_for_test(base_url: String, token_id: &str, token_secret: &str) -> Self {
         let http = build_http_client(None, 10).expect("test http client");
         Self {
@@ -90,11 +122,16 @@ impl ProxmoxClient {
             auth_header: format!("PVEAPIToken={token_id}={token_secret}"),
             http,
             audit: AuditLogger::new("proxmox-mcp"),
+            read_only: false,
         }
     }
 
     pub fn is_configured(&self) -> bool {
         !self.auth_header.is_empty()
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn audit(&self) -> &AuditLogger {
@@ -174,6 +211,39 @@ impl ProxmoxClient {
         audit_details: Value,
     ) -> Result<Value, McpError> {
         match self.request(Method::POST, path, None, form_data).await {
+            Ok(upid) => {
+                self.audit.log(
+                    tool,
+                    target,
+                    action,
+                    "ok",
+                    &json!({"args": audit_details, "upid": upid}),
+                );
+                Ok(json!({ "status": "submitted", "upid": upid }))
+            }
+            Err(err) => {
+                self.audit.log(
+                    tool,
+                    target,
+                    action,
+                    "error",
+                    &json!({"args": audit_details, "error": err.to_string()}),
+                );
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn audited_delete(
+        &self,
+        tool: &str,
+        target: &str,
+        action: &str,
+        path: &str,
+        query: Option<&[(String, String)]>,
+        audit_details: Value,
+    ) -> Result<Value, McpError> {
+        match self.request(Method::DELETE, path, query, None).await {
             Ok(upid) => {
                 self.audit.log(
                     tool,

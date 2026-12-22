@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Production-grade Streamable HTTP MCP server for Proxmox VE (20 tools)."
+description = "Production-grade Streamable HTTP MCP server for Proxmox VE (23 tools)."
 
 [dependencies]
 async-trait.workspace = true
