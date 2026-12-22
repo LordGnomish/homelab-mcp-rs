@@ -22,13 +22,17 @@ mod tests {
     use crate::audit::AuditLogger;
     use crate::error::McpError;
     use crate::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
-    use crate::security::{constant_time_bearer_check, host_allowed, parse_allowed_hosts};
+    use crate::security::{
+        constant_time_bearer_check, host_allowed, origin_allowed, parse_allowed_hosts,
+        parse_allowed_origins,
+    };
     use crate::server::{build_router, HealthProbe, ServerConfig};
     use crate::tls::normalize_sha256_fingerprint;
     use crate::validate::{
         clamp_pagination, validate_disk_path, validate_id, validate_ipv4_or_cidr, validate_mac,
         validate_node_name, validate_port_spec, validate_snapname, validate_upid, validate_vmid,
     };
+    use std::time::Duration;
 
     struct StaticHealth(bool, bool);
 
@@ -66,13 +70,12 @@ mod tests {
     }
 
     fn test_config() -> ServerConfig {
-        ServerConfig {
-            service_name: "test-mcp".to_string(),
-            version: "0.1.0".to_string(),
-            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8765),
-            bearer_token: "example-secret-token-value-123456".to_string(),
-            allowed_hosts: parse_allowed_hosts(None),
-        }
+        ServerConfig::with_defaults(
+            "test-mcp",
+            "0.1.0",
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8765),
+            "example-secret-token-value-123456",
+        )
     }
 
     #[test]
@@ -267,5 +270,290 @@ mod tests {
                     .contains("hello"));
             }
         }
+    }
+
+    struct SlowHealth(Duration);
+
+    #[async_trait]
+    impl HealthProbe for SlowHealth {
+        async fn check(&self) -> (bool, bool) {
+            tokio::time::sleep(self.0).await;
+            (true, true)
+        }
+    }
+
+    #[test]
+    fn origin_allowlist_checks() {
+        let defaults = parse_allowed_origins(None);
+        assert!(origin_allowed("http://localhost", &defaults));
+        assert!(origin_allowed("http://localhost:3000", &defaults));
+        assert!(origin_allowed("http://127.0.0.1", &defaults));
+        assert!(origin_allowed("http://127.0.0.1:8765", &defaults));
+        assert!(origin_allowed("http://[::1]", &defaults));
+        assert!(origin_allowed("http://[::1]:8765", &defaults));
+
+        assert!(!origin_allowed("https://evil.example.com", &defaults));
+        assert!(!origin_allowed(
+            "http://localhost.evil.example.com",
+            &defaults
+        ));
+        assert!(!origin_allowed(
+            "http://127.0.0.1.evil.example.com",
+            &defaults
+        ));
+        assert!(!origin_allowed("null", &defaults));
+        assert!(!origin_allowed("", &defaults));
+        assert!(!origin_allowed("javascript:alert(1)", &defaults));
+        assert!(!origin_allowed("http://localhost:8765/path", &defaults));
+
+        let custom = parse_allowed_origins(Some("https://portal.example.com, http://127.0.0.1:*"));
+        assert!(origin_allowed("https://portal.example.com", &custom));
+        assert!(!origin_allowed("https://portal.example.com:8443", &custom));
+        assert!(origin_allowed("http://127.0.0.1:9000", &custom));
+        assert!(!origin_allowed("https://other.example.com", &custom));
+    }
+
+    #[tokio::test]
+    async fn mcp_origin_header_validation_and_security_headers() {
+        let mut reg = ToolRegistry::new();
+        reg.register(EchoTool);
+        let mut cfg = test_config();
+        cfg.allowed_origins = parse_allowed_origins(Some(
+            "http://localhost:*,http://127.0.0.1:*,https://portal.example.com",
+        ));
+        let app = build_router(cfg, reg, Arc::new(StaticHealth(true, true)));
+        let auth = "Bearer example-secret-token-value-123456";
+        let ping_body = json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string();
+
+        // 1. Absent Origin (non-browser MCP client) succeeds and returns full security headers
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ping_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("default-src 'none'; frame-ancestors 'none'")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_FRAME_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+
+        // 2. Allowed loopback & configured Origins succeed
+        for origin in [
+            "http://localhost",
+            "http://localhost:5173",
+            "http://127.0.0.1:8765",
+            "https://portal.example.com",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header(header::HOST, "127.0.0.1:8765")
+                        .header(header::ORIGIN, origin)
+                        .header(header::AUTHORIZATION, auth)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(ping_body.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "expected allowed origin {origin} to succeed"
+            );
+        }
+
+        // 3. Disallowed Origin is rejected with 403 Forbidden (still carrying security headers)
+        for bad_origin in [
+            "https://evil.example.net",
+            "http://localhost.evil.example.net",
+            "null",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header(header::HOST, "127.0.0.1:8765")
+                        .header(header::ORIGIN, bad_origin)
+                        .header(header::AUTHORIZATION, auth)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(ping_body.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "expected disallowed origin {bad_origin} to be rejected with 403"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("default-src 'none'; frame-ancestors 'none'")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::REFERRER_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-referrer")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limiting_returns_429_with_retry_after() {
+        let mut reg = ToolRegistry::new();
+        reg.register(EchoTool);
+        let mut cfg = test_config();
+        cfg.rate_limit_max_requests = 2;
+        cfg.rate_limit_window = Duration::from_secs(60);
+        let app = build_router(cfg, reg, Arc::new(StaticHealth(true, true)));
+
+        for i in 0..2 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/healthz")
+                        .header(header::HOST, "127.0.0.1:8765")
+                        .header("x-forwarded-for", "198.51.100.10")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "request {i} should pass");
+        }
+
+        // 3rd request from same client is rate-limited with 429 + Retry-After
+        let blocked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .header("x-forwarded-for", "198.51.100.10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(blocked.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(
+            blocked
+                .headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+
+        // Different client IP still gets its own quota
+        let other_client = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .header("x-forwarded-for", "198.51.100.20")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(other_client.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn timeout_returns_408_and_concurrency_cap_bounds_inflight() {
+        let mut reg = ToolRegistry::new();
+        reg.register(EchoTool);
+        let mut cfg = test_config();
+        cfg.request_timeout = Duration::from_millis(80);
+        cfg.max_concurrency = 1;
+        let app = build_router(cfg, reg, Arc::new(SlowHealth(Duration::from_millis(180))));
+
+        // Single request exceeding timeout returns 408 Request Timeout with security headers
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("default-src 'none'; frame-ancestors 'none'")
+        );
+
+        // With max_concurrency=1 and handler taking 55ms, two concurrent requests serialize
+        // so the first completes within 90ms and the second waits and times out at 90ms.
+        let mut reg2 = ToolRegistry::new();
+        reg2.register(EchoTool);
+        let mut cfg2 = test_config();
+        cfg2.request_timeout = Duration::from_millis(90);
+        cfg2.max_concurrency = 1;
+        let app2 = build_router(cfg2, reg2, Arc::new(SlowHealth(Duration::from_millis(55))));
+
+        let req1 = Request::builder()
+            .uri("/healthz")
+            .header(header::HOST, "127.0.0.1:8765")
+            .body(Body::empty())
+            .unwrap();
+        let req2 = Request::builder()
+            .uri("/healthz")
+            .header(header::HOST, "127.0.0.1:8765")
+            .body(Body::empty())
+            .unwrap();
+
+        let (r1, r2) = tokio::join!(app2.clone().oneshot(req1), app2.clone().oneshot(req2));
+        let statuses = [r1.unwrap().status(), r2.unwrap().status()];
+        assert!(
+            statuses.contains(&StatusCode::OK) && statuses.contains(&StatusCode::REQUEST_TIMEOUT),
+            "expected one 200 and one 408 under max_concurrency=1, got {statuses:?}"
+        );
     }
 }

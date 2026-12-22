@@ -16,7 +16,6 @@ mod tests {
     use http_body_util::BodyExt;
     use mcp_core::audit::AuditLogger;
     use mcp_core::protocol::ToolRegistry;
-    use mcp_core::security::parse_allowed_hosts;
     use mcp_core::server::{build_router, ServerConfig};
     use serde_json::{json, Value};
     use tower::ServiceExt;
@@ -774,13 +773,12 @@ mod tests {
     async fn healthz_reports_upstream_status_and_tool_count() {
         let (base_url, _) = spawn_mock_evcc(None).await;
         let (reg, client) = build_test_registry(base_url, None, AuditLogger::new(SERVICE_NAME));
-        let cfg = ServerConfig {
-            service_name: SERVICE_NAME.to_string(),
-            version: SERVICE_VERSION.to_string(),
-            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8767),
-            bearer_token: "example-mcp-token-123456".to_string(),
-            allowed_hosts: parse_allowed_hosts(None),
-        };
+        let cfg = ServerConfig::with_defaults(
+            SERVICE_NAME,
+            SERVICE_VERSION,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8767),
+            "example-mcp-token-123456",
+        );
         let app = build_router(cfg, reg, Arc::new(EvccHealthProbe::new(client)));
 
         let resp = app
@@ -807,13 +805,12 @@ mod tests {
     async fn mcp_endpoint_enforces_bearer_auth_and_dispatches_tools_list() {
         let (base_url, _) = spawn_mock_evcc(None).await;
         let (reg, client) = build_test_registry(base_url, None, AuditLogger::new(SERVICE_NAME));
-        let cfg = ServerConfig {
-            service_name: SERVICE_NAME.to_string(),
-            version: SERVICE_VERSION.to_string(),
-            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8767),
-            bearer_token: "example-mcp-token-123456".to_string(),
-            allowed_hosts: parse_allowed_hosts(None),
-        };
+        let cfg = ServerConfig::with_defaults(
+            SERVICE_NAME,
+            SERVICE_VERSION,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8767),
+            "example-mcp-token-123456",
+        );
         let app = build_router(cfg, reg, Arc::new(EvccHealthProbe::new(client)));
 
         // Missing Bearer -> 401

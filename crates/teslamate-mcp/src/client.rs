@@ -91,10 +91,7 @@ impl TeslaMateClient {
         )
         .fetch_one(&self.pool)
         .await
-        .map_err(|e| McpError::Upstream {
-            status: 503,
-            message: format!("TeslaMate DB health query failed: {e}"),
-        })?;
+        .map_err(|e| sanitize_db_error("health check", &e))?;
 
         Ok(json!({
             "db_user": row.try_get::<String, _>("db_user").unwrap_or_default(),
@@ -119,5 +116,16 @@ impl HealthProbe for TeslaMateClient {
             .await
             .is_ok();
         (true, ok)
+    }
+}
+
+/// Log raw `sqlx::Error` server-side and return a sanitized upstream error without DB internals.
+pub(crate) fn sanitize_db_error(operation: &str, err: &sqlx::Error) -> McpError {
+    tracing::error!(operation = operation, error = %err, "TeslaMate database query failed");
+    McpError::Upstream {
+        status: 503,
+        message: format!(
+            "TeslaMate database unavailable during {operation}; check server logs for details"
+        ),
     }
 }

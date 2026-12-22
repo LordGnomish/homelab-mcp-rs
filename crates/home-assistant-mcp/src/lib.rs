@@ -17,7 +17,6 @@ mod tests {
     use mcp_core::audit::AuditLogger;
     use mcp_core::error::McpError;
     use mcp_core::protocol::ToolRegistry;
-    use mcp_core::security::parse_allowed_hosts;
     use mcp_core::server::{build_router, ServerConfig};
     use serde_json::{json, Value};
     use tower::ServiceExt;
@@ -297,6 +296,9 @@ mod tests {
 
         assert!(is_sensitive_domain("lock"));
         assert!(is_sensitive_domain("alarm_control_panel"));
+        assert!(is_sensitive_domain("valve"));
+        assert!(is_sensitive_domain("siren"));
+        assert!(is_sensitive_domain("water_heater"));
         assert!(is_sensitive_domain("homeassistant"));
         assert!(!is_sensitive_domain("light"));
 
@@ -564,13 +566,12 @@ mod tests {
 
         let (reg_ok, client_ok) =
             build_test_registry(base_url, MOCK_HA_TOKEN, AuditLogger::new(SERVICE_NAME));
-        let cfg = ServerConfig {
-            service_name: SERVICE_NAME.to_string(),
-            version: SERVICE_VERSION.to_string(),
-            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8774),
-            bearer_token: "example-mcp-token-123456".to_string(),
-            allowed_hosts: parse_allowed_hosts(None),
-        };
+        let cfg = ServerConfig::with_defaults(
+            SERVICE_NAME,
+            SERVICE_VERSION,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8774),
+            "example-mcp-token-123456",
+        );
         let app = build_router(
             cfg,
             reg_ok,
@@ -604,6 +605,9 @@ mod tests {
             "lock",
             "alarm_control_panel",
             "cover",
+            "valve",
+            "siren",
+            "water_heater",
             "homeassistant",
             "hassio",
             "update",
@@ -630,13 +634,12 @@ mod tests {
         let (base_url, _) = spawn_mock_ha().await;
         let (reg, client) =
             build_test_registry(base_url, MOCK_HA_TOKEN, AuditLogger::new(SERVICE_NAME));
-        let cfg = ServerConfig {
-            service_name: SERVICE_NAME.to_string(),
-            version: SERVICE_VERSION.to_string(),
-            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8774),
-            bearer_token: "example-mcp-token-123456".to_string(),
-            allowed_hosts: parse_allowed_hosts(None),
-        };
+        let cfg = ServerConfig::with_defaults(
+            SERVICE_NAME,
+            SERVICE_VERSION,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8774),
+            "example-mcp-token-123456",
+        );
         let app = build_router(cfg, reg, Arc::new(HomeAssistantHealthProbe::new(client)));
 
         let unauth = app

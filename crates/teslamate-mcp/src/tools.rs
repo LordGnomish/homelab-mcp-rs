@@ -54,10 +54,7 @@ fn clamp_i32(args: &Value, key: &str, default: i32, min: i32, max: i32) -> Resul
 }
 
 fn map_db_err(e: sqlx::Error) -> McpError {
-    McpError::Upstream {
-        status: 503,
-        message: format!("PostgreSQL query failed: {e}"),
-    }
+    crate::client::sanitize_db_error("query", &e)
 }
 
 // 1. list_cars

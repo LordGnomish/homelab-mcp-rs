@@ -99,4 +99,24 @@ mod tests {
     fn rejects_invalid_database_url() {
         assert!(TeslaMateClient::from_url("not-a-postgres-url", 5000, 4).is_err());
     }
+
+    #[test]
+    fn sanitize_db_error_hides_raw_sqlx_internals() {
+        let raw = sqlx::Error::Protocol(
+            "password authentication failed for user teslamate_ro at 198.51.100.42:5432; relation secret_table does not exist"
+                .to_string(),
+        );
+        let sanitized = crate::client::sanitize_db_error("health check", &raw);
+        match sanitized {
+            mcp_core::error::McpError::Upstream { status, message } => {
+                assert_eq!(status, 503);
+                assert!(message.contains("health check"));
+                assert!(!message.contains("password"));
+                assert!(!message.contains("teslamate_ro"));
+                assert!(!message.contains("198.51.100.42"));
+                assert!(!message.contains("secret_table"));
+            }
+            other => panic!("expected McpError::Upstream, got {other:?}"),
+        }
+    }
 }
