@@ -1,0 +1,213 @@
+mod client;
+mod tools;
+
+use std::sync::Arc;
+
+use mcp_core::protocol::ToolRegistry;
+use mcp_core::server::run_service;
+
+const SERVICE_NAME: &str = "nextcloud-mcp";
+const DEFAULT_PORT: u16 = 8775;
+
+#[tokio::main]
+async fn main() {
+    run_service(
+        SERVICE_NAME,
+        env!("CARGO_PKG_VERSION"),
+        DEFAULT_PORT,
+        || {
+            let client = Arc::new(client::NextcloudClient::from_env()?);
+            let mut registry = ToolRegistry::new();
+            tools::register_all(&mut registry, Arc::clone(&client));
+            Ok::<_, mcp_core::error::McpError>((registry, client))
+        },
+    )
+    .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::http::{Method, StatusCode};
+    use axum::routing::{any, delete, get};
+    use axum::{Json, Router};
+    use mcp_core::protocol::ToolRegistry;
+    use serde_json::json;
+
+    use crate::client::{normalize_webdav_path, parse_propfind_xml, NextcloudClient};
+    use crate::tools;
+
+    const SAMPLE_PROPFIND: &str = r#"<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/remote.php/dav/files/alice/Documents/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype><d:collection/></d:resourcetype>
+        <d:getlastmodified>Mon, 21 Dec 2026 10:00:00 GMT</d:getlastmodified>
+      </d:prop>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/files/alice/Documents/report.pdf</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:getcontentlength>4096</d:getcontentlength>
+        <d:getcontenttype>application/pdf</d:getcontenttype>
+        <d:getetag>"abc123"</d:getetag>
+      </d:prop>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+
+    async fn spawn_mock_nextcloud() -> String {
+        let app = Router::new()
+            .route(
+                "/status.php",
+                get(|| async {
+                    Json(json!({ "installed": true, "maintenance": false, "version": "30.0.4.1" }))
+                }),
+            )
+            .route(
+                "/ocs/v2.php/apps/serverinfo/api/v1/info",
+                get(|| async { Json(json!({ "ocs": { "data": { "nextcloud": { "system": { "version": "30.0.4" } } } } })) }),
+            )
+            .route(
+                "/ocs/v2.php/search/providers/files/search",
+                get(|| async { Json(json!({ "ocs": { "data": { "entries": [{ "title": "report.pdf" }] } } })) }),
+            )
+            .route(
+                "/ocs/v2.php/apps/files_sharing/api/v1/shares",
+                get(|| async { Json(json!({ "ocs": { "data": [{ "id": 7, "path": "/Documents" }] } })) })
+                    .post(|| async { Json(json!({ "ocs": { "data": { "id": 8, "token": "sharetok" } } })) }),
+            )
+            .route(
+                "/ocs/v2.php/apps/files_sharing/api/v1/shares/8",
+                delete(|| async { Json(json!({ "ocs": { "meta": { "statuscode": 200 } } })) }),
+            )
+            .route(
+                "/ocs/v1.php/cloud/apps",
+                get(|| async { Json(json!({ "ocs": { "data": { "apps": ["files", "calendar"] } } })) }),
+            )
+            .route(
+                "/ocs/v1.php/cloud/users",
+                get(|| async { Json(json!({ "ocs": { "data": { "users": ["alice", "bob"] } } })) }),
+            )
+            .route(
+                "/ocs/v1.php/cloud/users/alice",
+                get(|| async { Json(json!({ "ocs": { "data": { "quota": { "used": 1024, "free": 99999 } } } })) }),
+            )
+            .route(
+                "/remote.php/dav/files/alice/{*path}",
+                any(|method: Method| async move {
+                    match method.as_str() {
+                        "PROPFIND" => (StatusCode::MULTI_STATUS, SAMPLE_PROPFIND.to_string()),
+                        "MKCOL" => (StatusCode::CREATED, String::new()),
+                        "MOVE" => (StatusCode::CREATED, String::new()),
+                        _ => (StatusCode::METHOD_NOT_ALLOWED, String::new()),
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn path_normalization_rejects_traversal_and_injection() {
+        assert_eq!(normalize_webdav_path("/").unwrap(), "/");
+        assert_eq!(
+            normalize_webdav_path("Documents/2026/").unwrap(),
+            "/Documents/2026"
+        );
+        assert!(normalize_webdav_path("../etc/passwd").is_err());
+        assert!(normalize_webdav_path("/Documents/../../secret").is_err());
+        assert!(normalize_webdav_path("/Documents/%2e%2e/secret").is_err());
+        assert!(normalize_webdav_path("https://evil.example/x").is_err());
+        assert!(normalize_webdav_path(r"/bad\path").is_err());
+        assert!(normalize_webdav_path("/bad\0null").is_err());
+        assert!(normalize_webdav_path("/bad?query=1").is_err());
+    }
+
+    #[test]
+    fn parses_propfind_xml() {
+        let items = parse_propfind_xml(SAMPLE_PROPFIND).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["is_dir"], true);
+        assert_eq!(items[1]["name"], "report.pdf");
+        assert_eq!(items[1]["content_length"], 4096);
+        assert_eq!(items[1]["etag"], "abc123");
+    }
+
+    #[tokio::test]
+    async fn registers_all_13_tools_and_executes_read_and_write() {
+        let base = spawn_mock_nextcloud().await;
+        let client = Arc::new(NextcloudClient::new_for_test(base, "alice"));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+
+        assert_eq!(reg.len(), 13);
+        let ro_count = reg
+            .list()
+            .iter()
+            .filter(|d| d.annotations.read_only_hint)
+            .count();
+        assert_eq!(ro_count, 9);
+
+        let st = reg.get("status").unwrap().call(json!({})).await.unwrap();
+        assert_eq!(st["installed"], true);
+
+        let files = reg
+            .get("list_files")
+            .unwrap()
+            .call(json!({ "path": "/Documents" }))
+            .await
+            .unwrap();
+        assert_eq!(files["count"], 2);
+
+        let mk = reg
+            .get("create_folder")
+            .unwrap()
+            .call(json!({ "path": "/Documents/New" }))
+            .await
+            .unwrap();
+        assert_eq!(mk["created"], true);
+
+        let sh = reg
+            .get("create_share")
+            .unwrap()
+            .call(json!({ "path": "/Documents", "share_type": 3, "expire_date": "2026-12-31" }))
+            .await
+            .unwrap();
+        assert_eq!(sh["ocs"]["data"]["id"], 8);
+
+        let del = reg
+            .get("delete_share")
+            .unwrap()
+            .call(json!({ "share_id": 8 }))
+            .await
+            .unwrap();
+        assert_eq!(del["ocs"]["meta"]["statuscode"], 200);
+
+        let mv = reg
+            .get("move_path")
+            .unwrap()
+            .call(json!({ "source_path": "/Documents/a.txt", "destination_path": "/Documents/b.txt" }))
+            .await
+            .unwrap();
+        assert_eq!(mv["moved"], true);
+
+        // Traversal rejected on move_path
+        assert!(reg
+            .get("move_path")
+            .unwrap()
+            .call(json!({ "source_path": "/Documents/../secret", "destination_path": "/Documents/b.txt" }))
+            .await
+            .is_err());
+    }
+}
