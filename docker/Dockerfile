@@ -1,7 +1,6 @@
 # syntax=docker/dockerfile:1.7
-ARG RUST_VERSION=1.85
-
-FROM rust:${RUST_VERSION}-bookworm AS builder
+# rust:1.85-bookworm
+FROM rust:1.85-bookworm@sha256:e51d0265072d2d9d5d320f6a44dde6b9ef13653b035098febd68cce8fa7c0bc4 AS builder
 ARG BIN_NAME
 WORKDIR /src
 
@@ -16,7 +15,8 @@ RUN test -n "${BIN_NAME}" \
     && cargo build --release --target x86_64-unknown-linux-musl --bin "${BIN_NAME}" \
     && cp "/src/target/x86_64-unknown-linux-musl/release/${BIN_NAME}" /mcp-server
 
-FROM gcr.io/distroless/static-debian12:nonroot
+# gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 ARG BIN_NAME
 LABEL org.opencontainers.image.title="${BIN_NAME}" \
       org.opencontainers.image.description="Hardened static Rust MCP Streamable HTTP server" \
