@@ -31,10 +31,11 @@ mod tests {
     use std::sync::Arc;
 
     use axum::http::StatusCode;
-    use axum::routing::{get, post};
+    use axum::routing::{delete, get, post};
     use axum::{Json, Router};
     use mcp_core::audit::AuditLogger;
     use mcp_core::protocol::ToolRegistry;
+    use mcp_core::server::HealthProbe;
     use serde_json::{json, Value};
 
     use crate::client::ProxmoxClient;
@@ -94,12 +95,24 @@ mod tests {
                 get(|| async { Json(json!({ "data": { "cores": 4, "memory": 4096 } })) }),
             )
             .route(
+                "/api2/json/nodes/pve01/lxc/104/config",
+                get(|| async {
+                    Json(json!({ "data": { "hostname": "mcp-hub", "cores": 2, "memory": 2048, "unprivileged": 1 } }))
+                }),
+            )
+            .route(
                 "/api2/json/nodes/pve01/qemu/100/snapshot",
                 get(|| async {
                     Json(json!({ "data": [{ "name": "snap1", "description": "pre-upgrade" }] }))
                 })
                 .post(|| async {
                     Json(json!({ "data": "UPID:pve01:00001234:00005678:65F00002:qmsnapshot:100:root@pam:" }))
+                }),
+            )
+            .route(
+                "/api2/json/nodes/pve01/qemu/100/snapshot/snap1",
+                delete(|| async {
+                    Json(json!({ "data": "UPID:pve01:00001234:00005678:65F00004:qmdelsnapshot:100:root@pam:" }))
                 }),
             )
             .route(
@@ -112,6 +125,12 @@ mod tests {
                 "/api2/json/nodes/pve01/tasks/UPID%3Apve01%3A00001234%3A00005678%3A65F00000%3Aqmstart%3A100%3Aroot%40pam%3A/status",
                 get(|| async {
                     Json(json!({ "data": { "status": "stopped", "exitstatus": "OK" } }))
+                }),
+            )
+            .route(
+                "/api2/json/nodes/pve01/tasks/UPID%3Apve01%3A00001234%3A00005678%3A65F00000%3Aqmstart%3A100%3Aroot%40pam%3A/log",
+                get(|| async {
+                    Json(json!({ "data": [{ "n": 1, "t": "TASK OK" }] }))
                 }),
             )
             .route(
@@ -146,7 +165,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registers_all_20_tools_with_expected_annotations() {
+    async fn registers_all_23_tools_with_expected_annotations() {
         let base = spawn_mock_pve().await;
         let client = Arc::new(ProxmoxClient::new_for_test(
             base,
@@ -156,13 +175,42 @@ mod tests {
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
 
-        assert_eq!(reg.len(), 20);
+        assert_eq!(reg.len(), 23);
         let ro_count = reg
             .list()
             .iter()
             .filter(|d| d.annotations.read_only_hint)
             .count();
-        assert_eq!(ro_count, 16);
+        assert_eq!(ro_count, 18);
+    }
+
+    #[tokio::test]
+    async fn read_only_mode_registers_only_read_tools() {
+        let base = spawn_mock_pve().await;
+        let client = Arc::new(ProxmoxClient::new_for_test_read_only(
+            base,
+            "mcp@pve!test",
+            "00000000-0000-0000-0000-000000000000",
+            true,
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+
+        assert_eq!(reg.len(), 18);
+        assert!(reg.list().iter().all(|d| d.annotations.read_only_hint));
+        assert!(reg.get("proxmox_vm_power").is_none());
+        assert!(reg.get("proxmox_delete_snapshot").is_none());
+    }
+
+    #[tokio::test]
+    async fn health_probe_reports_upstream_connectivity() {
+        let base = spawn_mock_pve().await;
+        let client = ProxmoxClient::new_for_test(
+            base,
+            "mcp@pve!test",
+            "00000000-0000-0000-0000-000000000000",
+        );
+        assert_eq!(client.check().await, (true, true));
     }
 
     #[tokio::test]
@@ -208,6 +256,15 @@ mod tests {
             .unwrap();
         assert_eq!(cfg["cores"], 4);
 
+        let lxc_cfg = reg
+            .get("proxmox_get_container_config")
+            .unwrap()
+            .call(json!({ "node": "pve01", "vmid": 104 }))
+            .await
+            .unwrap();
+        assert_eq!(lxc_cfg["hostname"], "mcp-hub");
+        assert_eq!(lxc_cfg["unprivileged"], 1);
+
         let snaps = reg
             .get("proxmox_list_snapshots")
             .unwrap()
@@ -216,16 +273,22 @@ mod tests {
             .unwrap();
         assert_eq!(snaps[0]["name"], "snap1");
 
+        let upid = "UPID:pve01:00001234:00005678:65F00000:qmstart:100:root@pam:";
         let task = reg
             .get("proxmox_get_task_status")
             .unwrap()
-            .call(json!({
-                "node": "pve01",
-                "upid": "UPID:pve01:00001234:00005678:65F00000:qmstart:100:root@pam:"
-            }))
+            .call(json!({ "node": "pve01", "upid": upid }))
             .await
             .unwrap();
         assert_eq!(task["exitstatus"], "OK");
+
+        let task_log = reg
+            .get("proxmox_get_task_log")
+            .unwrap()
+            .call(json!({ "node": "pve01", "upid": upid, "start": 0, "limit": 50 }))
+            .await
+            .unwrap();
+        assert_eq!(task_log[0]["t"], "TASK OK");
 
         // Upstream 500 error is surfaced cleanly
         assert!(reg
@@ -259,6 +322,12 @@ mod tests {
             .get("proxmox_get_vm_config")
             .unwrap()
             .call(json!({ "node": "pve01", "vmid": 50 }))
+            .await
+            .is_err());
+        assert!(reg
+            .get("proxmox_get_container_config")
+            .unwrap()
+            .call(json!({ "node": "pve01", "vmid": 99 }))
             .await
             .is_err());
         // Bad guest_type
@@ -297,7 +366,15 @@ mod tests {
             }))
             .await
             .is_err());
-        // Bad upid
+        assert!(reg
+            .get("proxmox_delete_snapshot")
+            .unwrap()
+            .call(json!({
+                "node": "pve01", "guest_type": "qemu", "vmid": 100, "snapname": "../etc", "confirm": true
+            }))
+            .await
+            .is_err());
+        // Bad upid & task log bounds
         assert!(reg
             .get("proxmox_get_task_status")
             .unwrap()
@@ -306,10 +383,23 @@ mod tests {
             }))
             .await
             .is_err());
+        let valid_upid = "UPID:pve01:00001234:00005678:65F00000:qmstart:100:root@pam:";
+        assert!(reg
+            .get("proxmox_get_task_log")
+            .unwrap()
+            .call(json!({ "node": "pve01", "upid": valid_upid, "start": -1 }))
+            .await
+            .is_err());
+        assert!(reg
+            .get("proxmox_get_task_log")
+            .unwrap()
+            .call(json!({ "node": "pve01", "upid": valid_upid, "limit": 501 }))
+            .await
+            .is_err());
     }
 
     #[tokio::test]
-    async fn power_snapshot_and_rollback_controls_emit_audit_logs() {
+    async fn power_snapshot_rollback_and_delete_controls_emit_audit_logs() {
         let base = spawn_mock_pve().await;
         let audit_path = test_audit_path("controls");
         let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
@@ -381,6 +471,36 @@ mod tests {
             .unwrap();
         assert_eq!(rb["status"], "submitted");
 
+        // Delete snapshot blocked when confirm=false
+        assert!(reg
+            .get("proxmox_delete_snapshot")
+            .unwrap()
+            .call(json!({
+                "node": "pve01",
+                "guest_type": "qemu",
+                "vmid": 100,
+                "snapname": "snap1",
+                "confirm": false
+            }))
+            .await
+            .is_err());
+
+        // Delete snapshot succeeds when confirm=true
+        let del = reg
+            .get("proxmox_delete_snapshot")
+            .unwrap()
+            .call(json!({
+                "node": "pve01",
+                "guest_type": "qemu",
+                "vmid": 100,
+                "snapname": "snap1",
+                "force": true,
+                "confirm": true
+            }))
+            .await
+            .unwrap();
+        assert_eq!(del["status"], "submitted");
+
         let events = read_audit_events(&audit_path);
         assert!(events
             .iter()
@@ -397,6 +517,12 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| e["tool"] == "proxmox_rollback_snapshot" && e["outcome"] == "blocked"));
+        assert!(events
+            .iter()
+            .any(|e| e["tool"] == "proxmox_delete_snapshot" && e["outcome"] == "ok"));
+        assert!(events
+            .iter()
+            .any(|e| e["tool"] == "proxmox_delete_snapshot" && e["outcome"] == "blocked"));
         let _ = std::fs::remove_file(&audit_path);
     }
 }

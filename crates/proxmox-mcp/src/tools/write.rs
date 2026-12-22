@@ -231,4 +231,64 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
             })
         },
     );
+
+    // 23. proxmox_delete_snapshot (audited destructive, requires confirm=true)
+    register_tool(
+        reg,
+        client,
+        "proxmox_delete_snapshot",
+        "Delete a named snapshot of a QEMU VM or LXC container (requires confirm=true; audited).",
+        json!({
+            "type": "object",
+            "properties": {
+                "node": { "type": "string" },
+                "guest_type": { "type": "string", "enum": ["qemu", "lxc"] },
+                "vmid": { "type": "integer", "minimum": 100 },
+                "snapname": { "type": "string" },
+                "force": { "type": "boolean", "default": false },
+                "confirm": { "type": "boolean", "default": false }
+            },
+            "required": ["node", "guest_type", "vmid", "snapname"]
+        }),
+        ToolAnnotations::destructive(),
+        |c, args| {
+            Box::pin(async move {
+                let n = validate_node_name(req_str(&args, "node")?)?;
+                let gt = validate_guest_type(req_str(&args, "guest_type")?)?;
+                let v = validate_vmid(req_i64(&args, "vmid")?)?;
+                let snap = validate_snapname(req_str(&args, "snapname")?)?;
+                let force = opt_bool_or(&args, "force", false)?;
+                let confirm = opt_bool_or(&args, "confirm", false)?;
+                let target = format!("{n}/{gt}/{v}@{snap}");
+                if !confirm {
+                    c.audit().log(
+                        "proxmox_delete_snapshot",
+                        &target,
+                        "delete_snapshot",
+                        "blocked",
+                        &json!({ "reason": "confirm=true required" }),
+                    );
+                    return Err(McpError::Forbidden(
+                        "Deleting a snapshot is destructive; pass confirm=true to proceed"
+                            .to_string(),
+                    ));
+                }
+                let query = if force {
+                    vec![("force".to_string(), "1".to_string())]
+                } else {
+                    vec![]
+                };
+                let path = format!("/nodes/{}/{gt}/{v}/snapshot/{}", encode(&n), encode(&snap));
+                c.audited_delete(
+                    "proxmox_delete_snapshot",
+                    &target,
+                    "delete_snapshot",
+                    &path,
+                    if query.is_empty() { None } else { Some(&query) },
+                    json!({ "node": n, "guest_type": gt, "vmid": v, "snapname": snap, "force": force, "confirm": true }),
+                )
+                .await
+            })
+        },
+    );
 }

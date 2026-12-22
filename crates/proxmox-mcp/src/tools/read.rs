@@ -182,6 +182,31 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
         },
     );
 
+    // 8b. proxmox_get_container_config
+    register_tool(
+        reg,
+        client,
+        "proxmox_get_container_config",
+        "Get detailed configuration of an LXC container (CPU, RAM, rootfs, mount points, network, features).",
+        json!({
+            "type": "object",
+            "properties": {
+                "node": { "type": "string" },
+                "vmid": { "type": "integer", "minimum": 100 }
+            },
+            "required": ["node", "vmid"]
+        }),
+        ToolAnnotations::read_only(),
+        |c, args| {
+            Box::pin(async move {
+                let n = validate_node_name(req_str(&args, "node")?)?;
+                let v = validate_vmid(req_i64(&args, "vmid")?)?;
+                c.get(&format!("/nodes/{}/lxc/{v}/config", encode(&n)), None)
+                    .await
+            })
+        },
+    );
+
     // 9. proxmox_list_storage
     register_tool(
         reg,
@@ -418,6 +443,52 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                 c.get(
                     &format!("/nodes/{}/tasks/{}/status", encode(&n), encode(&u)),
                     None,
+                )
+                .await
+            })
+        },
+    );
+
+    // 17. proxmox_get_task_log
+    register_tool(
+        reg,
+        client,
+        "proxmox_get_task_log",
+        "Read log output lines for a Proxmox task by UPID with optional pagination (start, limit).",
+        json!({
+            "type": "object",
+            "properties": {
+                "node": { "type": "string" },
+                "upid": { "type": "string" },
+                "start": { "type": "integer", "default": 0, "minimum": 0, "maximum": 1000000 },
+                "limit": { "type": "integer", "default": 100, "minimum": 1, "maximum": 500 }
+            },
+            "required": ["node", "upid"]
+        }),
+        ToolAnnotations::read_only(),
+        |c, args| {
+            Box::pin(async move {
+                let n = validate_node_name(req_str(&args, "node")?)?;
+                let u = validate_upid(req_str(&args, "upid")?)?;
+                let start = opt_i64(&args, "start")?.unwrap_or(0);
+                if !(0..=1_000_000).contains(&start) {
+                    return Err(McpError::Validation(
+                        "start must be between 0 and 1000000".to_string(),
+                    ));
+                }
+                let limit = opt_i64(&args, "limit")?.unwrap_or(100);
+                if !(1..=500).contains(&limit) {
+                    return Err(McpError::Validation(
+                        "limit must be between 1 and 500".to_string(),
+                    ));
+                }
+                let params = vec![
+                    ("start".to_string(), start.to_string()),
+                    ("limit".to_string(), limit.to_string()),
+                ];
+                c.get(
+                    &format!("/nodes/{}/tasks/{}/log", encode(&n), encode(&u)),
+                    Some(&params),
                 )
                 .await
             })

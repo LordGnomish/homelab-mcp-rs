@@ -43,8 +43,11 @@ pub(super) fn validate_timeout(timeout: Option<i64>) -> Result<Option<u32>, McpE
     }
 }
 
-/// Register all 20 Proxmox VE tools (16 read-only + 4 audited control tools).
+/// Register all 23 Proxmox VE tools (18 read-only + 5 audited control tools;
+/// 18 read-only tools when PROXMOX_READ_ONLY=true).
 pub fn register_all(reg: &mut ToolRegistry, client: Arc<ProxmoxClient>) {
     read::register(reg, &client);
-    write::register(reg, &client);
+    if !client.is_read_only() {
+        write::register(reg, &client);
+    }
 }
