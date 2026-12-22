@@ -83,6 +83,17 @@ impl UniFiClient {
     }
 
     #[cfg(test)]
+    pub fn new_for_test_with_audit(
+        local_base_url: String,
+        local_api_key: &str,
+        audit: AuditLogger,
+    ) -> Self {
+        let mut client = Self::new_for_test(local_base_url, local_api_key);
+        client.audit = audit;
+        client
+    }
+
+    #[cfg(test)]
     pub fn new_for_test(local_base_url: String, local_api_key: &str) -> Self {
         let http = build_http_client(None, 10).expect("test http client");
         Self {

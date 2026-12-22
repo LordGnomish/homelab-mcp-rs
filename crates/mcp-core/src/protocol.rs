@@ -261,3 +261,49 @@ impl ToolRegistry {
         }
     }
 }
+
+/// Boxed future returned by function-backed tool handlers.
+pub type BoxToolFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, McpError>> + Send>>;
+
+/// Function pointer signature for tools bound to a shared `Arc<C>` client.
+pub type ToolFn<C> = fn(Arc<C>, Value) -> BoxToolFuture;
+
+struct FnTool<C: Send + Sync + 'static> {
+    client: Arc<C>,
+    def: ToolDefinition,
+    handler: ToolFn<C>,
+}
+
+#[async_trait]
+impl<C: Send + Sync + 'static> ToolHandler for FnTool<C> {
+    fn definition(&self) -> ToolDefinition {
+        self.def.clone()
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        (self.handler)(Arc::clone(&self.client), args).await
+    }
+}
+
+/// Register a function-backed tool bound to a shared client `Arc<C>`.
+pub fn register_tool<C: Send + Sync + 'static>(
+    reg: &mut ToolRegistry,
+    client: &Arc<C>,
+    name: &str,
+    description: &str,
+    input_schema: Value,
+    annotations: ToolAnnotations,
+    handler: ToolFn<C>,
+) {
+    reg.register(FnTool {
+        client: Arc::clone(client),
+        def: ToolDefinition {
+            name: name.to_string(),
+            description: description.to_string(),
+            input_schema,
+            annotations,
+        },
+        handler,
+    });
+}

@@ -4,44 +4,32 @@ mod tools;
 use std::sync::Arc;
 
 use mcp_core::protocol::ToolRegistry;
-use mcp_core::server::{serve, ServerConfig};
+use mcp_core::server::run_service;
 
 const SERVICE_NAME: &str = "paperless-mcp";
 const DEFAULT_PORT: u16 = 8770;
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .json()
-        .init();
-
-    let config = ServerConfig::from_env(SERVICE_NAME, env!("CARGO_PKG_VERSION"), DEFAULT_PORT)
-        .unwrap_or_else(|e| {
-            eprintln!("Configuration error: {e}");
-            std::process::exit(1);
-        });
-
-    let client = Arc::new(client::PaperlessClient::from_env().unwrap_or_else(|e| {
-        eprintln!("Paperless-ngx client error: {e}");
-        std::process::exit(1);
-    }));
-
-    let mut registry = ToolRegistry::new();
-    tools::register_all(&mut registry, Arc::clone(&client));
-
-    if let Err(e) = serve(config, registry, client).await {
-        eprintln!("Server error: {e}");
-        std::process::exit(1);
-    }
+    run_service(
+        SERVICE_NAME,
+        env!("CARGO_PKG_VERSION"),
+        DEFAULT_PORT,
+        || {
+            let client = Arc::new(client::PaperlessClient::from_env()?);
+            let mut registry = ToolRegistry::new();
+            tools::register_all(&mut registry, Arc::clone(&client));
+            Ok::<_, mcp_core::error::McpError>((registry, client))
+        },
+    )
+    .await;
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
+    use axum::http::StatusCode;
     use axum::routing::get;
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
@@ -68,12 +56,33 @@ mod tests {
                 }),
             )
             .route(
+                "/api/documents/999/",
+                get(|| async {
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "detail": "Not found." })),
+                    )
+                }),
+            )
+            .route(
                 "/api/tags/",
                 get(|| async {
                     Json(json!({ "count": 2, "results": [{ "id": 1, "name": "tax" }] }))
                 })
                 .post(|Json(body): Json<Value>| async move {
                     Json(json!({ "id": 9, "name": body["name"] }))
+                }),
+            )
+            .route(
+                "/api/correspondents/",
+                get(|| async {
+                    Json(json!({ "count": 1, "results": [{ "id": 5, "name": "Stadtwerke" }] }))
+                }),
+            )
+            .route(
+                "/api/document_types/",
+                get(|| async {
+                    Json(json!({ "count": 1, "results": [{ "id": 3, "name": "Invoice" }] }))
                 }),
             )
             .route(
@@ -90,7 +99,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registers_all_11_tools_and_validates_read_write() {
+    async fn registers_all_11_tools_with_expected_annotations() {
         let base = spawn_mock_paperless().await;
         let client = Arc::new(PaperlessClient::new_for_test(base, "example-token"));
         let mut reg = ToolRegistry::new();
@@ -103,6 +112,14 @@ mod tests {
             .filter(|d| d.annotations.read_only_hint)
             .count();
         assert_eq!(ro_count, 8);
+    }
+
+    #[tokio::test]
+    async fn read_tools_execute_and_handle_upstream_errors() {
+        let base = spawn_mock_paperless().await;
+        let client = Arc::new(PaperlessClient::new_for_test(base, "example-token"));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
 
         let docs = reg
             .get("search_documents")
@@ -112,21 +129,53 @@ mod tests {
             .unwrap();
         assert_eq!(docs["count"], 1);
 
-        let updated = reg
-            .get("assign_document_tags")
+        let doc = reg
+            .get("get_document")
             .unwrap()
-            .call(json!({ "document_id": 42, "tag_ids": [3], "mode": "add" }))
+            .call(json!({ "document_id": 42 }))
             .await
             .unwrap();
-        assert_eq!(updated["updated"]["tags"], json!([1, 2, 3]));
+        assert_eq!(doc["title"], "Invoice 2026");
 
-        let tag = reg
-            .get("create_tag")
+        let stats = reg
+            .get("get_statistics")
             .unwrap()
-            .call(json!({ "name": "receipts", "color": "#2b6cb0" }))
+            .call(json!({}))
             .await
             .unwrap();
-        assert_eq!(tag["id"], 9);
+        assert_eq!(stats["documents_total"], 120);
+
+        // 404 from upstream returns error
+        assert!(reg
+            .get("get_document")
+            .unwrap()
+            .call(json!({ "document_id": 999 }))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn validates_search_ordering_ids_colors_and_tag_modes() {
+        let base = spawn_mock_paperless().await;
+        let client = Arc::new(PaperlessClient::new_for_test(base, "example-token"));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+
+        // Invalid ordering rejected
+        assert!(reg
+            .get("search_documents")
+            .unwrap()
+            .call(json!({ "ordering": "DROP TABLE" }))
+            .await
+            .is_err());
+
+        // Non-positive document_id rejected
+        assert!(reg
+            .get("get_document")
+            .unwrap()
+            .call(json!({ "document_id": 0 }))
+            .await
+            .is_err());
 
         // Invalid color rejected
         assert!(reg
@@ -136,12 +185,68 @@ mod tests {
             .await
             .is_err());
 
-        // Invalid ordering rejected
+        // Control chars in tag name rejected
         assert!(reg
-            .get("search_documents")
+            .get("create_tag")
             .unwrap()
-            .call(json!({ "ordering": "DROP TABLE" }))
+            .call(json!({ "name": "bad\nname" }))
             .await
             .is_err());
+
+        // Invalid tag mode rejected
+        assert!(reg
+            .get("assign_document_tags")
+            .unwrap()
+            .call(json!({ "document_id": 42, "tag_ids": [3], "mode": "merge" }))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn write_tools_update_tags_metadata_and_create_tags() {
+        let base = spawn_mock_paperless().await;
+        let client = Arc::new(PaperlessClient::new_for_test(base, "example-token"));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+
+        let added = reg
+            .get("assign_document_tags")
+            .unwrap()
+            .call(json!({ "document_id": 42, "tag_ids": [3], "mode": "add" }))
+            .await
+            .unwrap();
+        assert_eq!(added["updated"]["tags"], json!([1, 2, 3]));
+
+        let removed = reg
+            .get("assign_document_tags")
+            .unwrap()
+            .call(json!({ "document_id": 42, "tag_ids": [1], "mode": "remove" }))
+            .await
+            .unwrap();
+        assert_eq!(removed["updated"]["tags"], json!([2]));
+
+        let replaced = reg
+            .get("assign_document_tags")
+            .unwrap()
+            .call(json!({ "document_id": 42, "tag_ids": [9], "mode": "set" }))
+            .await
+            .unwrap();
+        assert_eq!(replaced["updated"]["tags"], json!([9]));
+
+        let meta = reg
+            .get("update_document_metadata")
+            .unwrap()
+            .call(json!({ "document_id": 42, "title": "Invoice 2026 Paid" }))
+            .await
+            .unwrap();
+        assert_eq!(meta["updated"]["title"], "Invoice 2026 Paid");
+
+        let tag = reg
+            .get("create_tag")
+            .unwrap()
+            .call(json!({ "name": "receipts", "color": "#2b6cb0" }))
+            .await
+            .unwrap();
+        assert_eq!(tag["id"], 9);
     }
 }

@@ -4,38 +4,25 @@ mod tools;
 use std::sync::Arc;
 
 use mcp_core::protocol::ToolRegistry;
-use mcp_core::server::{serve, ServerConfig};
+use mcp_core::server::run_service;
 
 const SERVICE_NAME: &str = "nextcloud-mcp";
 const DEFAULT_PORT: u16 = 8775;
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .json()
-        .init();
-
-    let config = ServerConfig::from_env(SERVICE_NAME, env!("CARGO_PKG_VERSION"), DEFAULT_PORT)
-        .unwrap_or_else(|e| {
-            eprintln!("Configuration error: {e}");
-            std::process::exit(1);
-        });
-
-    let client = Arc::new(client::NextcloudClient::from_env().unwrap_or_else(|e| {
-        eprintln!("Nextcloud client error: {e}");
-        std::process::exit(1);
-    }));
-
-    let mut registry = ToolRegistry::new();
-    tools::register_all(&mut registry, Arc::clone(&client));
-
-    if let Err(e) = serve(config, registry, client).await {
-        eprintln!("Server error: {e}");
-        std::process::exit(1);
-    }
+    run_service(
+        SERVICE_NAME,
+        env!("CARGO_PKG_VERSION"),
+        DEFAULT_PORT,
+        || {
+            let client = Arc::new(client::NextcloudClient::from_env()?);
+            let mut registry = ToolRegistry::new();
+            tools::register_all(&mut registry, Arc::clone(&client));
+            Ok::<_, mcp_core::error::McpError>((registry, client))
+        },
+    )
+    .await;
 }
 
 #[cfg(test)]
