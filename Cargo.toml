@@ -1,0 +1,53 @@
+[workspace]
+members = [
+    "crates/mcp-core",
+    "crates/proxmox-mcp",
+    "crates/unifi-mcp",
+    "crates/hetzner-mcp",
+    "crates/evcc-mcp",
+    "crates/home-assistant-mcp",
+    "crates/nextcloud-mcp",
+    "crates/teslamate-mcp",
+    "crates/paperless-mcp",
+    "crates/adguard-mcp",
+    "crates/immich-mcp",
+    "crates/metrics-mcp",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/LordGnomish/homelab-mcp-rs"
+authors = ["homelab-mcp-rs contributors"]
+
+[workspace.dependencies]
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+hex = "0.4"
+http-body-util = "0.1"
+quick-xml = "0.41"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres"] }
+subtle = "2.6"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util", "limit"] }
+tower-http = { version = "0.6", features = ["limit", "timeout"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+urlencoding = "2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
