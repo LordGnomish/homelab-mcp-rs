@@ -26,12 +26,14 @@ mod tests {
     use crate::tools::{register_tools, TOOL_COUNT};
     use crate::validate::{
         validate_cost, validate_current, validate_energy_kwh, validate_iso_timestamp,
-        validate_loadpoint_id, validate_mode, validate_phases, validate_soc, validate_vehicle_name,
+        validate_loadpoint_id, validate_mode, validate_phases, validate_repeating_plans,
+        validate_soc, validate_time_hhmm, validate_timezone, validate_vehicle_name,
     };
 
     #[derive(Default, Clone)]
     struct MockState {
         calls: Arc<Mutex<Vec<String>>>,
+        repeating_plans_bodies: Arc<Mutex<Vec<(String, Value)>>>,
         expected_bearer: Option<String>,
     }
 
@@ -114,6 +116,7 @@ mod tests {
     async fn spawn_mock_evcc(expected_bearer: Option<String>) -> (String, MockState) {
         let state = MockState {
             calls: Arc::new(Mutex::new(Vec::new())),
+            repeating_plans_bodies: Arc::new(Mutex::new(Vec::new())),
             expected_bearer,
         };
 
@@ -350,6 +353,28 @@ mod tests {
                 ),
             )
             .route(
+                "/api/vehicles/{name}/plan/repeating",
+                post(
+                    |State(st): State<MockState>,
+                     headers: HeaderMap,
+                     Path(name): Path<String>,
+                     Json(payload): Json<Value>| async move {
+                        if let Err(code) = check_auth(&headers, &st) {
+                            return (code, Json(json!({ "error": "unauthorized" })));
+                        }
+                        st.calls
+                            .lock()
+                            .unwrap()
+                            .push(format!("POST /api/vehicles/{name}/plan/repeating"));
+                        st.repeating_plans_bodies
+                            .lock()
+                            .unwrap()
+                            .push((name, payload.clone()));
+                        (StatusCode::OK, Json(json!({ "result": payload })))
+                    },
+                ),
+            )
+            .route(
                 "/api/prioritysoc/{soc}",
                 post(
                     |State(st): State<MockState>,
@@ -445,12 +470,22 @@ mod tests {
         api_token: Option<String>,
         audit: AuditLogger,
     ) -> (ToolRegistry, EvccClient) {
+        build_test_registry_with_read_only(base_url, api_token, audit, false)
+    }
+
+    fn build_test_registry_with_read_only(
+        base_url: String,
+        api_token: Option<String>,
+        audit: AuditLogger,
+        read_only: bool,
+    ) -> (ToolRegistry, EvccClient) {
         let cfg = EvccConfig {
             base_url,
             api_token,
             password: None,
             tls_fingerprint: None,
             timeout_secs: 5,
+            read_only,
         };
         let client = EvccClient::new(cfg).unwrap();
         let mut reg = ToolRegistry::new();
@@ -490,7 +525,40 @@ mod tests {
 
         assert_eq!(validate_vehicle_name("vehicle_1").unwrap(), "vehicle_1");
         assert!(validate_vehicle_name("../bad").is_err());
+        assert!(validate_vehicle_name("..").is_err());
+        assert!(validate_vehicle_name(".").is_err());
+        assert!(validate_vehicle_name("foo..bar").is_err());
         assert!(validate_vehicle_name("").is_err());
+
+        assert_eq!(validate_time_hhmm("00:00").unwrap(), "00:00");
+        assert_eq!(validate_time_hhmm("07:30").unwrap(), "07:30");
+        assert_eq!(validate_time_hhmm("23:59").unwrap(), "23:59");
+        assert!(validate_time_hhmm("7:30").is_err());
+        assert!(validate_time_hhmm("24:00").is_err());
+        assert!(validate_time_hhmm("12:60").is_err());
+        assert!(validate_time_hhmm("07:30:00").is_err());
+
+        assert_eq!(validate_timezone("Europe/Berlin").unwrap(), "Europe/Berlin");
+        assert_eq!(validate_timezone("UTC").unwrap(), "UTC");
+        assert_eq!(validate_timezone("Etc/UTC").unwrap(), "Etc/UTC");
+        assert_eq!(
+            validate_timezone("America/Argentina/Buenos_Aires").unwrap(),
+            "America/Argentina/Buenos_Aires"
+        );
+        assert!(validate_timezone("").is_err());
+        assert!(validate_timezone("../etc/passwd").is_err());
+        assert!(validate_timezone("Invalid Zone").is_err());
+
+        let parsed_plans = validate_repeating_plans(&[
+            json!({ "weekdays": [2, 1], "time": "07:30", "tz": "Europe/Berlin", "soc": 95, "active": true }),
+            json!({ "weekdays": [0, 3, 4, 5, 6], "time": "07:30", "soc": 70 }),
+        ])
+        .unwrap();
+        assert_eq!(parsed_plans.len(), 2);
+        assert_eq!(parsed_plans[0].weekdays, vec![1, 2]);
+        assert_eq!(parsed_plans[1].tz, "Europe/Berlin");
+        assert!(parsed_plans[1].active);
+        assert!(validate_repeating_plans(&[]).unwrap().is_empty());
 
         assert_eq!(
             validate_iso_timestamp("2026-12-22T08:00:00+01:00").unwrap(),
@@ -503,7 +571,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registry_has_exact_20_tools_with_correct_annotations() {
+    async fn registry_has_exact_21_tools_with_correct_annotations() {
         let (base_url, _) = spawn_mock_evcc(None).await;
         let (reg, _) = build_test_registry(base_url, None, AuditLogger::new(SERVICE_NAME));
         assert_eq!(reg.len(), TOOL_COUNT);
@@ -517,7 +585,7 @@ mod tests {
             .filter(|d| !d.annotations.read_only_hint && d.annotations.destructive_hint)
             .count();
         assert_eq!(ro_count, 7);
-        assert_eq!(ctrl_count, 13);
+        assert_eq!(ctrl_count, 14);
     }
 
     #[tokio::test]
@@ -862,5 +930,198 @@ mod tests {
             .await
             .is_err());
         assert!(mock.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn set_vehicle_repeating_plans_sets_weekly_schedule_and_clears_with_empty_array() {
+        let (base_url, mock) = spawn_mock_evcc(None).await;
+        let audit_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-audit");
+        std::fs::create_dir_all(&audit_dir).unwrap();
+        let audit_path = audit_dir.join(format!(
+            "evcc-mcp-repeating-plans-audit-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&audit_path);
+        let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
+        let (reg, _) = build_test_registry(base_url, None, audit);
+
+        // Mon/Tue 95% + Wed-Sun 70% at 07:30 Europe/Berlin
+        let set_resp = reg
+            .get("set_vehicle_repeating_plans")
+            .unwrap()
+            .call(json!({
+                "vehicle_name": "prius_phev",
+                "plans": [
+                    {
+                        "weekdays": [1, 2],
+                        "time": "07:30",
+                        "tz": "Europe/Berlin",
+                        "soc": 95,
+                        "active": true
+                    },
+                    {
+                        "weekdays": [3, 4, 5, 6, 0],
+                        "time": "07:30",
+                        "soc": 70
+                    }
+                ]
+            }))
+            .await
+            .unwrap();
+
+        assert_eq!(set_resp["status"], "ok");
+        assert_eq!(set_resp["tool"], "set_vehicle_repeating_plans");
+        assert_eq!(set_resp["result"]["result"].as_array().unwrap().len(), 2);
+        assert_eq!(set_resp["result"]["result"][0]["weekdays"], json!([1, 2]));
+        assert_eq!(set_resp["result"]["result"][0]["soc"], 95);
+        assert_eq!(
+            set_resp["result"]["result"][1]["weekdays"],
+            json!([0, 3, 4, 5, 6])
+        );
+        assert_eq!(set_resp["result"]["result"][1]["tz"], "Europe/Berlin");
+        assert_eq!(set_resp["result"]["result"][1]["active"], true);
+        assert_eq!(set_resp["result"]["result"][1]["soc"], 70);
+
+        // Clear all repeating plans with []
+        let clear_resp = reg
+            .get("set_vehicle_repeating_plans")
+            .unwrap()
+            .call(json!({
+                "vehicle_name": "prius_phev",
+                "plans": []
+            }))
+            .await
+            .unwrap();
+        assert_eq!(clear_resp["status"], "ok");
+        assert_eq!(clear_resp["result"]["result"], json!([]));
+
+        let calls = mock.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                "POST /api/vehicles/prius_phev/plan/repeating",
+                "POST /api/vehicles/prius_phev/plan/repeating"
+            ]
+        );
+
+        let bodies = mock.repeating_plans_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0].0, "prius_phev");
+        assert_eq!(bodies[0].1.as_array().unwrap().len(), 2);
+        assert_eq!(bodies[1].0, "prius_phev");
+        assert_eq!(bodies[1].1, json!([]));
+
+        let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
+        let audit_lines: Vec<&str> = audit_contents.lines().collect();
+        assert_eq!(audit_lines.len(), 2);
+        for line in audit_lines {
+            let parsed: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(parsed["service"], SERVICE_NAME);
+            assert_eq!(parsed["tool"], "set_vehicle_repeating_plans");
+            assert_eq!(parsed["target"], "vehicle:prius_phev");
+            assert_eq!(parsed["outcome"], "ok");
+        }
+        let _ = std::fs::remove_file(&audit_path);
+    }
+
+    #[tokio::test]
+    async fn set_vehicle_repeating_plans_rejects_invalid_inputs_without_calling_upstream() {
+        let (base_url, mock) = spawn_mock_evcc(None).await;
+        let (reg, _) = build_test_registry(base_url, None, AuditLogger::new(SERVICE_NAME));
+        let tool = reg.get("set_vehicle_repeating_plans").unwrap();
+
+        let invalid_cases = vec![
+            // Invalid vehicle name / traversal
+            json!({ "vehicle_name": "../escape", "plans": [] }),
+            json!({ "vehicle_name": "..", "plans": [] }),
+            json!({ "vehicle_name": "", "plans": [] }),
+            // Empty weekdays
+            json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [], "time": "07:30", "soc": 80 }] }),
+            // Duplicate weekday
+            json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [1, 1], "time": "07:30", "soc": 80 }] }),
+            // Out-of-range weekday
+            json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [7], "time": "07:30", "soc": 80 }] }),
+            json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [-1], "time": "07:30", "soc": 80 }] }),
+            // Invalid time format
+            json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [1], "time": "7:30", "soc": 80 }] }),
+            json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [1], "time": "24:00", "soc": 80 }] }),
+            json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [1], "time": "12:60", "soc": 80 }] }),
+            // Invalid timezone
+            json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [1], "time": "07:30", "tz": "", "soc": 80 }] }),
+            json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [1], "time": "07:30", "tz": "../etc/passwd", "soc": 80 }] }),
+            // Invalid SoC
+            json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [1], "time": "07:30", "soc": -1 }] }),
+            json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [1], "time": "07:30", "soc": 101 }] }),
+            // Non-boolean active
+            json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [1], "time": "07:30", "soc": 80, "active": "yes" }] }),
+            // Unknown field
+            json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [1], "time": "07:30", "soc": 80, "extra": 1 }] }),
+        ];
+
+        for case in invalid_cases {
+            assert!(
+                tool.call(case.clone()).await.is_err(),
+                "expected validation error for case: {case}"
+            );
+        }
+        assert!(mock.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_only_mode_blocks_write_tools_and_audits_denial() {
+        let (base_url, mock) = spawn_mock_evcc(None).await;
+        let audit_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-audit");
+        std::fs::create_dir_all(&audit_dir).unwrap();
+        let audit_path = audit_dir.join(format!(
+            "evcc-mcp-readonly-audit-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&audit_path);
+        let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
+        let (reg, _) = build_test_registry_with_read_only(base_url, None, audit, true);
+
+        // Read-only tool still works
+        let summary = reg
+            .get("get_energy_summary")
+            .unwrap()
+            .call(json!({}))
+            .await
+            .unwrap();
+        assert_eq!(summary["pv_power_w"], 4200.0);
+
+        // Write tools are rejected with Forbidden
+        let err = reg
+            .get("set_vehicle_repeating_plans")
+            .unwrap()
+            .call(json!({
+                "vehicle_name": "prius_phev",
+                "plans": [{ "weekdays": [1, 2], "time": "07:30", "soc": 95 }]
+            }))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, mcp_core::error::McpError::Forbidden(_)));
+
+        let err2 = reg
+            .get("set_loadpoint_mode")
+            .unwrap()
+            .call(json!({ "loadpoint_id": 1, "mode": "pv" }))
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, mcp_core::error::McpError::Forbidden(_)));
+
+        // Only GET /api/state should have reached upstream
+        let calls = mock.calls.lock().unwrap().clone();
+        assert_eq!(calls, vec!["GET /api/state"]);
+
+        let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
+        let audit_lines: Vec<&str> = audit_contents.lines().collect();
+        assert_eq!(audit_lines.len(), 2);
+        for line in audit_lines {
+            let parsed: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(parsed["outcome"], "denied");
+        }
+        let _ = std::fs::remove_file(&audit_path);
     }
 }
