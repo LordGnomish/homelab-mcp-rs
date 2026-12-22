@@ -9,13 +9,14 @@ use urlencoding::encode;
 use crate::client::EvccClient;
 use crate::validate::{
     format_num, validate_cost, validate_current, validate_energy_kwh, validate_iso_timestamp,
-    validate_loadpoint_id, validate_mode, validate_month, validate_phases, validate_session_limit,
-    validate_soc, validate_tariff_type, validate_vehicle_name, validate_year,
+    validate_loadpoint_id, validate_mode, validate_month, validate_phases,
+    validate_repeating_plans, validate_session_limit, validate_soc, validate_tariff_type,
+    validate_vehicle_name, validate_year,
 };
 
-pub const TOOL_COUNT: usize = 20;
+pub const TOOL_COUNT: usize = 21;
 
-/// Register all 20 evcc MCP tools (7 read-only + 13 validated, audited control tools).
+/// Register all 21 evcc MCP tools (7 read-only + 14 validated, audited control tools).
 pub fn register_tools(registry: &mut ToolRegistry, client: EvccClient, audit: AuditLogger) {
     // Read-only tools (7)
     registry.register(GetStateTool {
@@ -40,7 +41,7 @@ pub fn register_tools(registry: &mut ToolRegistry, client: EvccClient, audit: Au
         client: client.clone(),
     });
 
-    // Validated & audited control tools (13)
+    // Validated & audited control tools (14)
     registry.register(SetLoadpointModeTool {
         client: client.clone(),
         audit: audit.clone(),
@@ -74,6 +75,10 @@ pub fn register_tools(registry: &mut ToolRegistry, client: EvccClient, audit: Au
         audit: audit.clone(),
     });
     registry.register(DeleteVehiclePlanTool {
+        client: client.clone(),
+        audit: audit.clone(),
+    });
+    registry.register(SetVehicleRepeatingPlansTool {
         client: client.clone(),
         audit: audit.clone(),
     });
@@ -149,8 +154,47 @@ async fn audited_control(
     path: &str,
     args_summary: Value,
 ) -> Result<Value, McpError> {
+    audited_control_with_body(
+        client,
+        audit,
+        tool,
+        target,
+        method,
+        path,
+        None,
+        args_summary,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn audited_control_with_body(
+    client: &EvccClient,
+    audit: &AuditLogger,
+    tool: &str,
+    target: &str,
+    method: Method,
+    path: &str,
+    body: Option<&Value>,
+    args_summary: Value,
+) -> Result<Value, McpError> {
     let action = format!("{} {}", method.as_str(), path);
-    match client.request(method, path, &[], false).await {
+    if client.is_read_only() {
+        let err = McpError::Forbidden(
+            "evcc-mcp is running in read-only mode (EVCC_READ_ONLY=true)".to_string(),
+        );
+        let err_details = json!({
+            "args": args_summary,
+            "error": err.to_string(),
+        });
+        audit.log(tool, target, &action, "denied", &err_details);
+        return Err(err);
+    }
+
+    match client
+        .request_with_json(method, path, &[], body, false)
+        .await
+    {
         Ok(result) => {
             let res_val = result.unwrap_or_else(|| json!({ "ok": true }));
             audit.log(tool, target, &action, "ok", &args_summary);
@@ -1078,6 +1122,93 @@ impl ToolHandler for DeleteVehiclePlanTool {
             Method::DELETE,
             &path,
             json!({ "vehicle_name": name }),
+        )
+        .await
+    }
+}
+
+struct SetVehicleRepeatingPlansTool {
+    client: EvccClient,
+    audit: AuditLogger,
+}
+
+#[async_trait]
+impl ToolHandler for SetVehicleRepeatingPlansTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "set_vehicle_repeating_plans".to_string(),
+            description: "Set or clear weekly repeating departure charging plans for a vehicle (POST /api/vehicles/{name}/plan/repeating). Pass an empty plans array [] to clear all repeating plans."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "vehicle_name": { "type": "string", "description": "Configured evcc vehicle name (e.g. prius_phev)." },
+                    "plans": {
+                        "type": "array",
+                        "description": "List of repeating plans; pass [] to clear all repeating plans.",
+                        "maxItems": 32,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "weekdays": {
+                                    "type": "array",
+                                    "description": "Unique weekday numbers 0..6 (0=Sunday, 1=Monday .. 6=Saturday).",
+                                    "minItems": 1,
+                                    "maxItems": 7,
+                                    "items": { "type": "integer", "minimum": 0, "maximum": 6 }
+                                },
+                                "time": {
+                                    "type": "string",
+                                    "description": "Target departure time in 24-hour HH:MM format (e.g. 07:30)."
+                                },
+                                "tz": {
+                                    "type": "string",
+                                    "description": "IANA timezone name (defaults to Europe/Berlin).",
+                                    "default": "Europe/Berlin"
+                                },
+                                "soc": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 100,
+                                    "description": "Target state of charge in percent (0-100)."
+                                },
+                                "active": {
+                                    "type": "boolean",
+                                    "description": "Whether this repeating plan is active (defaults to true).",
+                                    "default": true
+                                }
+                            },
+                            "required": ["weekdays", "time", "soc"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["vehicle_name", "plans"],
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::destructive(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<Value, McpError> {
+        let name = validate_vehicle_name(require_str(&args, "vehicle_name")?)?;
+        let raw_plans = args
+            .get("plans")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| McpError::Validation("plans must be an array".to_string()))?;
+        let validated = validate_repeating_plans(raw_plans)?;
+        let payload = serde_json::to_value(&validated)
+            .map_err(|e| McpError::Internal(format!("failed to serialize repeating plans: {e}")))?;
+        let path = format!("/api/vehicles/{}/plan/repeating", encode(&name));
+        audited_control_with_body(
+            &self.client,
+            &self.audit,
+            "set_vehicle_repeating_plans",
+            &format!("vehicle:{name}"),
+            Method::POST,
+            &path,
+            Some(&payload),
+            json!({ "vehicle_name": name, "plans": payload }),
         )
         .await
     }

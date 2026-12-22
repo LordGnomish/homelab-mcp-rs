@@ -12,7 +12,7 @@ Dual-licensed under **MIT** and **Apache-2.0**.
 | `proxmox-mcp` | `8769` | **20** (16 RO + 4 audited writes) | `PVEAPIToken` auth, SHA-256 TLS pinning, strict node/VMID/disk/UPID/snapshot validation, destructive rollback `confirm=true` guard |
 | `unifi-mcp` | `8765` | **25** (20 RO + 5 audited writes) | Local gateway `X-API-KEY` + SHA-256 TLS pinning, blocks `SYSTEM_DEFINED` firewall edits, protected-policy `confirm_protected=true` guard, uplink switch-port `confirm_uplink=true` guard |
 | `hetzner-mcp` | `8766` | **14** (strictly GET-only) | Compile-time and runtime GET-only HTTP client; no mutating methods exist |
-| `evcc-mcp` | `8767` | **20** (7 RO + 13 audited controls) | Optional Bearer/password auth + SHA-256 TLS pinning, strict numeric/enum/ID bounds validation on all loadpoint, vehicle-plan, and battery controls |
+| `evcc-mcp` | `8767` | **21** (7 RO + 14 audited controls) | Optional Bearer/password auth + SHA-256 TLS pinning, strict numeric/enum/ID bounds validation on all loadpoint, vehicle-plan, and battery controls |
 | `home-assistant-mcp` | `8774` | **16** (11 RO + 5 audited writes) | Long-Lived Access Token Bearer auth + SHA-256 TLS pinning, strict entity/domain/service validation, `confirm_sensitive=true` guard for sensitive domains (`lock`, `alarm_control_panel`, `cover`, `homeassistant`, `hassio`, `update`), redacted error-log summary |
 
 | `teslamate-mcp` | `8768` | **12** (strictly read-only SQL) | `sqlx` PostgreSQL pool enforcing `default_transaction_read_only=on` and `statement_timeout=5000ms`, 100% parameterized queries, zero raw SQL input |
