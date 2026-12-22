@@ -13,6 +13,7 @@ pub struct EvccConfig {
     pub password: Option<String>,
     pub tls_fingerprint: Option<String>,
     pub timeout_secs: u64,
+    pub read_only: bool,
 }
 
 impl EvccConfig {
@@ -43,12 +44,18 @@ impl EvccConfig {
             .filter(|&v| (1..=120).contains(&v))
             .unwrap_or(DEFAULT_TIMEOUT_SECS);
 
+        let read_only = std::env::var("EVCC_READ_ONLY")
+            .ok()
+            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+
         Ok(Self {
             base_url,
             api_token,
             password,
             tls_fingerprint,
             timeout_secs,
+            read_only,
         })
     }
 }

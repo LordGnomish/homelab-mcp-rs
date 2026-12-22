@@ -27,6 +27,10 @@ impl EvccClient {
         })
     }
 
+    pub fn is_read_only(&self) -> bool {
+        self.config.read_only
+    }
+
     async fn ensure_password_session(&self) -> Result<Option<String>, McpError> {
         if self.config.api_token.is_some() {
             return Ok(None);
@@ -84,6 +88,18 @@ impl EvccClient {
         query: &[(&str, String)],
         allow_404: bool,
     ) -> Result<Option<Value>, McpError> {
+        self.request_with_json(method, path, query, None, allow_404)
+            .await
+    }
+
+    pub async fn request_with_json(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+        allow_404: bool,
+    ) -> Result<Option<Value>, McpError> {
         let url = format!("{}{}", self.config.base_url, path);
         let mut req = self
             .http
@@ -92,6 +108,10 @@ impl EvccClient {
 
         if !query.is_empty() {
             req = req.query(query);
+        }
+
+        if let Some(json_body) = body {
+            req = req.json(json_body);
         }
 
         if let Some(ref token) = self.config.api_token {

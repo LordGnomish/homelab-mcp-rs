@@ -1,15 +1,44 @@
+use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use mcp_core::error::McpError;
 use regex::Regex;
+use serde::Serialize;
+use serde_json::Value;
 
 pub const ALLOWED_MODES: &[&str] = &["off", "now", "minpv", "pv"];
 pub const ALLOWED_PHASES: &[i64] = &[0, 1, 3];
 pub const ALLOWED_TARIFF_TYPES: &[&str] = &["grid", "feedin", "solar", "co2"];
+pub const DEFAULT_TIMEZONE: &str = "Europe/Berlin";
+pub const MAX_REPEATING_PLANS: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepeatingPlan {
+    pub weekdays: Vec<u8>,
+    pub time: String,
+    pub tz: String,
+    pub soc: u32,
+    pub active: bool,
+}
 
 fn re_vehicle_name() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._-]{1,64}$").expect("valid vehicle regex"))
+}
+
+fn re_time_hhmm() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$").expect("valid time regex"))
+}
+
+fn re_iana_tz() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^(?:UTC|GMT|Etc/(?:UTC|GMT(?:[+-][0-9]{1,2})?)|[A-Za-z][A-Za-z0-9_+-]{0,20}(?:/[A-Za-z0-9_+-]{1,32}){1,2})$",
+        )
+        .expect("valid IANA timezone regex")
+    })
 }
 
 pub fn validate_loadpoint_id(id: i64) -> Result<u32, McpError> {
@@ -66,12 +95,138 @@ pub fn validate_phases(phases: i64) -> Result<u8, McpError> {
 }
 
 pub fn validate_vehicle_name(name: &str) -> Result<String, McpError> {
-    if !re_vehicle_name().is_match(name) {
+    if name == "." || name == ".." || name.contains("..") || !re_vehicle_name().is_match(name) {
         return Err(McpError::Validation(
-            "vehicle_name must match ^[A-Za-z0-9._-]{1,64}$".to_string(),
+            "vehicle_name must match ^[A-Za-z0-9._-]{1,64}$ and cannot contain '..'".to_string(),
         ));
     }
     Ok(name.to_string())
+}
+
+pub fn validate_time_hhmm(time: &str) -> Result<String, McpError> {
+    if !re_time_hhmm().is_match(time) {
+        return Err(McpError::Validation(
+            "time must be in 24-hour HH:MM format (00:00 to 23:59)".to_string(),
+        ));
+    }
+    Ok(time.to_string())
+}
+
+pub fn validate_timezone(tz: &str) -> Result<String, McpError> {
+    if tz.len() > 64 || tz.contains("..") || !re_iana_tz().is_match(tz) {
+        return Err(McpError::Validation(
+            "tz must be a valid IANA timezone string (e.g. Europe/Berlin, UTC)".to_string(),
+        ));
+    }
+    Ok(tz.to_string())
+}
+
+pub fn validate_weekdays(raw: &[Value], plan_idx: usize) -> Result<Vec<u8>, McpError> {
+    if raw.is_empty() || raw.len() > 7 {
+        return Err(McpError::Validation(format!(
+            "plans[{plan_idx}].weekdays must be a non-empty array of 1 to 7 unique integers (0=Sun..6=Sat)"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    for item in raw {
+        let day = item.as_i64().ok_or_else(|| {
+            McpError::Validation(format!(
+                "plans[{plan_idx}].weekdays must contain only integers between 0 and 6"
+            ))
+        })?;
+        if !(0..=6).contains(&day) {
+            return Err(McpError::Validation(format!(
+                "plans[{plan_idx}].weekdays values must be between 0 (Sun) and 6 (Sat)"
+            )));
+        }
+        let d = day as u8;
+        if !seen.insert(d) {
+            return Err(McpError::Validation(format!(
+                "plans[{plan_idx}].weekdays must not contain duplicate day {d}"
+            )));
+        }
+    }
+    Ok(seen.into_iter().collect())
+}
+
+pub fn validate_repeating_plans(raw_plans: &[Value]) -> Result<Vec<RepeatingPlan>, McpError> {
+    if raw_plans.len() > MAX_REPEATING_PLANS {
+        return Err(McpError::Validation(format!(
+            "plans may contain at most {MAX_REPEATING_PLANS} entries"
+        )));
+    }
+
+    let mut validated = Vec::with_capacity(raw_plans.len());
+    for (idx, item) in raw_plans.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| McpError::Validation(format!("plans[{idx}] must be an object")))?;
+
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "weekdays" | "time" | "tz" | "soc" | "active") {
+                return Err(McpError::Validation(format!(
+                    "plans[{idx}] contains unsupported field '{key}'"
+                )));
+            }
+        }
+
+        let weekdays_val = obj
+            .get("weekdays")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                McpError::Validation(format!("plans[{idx}].weekdays must be an array"))
+            })?;
+        let weekdays = validate_weekdays(weekdays_val, idx)?;
+
+        let time_str = obj.get("time").and_then(|v| v.as_str()).ok_or_else(|| {
+            McpError::Validation(format!(
+                "plans[{idx}].time must be a string in HH:MM format"
+            ))
+        })?;
+        let time = validate_time_hhmm(time_str).map_err(|_| {
+            McpError::Validation(format!(
+                "plans[{idx}].time must be in 24-hour HH:MM format (00:00 to 23:59)"
+            ))
+        })?;
+
+        let tz = match obj.get("tz") {
+            None | Some(Value::Null) => DEFAULT_TIMEZONE.to_string(),
+            Some(v) => {
+                let tz_str = v.as_str().ok_or_else(|| {
+                    McpError::Validation(format!("plans[{idx}].tz must be a string"))
+                })?;
+                validate_timezone(tz_str).map_err(|_| {
+                    McpError::Validation(format!(
+                        "plans[{idx}].tz must be a valid IANA timezone string (e.g. Europe/Berlin, UTC)"
+                    ))
+                })?
+            }
+        };
+
+        let soc_i64 = obj.get("soc").and_then(|v| v.as_i64()).ok_or_else(|| {
+            McpError::Validation(format!(
+                "plans[{idx}].soc must be an integer between 0 and 100"
+            ))
+        })?;
+        let soc = validate_soc(soc_i64, &format!("plans[{idx}].soc"))?;
+
+        let active = match obj.get("active") {
+            None | Some(Value::Null) => true,
+            Some(v) => v.as_bool().ok_or_else(|| {
+                McpError::Validation(format!("plans[{idx}].active must be a boolean"))
+            })?,
+        };
+
+        validated.push(RepeatingPlan {
+            weekdays,
+            time,
+            tz,
+            soc,
+            active,
+        });
+    }
+
+    Ok(validated)
 }
 
 pub fn validate_iso_timestamp(ts: &str) -> Result<String, McpError> {
