@@ -1,0 +1,22 @@
+[package]
+name = "proxmox-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Production-grade Streamable HTTP MCP server for Proxmox VE (23 tools)."
+
+[dependencies]
+async-trait.workspace = true
+mcp-core = { version = "0.1.0", path = "../mcp-core" }
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+urlencoding.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
