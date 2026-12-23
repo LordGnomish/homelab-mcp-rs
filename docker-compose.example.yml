@@ -283,3 +283,33 @@ services:
       NEXTCLOUD_APP_PASSWORD: "${NEXTCLOUD_APP_PASSWORD}"
     mem_limit: 64m
     cpus: 0.5
+
+  proton-mcp:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        BIN_NAME: proton-mcp
+    container_name: proton-mcp
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8776:8776"
+    environment:
+      MCP_BIND_HOST: "0.0.0.0"
+      MCP_PORT: "8776"
+      MCP_BEARER_TOKEN: "${PROTON_MCP_BEARER_TOKEN}"
+      MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,proton-mcp.example.com"
+      PROTON_BRIDGE_HOST: "127.0.0.1"
+      PROTON_BRIDGE_IMAP_PORT: "1143"
+      PROTON_BRIDGE_TLS_MODE: "starttls"
+      PROTON_BRIDGE_CERT_SHA256: "${PROTON_BRIDGE_CERT_SHA256}"
+      PROTON_BRIDGE_USERNAME: "${PROTON_BRIDGE_USERNAME}"
+      PROTON_BRIDGE_PASSWORD: "${PROTON_BRIDGE_PASSWORD}"
+      PROTON_READ_ONLY: "false"
+    mem_limit: 64m
+    cpus: 0.5

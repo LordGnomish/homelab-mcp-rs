@@ -1,0 +1,852 @@
+mod client;
+mod config;
+mod imap;
+mod tools;
+mod validate;
+
+use std::sync::Arc;
+
+use mcp_core::protocol::ToolRegistry;
+use mcp_core::server::run_service;
+
+const SERVICE_NAME: &str = "proton-mcp";
+const DEFAULT_PORT: u16 = 8776;
+
+#[tokio::main]
+async fn main() {
+    run_service(
+        SERVICE_NAME,
+        env!("CARGO_PKG_VERSION"),
+        DEFAULT_PORT,
+        || {
+            let client = Arc::new(client::ProtonClient::from_env()?);
+            let mut registry = ToolRegistry::new();
+            tools::register_all(&mut registry, Arc::clone(&client));
+            Ok::<_, mcp_core::error::McpError>((registry, client))
+        },
+    )
+    .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use mcp_core::audit::AuditLogger;
+    use mcp_core::protocol::ToolRegistry;
+    use mcp_core::server::HealthProbe;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+    use tokio_rustls::TlsAcceptor;
+
+    use crate::client::ProtonClient;
+    use crate::config::{build_tls_client_config, validate_bridge_host, ProtonConfig, TlsMode};
+    use crate::tools;
+    use crate::validate::{
+        build_rfc5322_draft, format_imap_quoted, strip_html_to_text, validate_email_address,
+        validate_header_value, validate_iso_date_to_imap, validate_limit, validate_mailbox,
+        validate_message_id, validate_search_term, validate_uid,
+    };
+    use crate::SERVICE_NAME;
+
+    fn test_artifact_dir() -> PathBuf {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-audit");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_audit_path(label: &str) -> PathBuf {
+        let path =
+            test_artifact_dir().join(format!("proton-mcp-{label}-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn read_audit_events(path: &PathBuf) -> Vec<Value> {
+        let content = std::fs::read_to_string(path).unwrap_or_default();
+        content
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[derive(Clone)]
+    struct MockMessage {
+        uid: u32,
+        flags: Vec<String>,
+        raw: Vec<u8>,
+    }
+
+    struct MockBridgeState {
+        mailboxes: BTreeMap<String, Vec<MockMessage>>,
+        next_uid: u32,
+    }
+
+    impl MockBridgeState {
+        fn sample() -> Self {
+            let mut mailboxes = BTreeMap::new();
+            let msg1 = concat!(
+                "From: Alice <alice@example.com>\r\n",
+                "To: bob@example.com\r\n",
+                "Subject: Quarterly Invoice\r\n",
+                "Date: Tue, 22 Dec 2026 10:00:00 +0000\r\n",
+                "Message-ID: <msg1@example.com>\r\n",
+                "MIME-Version: 1.0\r\n",
+                r#"Content-Type: multipart/mixed; boundary="BOUND1""#,
+                "\r\n\r\n",
+                "--BOUND1\r\n",
+                r#"Content-Type: text/plain; charset="utf-8""#,
+                "\r\n\r\n",
+                "Hello Bob, please find the invoice attached.\r\n",
+                "--BOUND1\r\n",
+                r#"Content-Type: application/pdf; name="invoice.pdf""#,
+                "\r\n",
+                r#"Content-Disposition: attachment; filename="invoice.pdf""#,
+                "\r\n",
+                "Content-Transfer-Encoding: base64\r\n\r\n",
+                "JVBERi0xLjQK\r\n",
+                "--BOUND1--\r\n"
+            );
+            let msg2 = concat!(
+                "From: Carol <carol@example.com>\r\n",
+                "To: bob@example.com\r\n",
+                "Subject: HTML Only Notice\r\n",
+                "Date: Wed, 23 Dec 2026 08:30:00 +0000\r\n",
+                "Message-ID: <msg2@example.com>\r\n",
+                r#"Content-Type: text/html; charset="utf-8""#,"\r\n\r\n",
+                "<html><body><style>p{color:red}</style><p>Hello <b>Bob</b>!</p><script>alert(1)</script></body></html>"
+            );
+            mailboxes.insert(
+                "INBOX".to_string(),
+                vec![
+                    MockMessage {
+                        uid: 101,
+                        flags: vec!["\\Seen".to_string()],
+                        raw: msg1.as_bytes().to_vec(),
+                    },
+                    MockMessage {
+                        uid: 102,
+                        flags: vec![],
+                        raw: msg2.as_bytes().to_vec(),
+                    },
+                ],
+            );
+            mailboxes.insert("Archive".to_string(), vec![]);
+            mailboxes.insert("Drafts".to_string(), vec![]);
+            mailboxes.insert("Trash".to_string(), vec![]);
+            Self {
+                mailboxes,
+                next_uid: 200,
+            }
+        }
+    }
+
+    struct SpawnedBridge {
+        port: u16,
+        cert_sha256: [u8; 32],
+        cert_pem: String,
+    }
+
+    async fn spawn_mock_starttls_bridge(state: Arc<Mutex<MockBridgeState>>) -> SpawnedBridge {
+        use rustls::pki_types::pem::PemObject;
+        let dir = test_artifact_dir();
+        let pid = std::process::id();
+        let key_path = dir.join(format!("mock-bridge-key-{pid}.pem"));
+        let cert_path = dir.join(format!("mock-bridge-cert-{pid}.pem"));
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                key_path.to_str().unwrap(),
+                "-out",
+                cert_path.to_str().unwrap(),
+                "-days",
+                "1",
+                "-subj",
+                "/CN=127.0.0.1",
+                "-addext",
+                "subjectAltName=IP:127.0.0.1,DNS:localhost",
+                "-addext",
+                "basicConstraints=critical,CA:FALSE",
+                "-addext",
+                "keyUsage=critical,digitalSignature",
+                "-addext",
+                "extendedKeyUsage=serverAuth",
+            ])
+            .output()
+            .expect("openssl must be available for TLS integration tests");
+        assert!(
+            status.status.success(),
+            "openssl failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let cert_pem = std::fs::read_to_string(&cert_path).unwrap();
+        let cert_der = CertificateDer::from_pem_file(&cert_path).unwrap();
+        let key_der = PrivateKeyDer::from_pem_file(&key_path).unwrap();
+        let _ = std::fs::remove_file(&key_path);
+        let _ = std::fs::remove_file(&cert_path);
+
+        let digest_slice = Sha256::digest(cert_der.as_ref());
+        let mut cert_sha256 = [0u8; 32];
+        cert_sha256.copy_from_slice(&digest_slice);
+
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = tcp
+                        .write_all(
+                            b"* OK [CAPABILITY IMAP4rev1 STARTTLS MOVE] Proton Mock Bridge\r\n",
+                        )
+                        .await;
+
+                    // Read STARTTLS line unbuffered
+                    let mut line_buf = Vec::new();
+                    let mut b = [0u8; 1];
+                    while let Ok(1) = tcp.read(&mut b).await {
+                        line_buf.push(b[0]);
+                        if b[0] == b'\n' {
+                            break;
+                        }
+                    }
+                    let first_line = String::from_utf8_lossy(&line_buf);
+                    let tag = first_line.split_whitespace().next().unwrap_or("A0000");
+                    if !first_line.to_ascii_uppercase().contains("STARTTLS") {
+                        let _ = tcp
+                            .write_all(format!("{tag} BAD STARTTLS required\r\n").as_bytes())
+                            .await;
+                        return;
+                    }
+                    let _ = tcp
+                        .write_all(format!("{tag} OK Begin TLS negotiation\r\n").as_bytes())
+                        .await;
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut reader = BufReader::new(tls);
+                    let mut selected: Option<String> = None;
+
+                    loop {
+                        let mut cmd_line = String::new();
+                        match reader.read_line(&mut cmd_line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        let trimmed = cmd_line.trim_end_matches(['\r', '\n']);
+                        let mut parts = trimmed.splitn(2, ' ');
+                        let tag = parts.next().unwrap_or("");
+                        let rest = parts.next().unwrap_or("").trim();
+                        let upper = rest.to_ascii_uppercase();
+
+                        if upper.starts_with("LOGIN ") {
+                            let _ = reader
+                                .get_mut()
+                                .write_all(format!("{tag} OK LOGIN completed\r\n").as_bytes())
+                                .await;
+                        } else if upper == "NOOP" {
+                            let _ = reader
+                                .get_mut()
+                                .write_all(format!("{tag} OK NOOP completed\r\n").as_bytes())
+                                .await;
+                        } else if upper == "LOGOUT" {
+                            let _ = reader
+                                .get_mut()
+                                .write_all(
+                                    format!("* BYE closing\r\n{tag} OK LOGOUT completed\r\n")
+                                        .as_bytes(),
+                                )
+                                .await;
+                            break;
+                        } else if upper.starts_with("LIST ") {
+                            let st = state.lock().await;
+                            let target_arg = rest
+                                .rsplit(' ')
+                                .next()
+                                .unwrap_or(r#""*""#)
+                                .trim_matches('"');
+                            let mut out = String::new();
+                            for name in st.mailboxes.keys() {
+                                if target_arg == "*" || target_arg == name {
+                                    out.push_str(&format!(
+                                        "* LIST (\\HasNoChildren) \"/\" \"{name}\"\r\n"
+                                    ));
+                                }
+                            }
+                            out.push_str(&format!("{tag} OK LIST completed\r\n"));
+                            let _ = reader.get_mut().write_all(out.as_bytes()).await;
+                        } else if upper.starts_with("STATUS ") {
+                            let st = state.lock().await;
+                            let mb = rest.split('"').nth(1).unwrap_or("INBOX");
+                            let msgs = st.mailboxes.get(mb).map(Vec::as_slice).unwrap_or(&[]);
+                            let unseen = msgs
+                                .iter()
+                                .filter(|m| !m.flags.iter().any(|f| f == "\\Seen"))
+                                .count();
+                            let out = format!(
+                                "* STATUS \"{mb}\" (MESSAGES {} UNSEEN {unseen})\r\n{tag} OK STATUS completed\r\n",
+                                msgs.len()
+                            );
+                            let _ = reader.get_mut().write_all(out.as_bytes()).await;
+                        } else if upper.starts_with("EXAMINE ") || upper.starts_with("SELECT ") {
+                            let mb = rest.split('"').nth(1).unwrap_or("INBOX").to_string();
+                            selected = Some(mb);
+                            let _ = reader
+                                .get_mut()
+                                .write_all(format!("{tag} OK selected\r\n").as_bytes())
+                                .await;
+                        } else if upper.starts_with("UID SEARCH") {
+                            let st = state.lock().await;
+                            let mb = selected.as_deref().unwrap_or("INBOX");
+                            let msgs = st.mailboxes.get(mb).map(Vec::as_slice).unwrap_or(&[]);
+                            let unseen_only = upper.contains("UNSEEN");
+                            let mut matched_uids = Vec::new();
+                            for m in msgs {
+                                if unseen_only && m.flags.iter().any(|f| f == "\\Seen") {
+                                    continue;
+                                }
+                                let raw_str = String::from_utf8_lossy(&m.raw).to_ascii_lowercase();
+                                if upper.contains(r#"FROM "ALICE"#)
+                                    && !raw_str.contains("alice@example.com")
+                                {
+                                    continue;
+                                }
+                                matched_uids.push(m.uid.to_string());
+                            }
+                            let out = format!(
+                                "* SEARCH {}\r\n{tag} OK SEARCH completed\r\n",
+                                matched_uids.join(" ")
+                            );
+                            let _ = reader.get_mut().write_all(out.as_bytes()).await;
+                        } else if upper.starts_with("UID FETCH ") {
+                            let st = state.lock().await;
+                            let mb = selected.as_deref().unwrap_or("INBOX");
+                            let msgs = st.mailboxes.get(mb).map(Vec::as_slice).unwrap_or(&[]);
+                            let uid_part = rest.split_whitespace().nth(2).unwrap_or("");
+                            let wanted: Vec<u32> = uid_part
+                                .split(',')
+                                .filter_map(|s| s.parse::<u32>().ok())
+                                .collect();
+                            let wants_body =
+                                upper.contains("BODY.PEEK[]") || upper.contains("HEADER.FIELDS");
+                            for (idx, m) in msgs.iter().enumerate() {
+                                if !wanted.contains(&m.uid) {
+                                    continue;
+                                }
+                                let flags_str = m.flags.join(" ");
+                                if wants_body {
+                                    let head = format!(
+                                        "* {} FETCH (UID {} FLAGS ({flags_str}) INTERNALDATE \"22-Dec-2026 10:00:00 +0000\" RFC822.SIZE {} BODY[] {{{}}}\r\n",
+                                        idx + 1,
+                                        m.uid,
+                                        m.raw.len(),
+                                        m.raw.len()
+                                    );
+                                    let _ = reader.get_mut().write_all(head.as_bytes()).await;
+                                    let _ = reader.get_mut().write_all(&m.raw).await;
+                                    let _ = reader.get_mut().write_all(b")\r\n").await;
+                                } else {
+                                    let line = format!(
+                                        "* {} FETCH (UID {} FLAGS ({flags_str}))\r\n",
+                                        idx + 1,
+                                        m.uid
+                                    );
+                                    let _ = reader.get_mut().write_all(line.as_bytes()).await;
+                                }
+                            }
+                            let _ = reader
+                                .get_mut()
+                                .write_all(format!("{tag} OK FETCH completed\r\n").as_bytes())
+                                .await;
+                        } else if upper.starts_with("APPEND ") {
+                            let lit_len: usize = trimmed
+                                .rsplit('{')
+                                .next()
+                                .and_then(|s| s.strip_suffix('}'))
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0);
+                            let _ = reader.get_mut().write_all(b"+ Ready for literal\r\n").await;
+                            let mut payload = vec![0u8; lit_len];
+                            if reader.read_exact(&mut payload).await.is_err() {
+                                break;
+                            }
+                            let mut trailing = String::new();
+                            let _ = reader.read_line(&mut trailing).await;
+                            let mb = rest.split('"').nth(1).unwrap_or("Drafts").to_string();
+                            let mut st = state.lock().await;
+                            let uid = st.next_uid;
+                            st.next_uid += 1;
+                            st.mailboxes.entry(mb).or_default().push(MockMessage {
+                                uid,
+                                flags: vec!["\\Draft".to_string(), "\\Seen".to_string()],
+                                raw: payload,
+                            });
+                            let _ = reader
+                                .get_mut()
+                                .write_all(
+                                    format!("{tag} OK [APPENDUID 1 {uid}] APPEND completed\r\n")
+                                        .as_bytes(),
+                                )
+                                .await;
+                        } else if upper.starts_with("UID MOVE ") {
+                            let uid: u32 = rest
+                                .split_whitespace()
+                                .nth(2)
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0);
+                            let dest = rest.split('"').nth(1).unwrap_or("Archive").to_string();
+                            let src = selected.clone().unwrap_or_else(|| "INBOX".to_string());
+                            let mut st = state.lock().await;
+                            let moved_msg = st.mailboxes.get_mut(&src).and_then(|v| {
+                                v.iter().position(|m| m.uid == uid).map(|i| v.remove(i))
+                            });
+                            if let Some(m) = moved_msg {
+                                st.mailboxes.entry(dest).or_default().push(m);
+                                let _ = reader
+                                    .get_mut()
+                                    .write_all(format!("{tag} OK MOVE completed\r\n").as_bytes())
+                                    .await;
+                            } else {
+                                let _ = reader
+                                    .get_mut()
+                                    .write_all(format!("{tag} NO Message not found\r\n").as_bytes())
+                                    .await;
+                            }
+                        } else if upper.starts_with("UID STORE ") {
+                            let uid: u32 = rest
+                                .split_whitespace()
+                                .nth(2)
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0);
+                            let src = selected.clone().unwrap_or_else(|| "INBOX".to_string());
+                            let mut st = state.lock().await;
+                            if let Some(msg) = st
+                                .mailboxes
+                                .get_mut(&src)
+                                .and_then(|v| v.iter_mut().find(|m| m.uid == uid))
+                            {
+                                let flag = if upper.contains("\\SEEN") {
+                                    "\\Seen"
+                                } else {
+                                    "\\Flagged"
+                                };
+                                if upper.contains("+FLAGS") {
+                                    if !msg.flags.iter().any(|f| f == flag) {
+                                        msg.flags.push(flag.to_string());
+                                    }
+                                } else if upper.contains("-FLAGS") {
+                                    msg.flags.retain(|f| f != flag);
+                                }
+                            }
+                            let _ = reader
+                                .get_mut()
+                                .write_all(format!("{tag} OK STORE completed\r\n").as_bytes())
+                                .await;
+                        } else {
+                            let _ = reader
+                                .get_mut()
+                                .write_all(format!("{tag} BAD Unsupported command\r\n").as_bytes())
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        SpawnedBridge {
+            port,
+            cert_sha256,
+            cert_pem,
+        }
+    }
+
+    fn make_test_config(
+        port: u16,
+        cert_sha256: Option<[u8; 32]>,
+        cert_path: Option<PathBuf>,
+        read_only: bool,
+    ) -> ProtonConfig {
+        ProtonConfig {
+            bridge_host: "127.0.0.1".to_string(),
+            bridge_imap_port: port,
+            bridge_smtp_port: 1025,
+            allow_non_loopback: false,
+            tls_mode: TlsMode::StartTls,
+            tls_server_name: "127.0.0.1".to_string(),
+            cert_path,
+            cert_sha256,
+            username: "bob@example.com".to_string(),
+            password: "bridge-test-password-123".to_string(),
+            default_from: Some("bob@example.com".to_string()),
+            drafts_mailbox: "Drafts".to_string(),
+            read_only,
+            timeout: Duration::from_secs(5),
+            max_body_bytes: 65_536,
+        }
+    }
+
+    #[test]
+    fn loopback_enforcement_blocks_remote_hosts_by_default() {
+        assert_eq!(
+            validate_bridge_host("127.0.0.1", false).unwrap(),
+            "127.0.0.1"
+        );
+        assert_eq!(validate_bridge_host("::1", false).unwrap(), "::1");
+        assert_eq!(validate_bridge_host("[::1]", false).unwrap(), "::1");
+        assert_eq!(
+            validate_bridge_host("localhost", false).unwrap(),
+            "localhost"
+        );
+
+        assert!(validate_bridge_host("192.0.2.10", false).is_err());
+        assert!(validate_bridge_host("10.0.0.5", false).is_err());
+        assert!(validate_bridge_host("proton-bridge", false).is_err());
+        assert!(validate_bridge_host("127.0.0.1\r\n", false).is_err());
+
+        // Explicit container bridge override allowed when opted in
+        assert_eq!(
+            validate_bridge_host("proton-bridge", true).unwrap(),
+            "proton-bridge"
+        );
+    }
+
+    #[test]
+    fn tls_config_refuses_unpinned_and_plaintext() {
+        assert!(build_tls_client_config(None, None).is_err());
+        assert!(TlsMode::parse("starttls").is_ok());
+        assert!(TlsMode::parse("tls").is_ok());
+        assert!(TlsMode::parse("ssl").is_ok());
+        assert!(TlsMode::parse("none").is_err());
+        assert!(TlsMode::parse("plain").is_err());
+    }
+
+    #[test]
+    fn imap_search_sanitization_and_date_validation() {
+        assert_eq!(
+            validate_search_term("from", "alice@example.com").unwrap(),
+            "alice@example.com"
+        );
+        assert!(validate_search_term("from", "alice\r\nA002 EXPUNGE").is_err());
+        assert!(validate_search_term("subject", "hello\nworld").is_err());
+        assert!(validate_search_term("text", "bad\0byte").is_err());
+        assert!(validate_search_term("text", "   ").is_err());
+
+        assert_eq!(
+            format_imap_quoted(r#"hello "world" \ test"#).unwrap(),
+            r#""hello \"world\" \\ test""#
+        );
+
+        assert_eq!(
+            validate_iso_date_to_imap("since", "2026-12-23").unwrap(),
+            "23-Dec-2026"
+        );
+        assert_eq!(
+            validate_iso_date_to_imap("before", "2024-02-29").unwrap(),
+            "29-Feb-2024"
+        );
+        assert!(validate_iso_date_to_imap("since", "2026-02-29").is_err());
+        assert!(validate_iso_date_to_imap("since", "2026-13-01").is_err());
+        assert!(validate_iso_date_to_imap("since", "2026-01-01 OR ALL").is_err());
+    }
+
+    #[test]
+    fn mailbox_and_uid_validation() {
+        assert_eq!(validate_mailbox("INBOX").unwrap(), "INBOX");
+        assert_eq!(
+            validate_mailbox("Folders/Tax 2026").unwrap(),
+            "Folders/Tax 2026"
+        );
+        assert!(validate_mailbox("").is_err());
+        assert!(validate_mailbox("INBOX*").is_err());
+        assert!(validate_mailbox("INBOX%").is_err());
+        assert!(validate_mailbox("INBOX\r\nEXPUNGE").is_err());
+
+        assert_eq!(validate_uid(1).unwrap(), 1);
+        assert_eq!(validate_uid(u32::MAX as i64).unwrap(), u32::MAX);
+        assert!(validate_uid(0).is_err());
+        assert!(validate_uid(-5).is_err());
+        assert!(validate_uid((u32::MAX as i64) + 1).is_err());
+
+        assert_eq!(validate_limit(None, 20, 50).unwrap(), 20);
+        assert_eq!(validate_limit(Some(50), 20, 50).unwrap(), 50);
+        assert!(validate_limit(Some(0), 20, 50).is_err());
+        assert!(validate_limit(Some(51), 20, 50).is_err());
+    }
+
+    #[test]
+    fn rfc5322_draft_prevents_header_injection() {
+        assert!(validate_email_address("to", "alice@example.com").is_ok());
+        assert!(
+            validate_email_address("to", "alice@example.com\r\nBcc: evil@attacker.tld").is_err()
+        );
+        assert!(validate_email_address("to", "not-an-email").is_err());
+        assert!(validate_header_value("subject", "Hello\r\nBcc: evil@attacker.tld", 998).is_err());
+        assert!(validate_message_id("in_reply_to", "<abc@example.com>").is_ok());
+        assert!(validate_message_id("in_reply_to", "<abc@example.com>\r\nX-Evil: 1").is_err());
+
+        let raw = build_rfc5322_draft(
+            "bob@example.com",
+            &["alice@example.com".to_string()],
+            &["carol@example.com".to_string()],
+            "Re: Rüttger Angebot",
+            "Line 1\nLine 2",
+            Some("<msg1@example.com>"),
+        )
+        .unwrap();
+        let raw_str = String::from_utf8(raw).unwrap();
+        assert!(raw_str.contains("From: bob@example.com\r\n"));
+        assert!(raw_str.contains("To: alice@example.com\r\n"));
+        assert!(raw_str.contains("Cc: carol@example.com\r\n"));
+        assert!(raw_str.contains("Subject: =?UTF-8?B?"));
+        assert!(raw_str.contains("In-Reply-To: <msg1@example.com>\r\n"));
+        assert!(raw_str.contains("Content-Transfer-Encoding: base64\r\n"));
+
+        // Injection attempt in subject must fail
+        assert!(build_rfc5322_draft(
+            "bob@example.com",
+            &["alice@example.com".to_string()],
+            &[],
+            "Hi\r\nBcc: evil@example.com",
+            "Body",
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn html_stripping_removes_scripts_and_tags() {
+        let txt = strip_html_to_text(
+            "<html><style>body{display:none}</style><p>Hello <b>World</b></p><script>evil()</script><br/>A &amp; B</html>",
+        );
+        assert!(txt.contains("Hello World"));
+        assert!(txt.contains("A & B"));
+        assert!(!txt.contains("evil()"));
+        assert!(!txt.contains("display:none"));
+    }
+
+    #[test]
+    fn tool_registry_annotations_and_read_only_mode() {
+        let cfg = make_test_config(1143, Some([0x11; 32]), None, false);
+        let client =
+            Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+
+        assert_eq!(reg.len(), 7);
+        let defs = reg.list();
+        let ro_count = defs
+            .iter()
+            .filter(|d| d.annotations.read_only_hint && !d.annotations.destructive_hint)
+            .count();
+        let write_safe_count = defs
+            .iter()
+            .filter(|d| !d.annotations.read_only_hint && !d.annotations.destructive_hint)
+            .count();
+        let destructive_count = defs
+            .iter()
+            .filter(|d| d.annotations.destructive_hint)
+            .count();
+        assert_eq!(ro_count, 4);
+        assert_eq!(write_safe_count, 3);
+        assert_eq!(destructive_count, 0);
+
+        // PROTON_READ_ONLY=true registers only the 4 read-only tools
+        let ro_cfg = make_test_config(1143, Some([0x11; 32]), None, true);
+        let ro_client =
+            Arc::new(ProtonClient::from_config(ro_cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
+        let mut ro_reg = ToolRegistry::new();
+        tools::register_all(&mut ro_reg, ro_client);
+        assert_eq!(ro_reg.len(), 4);
+        assert!(ro_reg.list().iter().all(|d| d.annotations.read_only_hint));
+    }
+
+    #[tokio::test]
+    async fn end_to_end_starttls_pinning_tools_and_audit_log() {
+        let state = Arc::new(Mutex::new(MockBridgeState::sample()));
+        let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
+
+        let audit_path = test_audit_path("e2e");
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
+        let client = Arc::new(
+            ProtonClient::from_config(
+                cfg,
+                AuditLogger::with_file(SERVICE_NAME, audit_path.clone()),
+            )
+            .unwrap(),
+        );
+
+        // 1. HealthProbe succeeds with pinned SHA-256 over STARTTLS
+        assert_eq!(client.check().await, (true, true));
+
+        // 2. Wrong SHA-256 pin is strictly rejected!
+        let bad_cfg = make_test_config(bridge.port, Some([0xFF; 32]), None, false);
+        let bad_client =
+            ProtonClient::from_config(bad_cfg, AuditLogger::new(SERVICE_NAME)).unwrap();
+        assert_eq!(bad_client.check().await, (false, false));
+
+        // 3. PEM certificate pinning (PROTON_BRIDGE_CERT_PATH) succeeds too!
+        let pem_path =
+            test_artifact_dir().join(format!("proton-bridge-test-{}.pem", std::process::id()));
+        std::fs::write(&pem_path, &bridge.cert_pem).unwrap();
+        let pem_cfg = make_test_config(bridge.port, None, Some(pem_path.clone()), false);
+        let pem_client =
+            ProtonClient::from_config(pem_cfg, AuditLogger::new(SERVICE_NAME)).unwrap();
+        assert_eq!(pem_client.check().await, (true, true));
+        let _ = std::fs::remove_file(&pem_path);
+
+        // 4. Register all 7 tools and exercise every single one
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, Arc::clone(&client));
+
+        // proton_list_mailboxes
+        let mb_res = reg
+            .get("proton_list_mailboxes")
+            .unwrap()
+            .call(json!({}))
+            .await
+            .unwrap();
+        assert_eq!(mb_res["count"], 4);
+
+        // proton_list_messages
+        let list_res = reg
+            .get("proton_list_messages")
+            .unwrap()
+            .call(json!({ "mailbox": "INBOX", "limit": 10 }))
+            .await
+            .unwrap();
+        assert_eq!(list_res["count"], 2);
+        assert_eq!(list_res["messages"][0]["uid"], 102);
+
+        // proton_search_messages
+        let search_res = reg
+            .get("proton_search_messages")
+            .unwrap()
+            .call(json!({ "mailbox": "INBOX", "from": "alice@example.com" }))
+            .await
+            .unwrap();
+        assert_eq!(search_res["count"], 1);
+        assert_eq!(search_res["messages"][0]["uid"], 101);
+
+        // proton_get_message (multipart + attachment metadata)
+        let msg_res = reg
+            .get("proton_get_message")
+            .unwrap()
+            .call(json!({ "mailbox": "INBOX", "uid": 101 }))
+            .await
+            .unwrap();
+        assert_eq!(msg_res["subject"], "Quarterly Invoice");
+        assert!(msg_res["body_text"]
+            .as_str()
+            .unwrap()
+            .contains("please find the invoice attached"));
+        assert_eq!(msg_res["attachments"][0]["filename"], "invoice.pdf");
+        assert_eq!(msg_res["attachments"][0]["mime_type"], "application/pdf");
+
+        // proton_get_message (HTML fallback stripping)
+        let html_res = reg
+            .get("proton_get_message")
+            .unwrap()
+            .call(json!({ "mailbox": "INBOX", "uid": 102 }))
+            .await
+            .unwrap();
+        assert_eq!(html_res["body_source"], "text/html_stripped");
+        assert!(html_res["body_text"]
+            .as_str()
+            .unwrap()
+            .contains("Hello Bob!"));
+        assert!(!html_res["body_text"].as_str().unwrap().contains("alert(1)"));
+
+        // proton_create_draft
+        let draft_res = reg
+            .get("proton_create_draft")
+            .unwrap()
+            .call(json!({
+                "to": ["alice@example.com"],
+                "subject": "Draft Reply",
+                "body": "Thanks Alice!",
+                "in_reply_to": "<msg1@example.com>"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(draft_res["appended"], true);
+        assert_eq!(draft_res["mailbox"], "Drafts");
+        assert_eq!(draft_res["uid"], 200);
+
+        // proton_set_flags
+        let flags_res = reg
+            .get("proton_set_flags")
+            .unwrap()
+            .call(json!({ "mailbox": "INBOX", "uid": 102, "seen": true, "flagged": true }))
+            .await
+            .unwrap();
+        assert_eq!(flags_res["seen"], true);
+        assert_eq!(flags_res["flagged"], true);
+
+        // proton_move_message
+        let move_res = reg
+            .get("proton_move_message")
+            .unwrap()
+            .call(json!({
+                "source_mailbox": "INBOX",
+                "uid": 101,
+                "destination_mailbox": "Archive"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(move_res["moved"], true);
+        assert_eq!(move_res["destination_mailbox"], "Archive");
+
+        // Verify nonexistent destination mailbox is rejected
+        let bad_move = reg
+            .get("proton_move_message")
+            .unwrap()
+            .call(json!({
+                "source_mailbox": "INBOX",
+                "uid": 102,
+                "destination_mailbox": "DoesNotExist"
+            }))
+            .await;
+        assert!(bad_move.is_err());
+
+        // Verify structured JSON audit log captured all 3 write operations + failed move
+        let events = read_audit_events(&audit_path);
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0]["tool"], "proton_create_draft");
+        assert_eq!(events[0]["outcome"], "success");
+        assert_eq!(events[1]["tool"], "proton_set_flags");
+        assert_eq!(events[1]["outcome"], "success");
+        assert_eq!(events[2]["tool"], "proton_move_message");
+        assert_eq!(events[2]["outcome"], "success");
+        assert_eq!(events[3]["tool"], "proton_move_message");
+        assert_eq!(events[3]["outcome"], "error");
+
+        let _ = std::fs::remove_file(&audit_path);
+    }
+}
