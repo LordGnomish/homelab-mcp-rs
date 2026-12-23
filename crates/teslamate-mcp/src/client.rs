@@ -120,7 +120,7 @@ impl HealthProbe for TeslaMateClient {
 }
 
 /// Log raw `sqlx::Error` server-side and return a sanitized upstream error without DB internals.
-pub(crate) fn sanitize_db_error(operation: &str, err: &sqlx::Error) -> McpError {
+pub fn sanitize_db_error(operation: &str, err: &sqlx::Error) -> McpError {
     tracing::error!(operation = operation, error = %err, "TeslaMate database query failed");
     McpError::Upstream {
         status: 503,

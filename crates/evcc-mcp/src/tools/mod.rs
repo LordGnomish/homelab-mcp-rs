@@ -70,9 +70,7 @@ pub(super) async fn audited_control_with_body(
 ) -> Result<Value, McpError> {
     let action = format!("{} {}", method.as_str(), path);
     if client.is_read_only() {
-        let err = McpError::Forbidden(
-            "evcc-mcp is running in read-only mode (EVCC_READ_ONLY=true)".to_string(),
-        );
+        let err = McpError::Forbidden("evcc-mcp is running in read-only mode".to_string());
         let err_details = json!({
             "args": args_summary,
             "error": err.to_string(),

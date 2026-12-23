@@ -1,10 +1,10 @@
-mod client;
-mod tools;
-
 use std::sync::Arc;
 
 use mcp_core::protocol::ToolRegistry;
 use mcp_core::server::run_service;
+
+use hetzner_mcp::client;
+use hetzner_mcp::tools;
 
 const SERVICE_NAME: &str = "hetzner-mcp";
 const DEFAULT_PORT: u16 = 8766;
@@ -39,9 +39,9 @@ mod tests {
     use serde_json::{json, Value};
     use tokio::sync::Mutex;
 
-    use crate::client::{parse_protected_servers, HetznerClient};
-    use crate::tools;
     use crate::SERVICE_NAME;
+    use hetzner_mcp::client::{parse_protected_servers, HetznerClient};
+    use hetzner_mcp::tools;
 
     #[derive(Default)]
     struct MockState {
@@ -165,7 +165,7 @@ mod tests {
     async fn registers_18_tools_by_default_and_14_in_read_only_mode() {
         let (base, _) = spawn_mock_hetzner().await;
 
-        // Default mode (read_only = false): 14 RO + 4 write = 18 tools
+        // Writes enabled (read_only = false): 14 RO + 5 write = 19 tools
         let client_rw = Arc::new(HetznerClient::new_for_test(
             base.clone(),
             "example-rw-token",
@@ -212,7 +212,7 @@ mod tests {
         assert!(!snap_def.annotations.read_only_hint);
         assert!(!snap_def.annotations.destructive_hint);
 
-        // Read-only mode (HETZNER_READ_ONLY=true): only 14 GET-only tools
+        // Read-only mode: only 14 GET-only tools
         let client_ro = Arc::new(HetznerClient::new_for_test(
             base,
             "example-ro-token",

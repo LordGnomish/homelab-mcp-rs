@@ -399,11 +399,20 @@ where
         }
     };
 
-    let (registry, health_probe) = match build() {
+    let (mut registry, health_probe) = match build() {
         Ok(parts) => parts,
         Err(err) => {
             tracing::error!(service = service_name, error = %err, "client initialization error");
             eprintln!("{service_name} client error: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    match crate::read_only::enabled_for_service(service_name) {
+        Ok(read_only) => registry.set_read_only(read_only),
+        Err(err) => {
+            tracing::error!(service = service_name, error = %err, "configuration error");
+            eprintln!("Configuration error: {err}");
             std::process::exit(1);
         }
     };

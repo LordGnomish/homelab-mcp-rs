@@ -125,13 +125,25 @@ pub trait ToolHandler: Send + Sync {
 #[derive(Default)]
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn ToolHandler>>,
+    /// When true, tools without `read_only_hint` are neither listed nor callable.
+    read_only: bool,
 }
 
 impl ToolRegistry {
     pub fn new() -> Self {
         Self {
             tools: BTreeMap::new(),
+            read_only: false,
         }
+    }
+
+    /// Hide and block write tools (`read_only_hint == false`).
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn register<T: ToolHandler + 'static>(&mut self, handler: T) {
@@ -139,17 +151,25 @@ impl ToolRegistry {
         self.tools.insert(name, Arc::new(handler));
     }
 
+    fn is_visible(&self, handler: &Arc<dyn ToolHandler>) -> bool {
+        !self.read_only || handler.definition().annotations.read_only_hint
+    }
+
     pub fn len(&self) -> usize {
-        self.tools.len()
+        self.tools
+            .values()
+            .filter(|handler| self.is_visible(handler))
+            .count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty()
+        self.len() == 0
     }
 
     pub fn list(&self) -> Vec<ToolDefinition> {
         self.tools
             .values()
+            .filter(|handler| self.is_visible(handler))
             .map(|h| {
                 let mut def = h.definition();
                 def.input_schema = normalize_input_schema(def.input_schema);
@@ -159,6 +179,15 @@ impl ToolRegistry {
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn ToolHandler>> {
+        let handler = self.tools.get(name)?.clone();
+        if self.is_visible(&handler) {
+            Some(handler)
+        } else {
+            None
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<Arc<dyn ToolHandler>> {
         self.tools.get(name).cloned()
     }
 
@@ -227,7 +256,7 @@ impl ToolRegistry {
                     ));
                 }
 
-                let Some(handler) = self.get(tool_name) else {
+                let Some(handler) = self.lookup(tool_name) else {
                     return Some(JsonRpcResponse::err(
                         req.id,
                         -32601,
@@ -236,6 +265,16 @@ impl ToolRegistry {
                 };
 
                 let def = handler.definition();
+                if self.read_only && !def.annotations.read_only_hint {
+                    return Some(JsonRpcResponse::err(
+                        req.id,
+                        McpError::Forbidden(
+                            "Write tools are disabled while the server is read-only".to_string(),
+                        )
+                        .rpc_code(),
+                        "Write tools are disabled while the server is read-only",
+                    ));
+                }
                 if let Err(msg) = validate_tool_arguments(&def.input_schema, &arguments) {
                     return Some(JsonRpcResponse::err(req.id, -32602, msg));
                 }
@@ -894,5 +933,52 @@ mod tests {
                 .unwrap_err()
                 .contains("not_a_field")
         );
+    }
+
+    #[tokio::test]
+    async fn read_only_mode_hides_and_blocks_write_tools() {
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let mut reg = ToolRegistry::new();
+        reg.register(CountingTool {
+            def: ToolDefinition {
+                name: "read_tool".to_string(),
+                description: "Read".to_string(),
+                input_schema: json!({ "type": "object", "properties": {} }),
+                annotations: ToolAnnotations::read_only(),
+            },
+            calls: Arc::clone(&read_calls),
+        });
+        reg.register(CountingTool {
+            def: ToolDefinition {
+                name: "write_tool".to_string(),
+                description: "Write".to_string(),
+                input_schema: json!({ "type": "object", "properties": {} }),
+                annotations: ToolAnnotations::control(),
+            },
+            calls: Arc::clone(&write_calls),
+        });
+        reg.set_read_only(true);
+
+        assert_eq!(reg.len(), 1);
+        assert_eq!(reg.list().len(), 1);
+        assert_eq!(reg.list()[0].name, "read_tool");
+        assert!(reg.get("write_tool").is_none());
+        assert!(reg.get("read_tool").is_some());
+
+        let blocked = reg
+            .dispatch("test", "0.1.0", make_req("write_tool", json!({})))
+            .await
+            .unwrap();
+        let err = blocked.error.expect("write tool must be refused");
+        assert_eq!(err.code, -32003);
+        assert_eq!(write_calls.load(Ordering::SeqCst), 0);
+
+        let ok = reg
+            .dispatch("test", "0.1.0", make_req("read_tool", json!({})))
+            .await
+            .unwrap();
+        assert!(ok.error.is_none());
+        assert_eq!(read_calls.load(Ordering::SeqCst), 1);
     }
 }

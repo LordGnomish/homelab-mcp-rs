@@ -1,10 +1,10 @@
-mod client;
-mod tools;
-
 use std::sync::Arc;
 
 use mcp_core::protocol::ToolRegistry;
 use mcp_core::server::run_service;
+
+use proxmox_mcp::client;
+use proxmox_mcp::tools;
 
 const SERVICE_NAME: &str = "proxmox-mcp";
 const DEFAULT_PORT: u16 = 8769;
@@ -38,9 +38,9 @@ mod tests {
     use mcp_core::server::HealthProbe;
     use serde_json::{json, Value};
 
-    use crate::client::ProxmoxClient;
-    use crate::tools;
     use crate::SERVICE_NAME;
+    use proxmox_mcp::client::ProxmoxClient;
+    use proxmox_mcp::tools;
 
     fn test_audit_path(label: &str) -> PathBuf {
         let audit_dir =

@@ -99,7 +99,7 @@ pub(super) fn register_ro(
     );
 }
 
-/// Register all Hetzner Cloud tools (14 read-only + 4 audited write tools unless HETZNER_READ_ONLY=true).
+/// Register all Hetzner Cloud tools (14 read-only + 5 audited write tools unless the server is read-only).
 pub fn register_all(reg: &mut ToolRegistry, client: Arc<HetznerClient>) {
     read::register(reg, &client);
     if !client.is_read_only() {

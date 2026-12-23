@@ -1,10 +1,10 @@
-mod client;
-mod tools;
-
 use std::sync::Arc;
 
 use mcp_core::protocol::ToolRegistry;
 use mcp_core::server::run_service;
+
+use unifi_mcp::client;
+use unifi_mcp::tools;
 
 const SERVICE_NAME: &str = "unifi-mcp";
 const DEFAULT_PORT: u16 = 8765;
@@ -37,9 +37,9 @@ mod tests {
     use mcp_core::protocol::ToolRegistry;
     use serde_json::{json, Value};
 
-    use crate::client::UniFiClient;
-    use crate::tools;
     use crate::SERVICE_NAME;
+    use unifi_mcp::client::UniFiClient;
+    use unifi_mcp::tools;
 
     fn test_audit_path(label: &str) -> PathBuf {
         let audit_dir =

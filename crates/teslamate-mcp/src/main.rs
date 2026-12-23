@@ -1,10 +1,10 @@
-mod client;
-mod tools;
-
 use std::sync::Arc;
 
 use mcp_core::protocol::ToolRegistry;
 use mcp_core::server::run_service;
+
+use teslamate_mcp::client;
+use teslamate_mcp::tools;
 
 const SERVICE_NAME: &str = "teslamate-mcp";
 const DEFAULT_PORT: u16 = 8768;
@@ -32,8 +32,8 @@ mod tests {
     use mcp_core::protocol::ToolRegistry;
     use serde_json::json;
 
-    use crate::client::TeslaMateClient;
-    use crate::tools;
+    use teslamate_mcp::client::TeslaMateClient;
+    use teslamate_mcp::tools;
 
     #[tokio::test]
     async fn registers_all_12_strictly_read_only_tools_and_validates_inputs() {
@@ -106,7 +106,7 @@ mod tests {
             "password authentication failed for user teslamate_ro at 198.51.100.42:5432; relation secret_table does not exist"
                 .to_string(),
         );
-        let sanitized = crate::client::sanitize_db_error("health check", &raw);
+        let sanitized = teslamate_mcp::client::sanitize_db_error("health check", &raw);
         match sanitized {
             mcp_core::error::McpError::Upstream { status, message } => {
                 assert_eq!(status, 503);

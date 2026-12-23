@@ -1,10 +1,10 @@
-mod client;
-mod tools;
-
 use std::sync::Arc;
 
 use mcp_core::protocol::ToolRegistry;
 use mcp_core::server::run_service;
+
+use immich_mcp::client;
+use immich_mcp::tools;
 
 const SERVICE_NAME: &str = "immich-mcp";
 const DEFAULT_PORT: u16 = 8772;
@@ -34,8 +34,8 @@ mod tests {
     use mcp_core::protocol::ToolRegistry;
     use serde_json::{json, Value};
 
-    use crate::client::ImmichClient;
-    use crate::tools::{self, validate_uuid};
+    use immich_mcp::client::ImmichClient;
+    use immich_mcp::tools::{self, validate_uuid};
 
     const SAMPLE_ALBUM_ID: &str = "11111111-2222-3333-4444-555555555555";
     const SAMPLE_ASSET_ID: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";

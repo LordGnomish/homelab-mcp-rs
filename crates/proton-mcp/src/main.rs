@@ -1,13 +1,10 @@
-mod client;
-mod config;
-mod imap;
-mod tools;
-mod validate;
-
 use std::sync::Arc;
 
 use mcp_core::protocol::ToolRegistry;
 use mcp_core::server::run_service;
+
+use proton_mcp::client;
+use proton_mcp::tools;
 
 const SERVICE_NAME: &str = "proton-mcp";
 const DEFAULT_PORT: u16 = 8776;
@@ -47,17 +44,19 @@ mod tests {
     use tokio::sync::Mutex;
     use tokio_rustls::TlsAcceptor;
 
-    use crate::client::ProtonClient;
-    use crate::config::{build_tls_client_config, validate_bridge_host, ProtonConfig, TlsMode};
-    use crate::imap::{chunk_uids, format_uid_set};
-    use crate::tools;
-    use crate::validate::{
+    use crate::SERVICE_NAME;
+    use proton_mcp::client::ProtonClient;
+    use proton_mcp::config::{
+        build_tls_client_config, validate_bridge_host, ProtonConfig, TlsMode,
+    };
+    use proton_mcp::imap::{chunk_uids, format_uid_set};
+    use proton_mcp::tools;
+    use proton_mcp::validate::{
         build_rfc5322_draft, format_imap_quoted, strip_html_to_text, validate_email_address,
         validate_header_value, validate_iso_date_to_imap, validate_limit, validate_mailbox,
         validate_message_id, validate_offset, validate_search_term, validate_uid,
         validate_uid_batch, validate_uid_validity,
     };
-    use crate::SERVICE_NAME;
 
     fn test_artifact_dir() -> PathBuf {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-audit");
@@ -859,7 +858,7 @@ mod tests {
             .iter()
             .any(|d| { d.name == "proton_move_messages" && d.annotations.destructive_hint }));
 
-        // PROTON_READ_ONLY=true registers only the 4 read-only tools
+        // Read-only mode registers only the 4 read-only tools
         let ro_cfg = make_test_config(1143, Some([0x11; 32]), None, true);
         let ro_client =
             Arc::new(ProtonClient::from_config(ro_cfg, AuditLogger::new(SERVICE_NAME)).unwrap());

@@ -1,0 +1,27 @@
+[package]
+name = "r3-read-only-table"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "R3 table test: one write switch covering every MCP server."
+
+[dependencies]
+mcp-core = { version = "0.1.0", path = "../mcp-core" }
+
+[dev-dependencies]
+adguard-mcp = { path = "../adguard-mcp" }
+evcc-mcp = { path = "../evcc-mcp" }
+hetzner-mcp = { path = "../hetzner-mcp" }
+home-assistant-mcp = { path = "../home-assistant-mcp" }
+immich-mcp = { path = "../immich-mcp" }
+metrics-mcp = { path = "../metrics-mcp" }
+nextcloud-mcp = { path = "../nextcloud-mcp" }
+paperless-mcp = { path = "../paperless-mcp" }
+proton-mcp = { path = "../proton-mcp" }
+proxmox-mcp = { path = "../proxmox-mcp" }
+serde_json.workspace = true
+teslamate-mcp = { path = "../teslamate-mcp" }
+tokio.workspace = true
+unifi-mcp = { path = "../unifi-mcp" }

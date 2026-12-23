@@ -309,7 +309,7 @@ impl ProtonConfig {
             .unwrap_or_else(|| DEFAULT_DRAFTS_MAILBOX.to_string());
         let drafts_mailbox = crate::validate::validate_mailbox(&drafts_mailbox_raw)?;
 
-        let read_only = parse_bool_env("PROTON_READ_ONLY", false)?;
+        let read_only = mcp_core::read_only::enabled_for_service("proton-mcp")?;
 
         let timeout_secs: u64 = match std::env::var("PROTON_BRIDGE_TIMEOUT_SECS") {
             Err(_) => DEFAULT_TIMEOUT_SECS,

@@ -1,10 +1,10 @@
-mod client;
-mod tools;
-
 use std::sync::Arc;
 
 use mcp_core::protocol::ToolRegistry;
 use mcp_core::server::run_service;
+
+use metrics_mcp::client;
+use metrics_mcp::tools;
 
 const SERVICE_NAME: &str = "metrics-mcp";
 const DEFAULT_PORT: u16 = 8773;
@@ -34,8 +34,8 @@ mod tests {
     use mcp_core::protocol::ToolRegistry;
     use serde_json::json;
 
-    use crate::client::{parse_uptime_kuma_exposition, MetricsClient};
-    use crate::tools;
+    use metrics_mcp::client::{parse_uptime_kuma_exposition, MetricsClient};
+    use metrics_mcp::tools;
 
     const SAMPLE_KUMA_METRICS: &str = r#"# HELP monitor_status Monitor Status
 # TYPE monitor_status gauge

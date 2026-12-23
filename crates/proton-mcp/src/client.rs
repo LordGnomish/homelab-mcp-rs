@@ -118,7 +118,7 @@ impl ProtonClient {
         } = req;
         if self.config.read_only {
             return Err(McpError::Forbidden(
-                "PROTON_READ_ONLY=true disables all write tools".to_string(),
+                "Write tools are disabled while the server is read-only".to_string(),
             ));
         }
 
@@ -183,7 +183,7 @@ impl ProtonClient {
     ) -> Result<MoveResult, McpError> {
         if self.config.read_only {
             return Err(McpError::Forbidden(
-                "PROTON_READ_ONLY=true disables all write tools".to_string(),
+                "Write tools are disabled while the server is read-only".to_string(),
             ));
         }
 
@@ -253,7 +253,7 @@ impl ProtonClient {
     ) -> Result<MoveManyResult, McpError> {
         if self.config.read_only {
             return Err(McpError::Forbidden(
-                "PROTON_READ_ONLY=true disables all write tools".to_string(),
+                "Write tools are disabled while the server is read-only".to_string(),
             ));
         }
 
@@ -338,7 +338,7 @@ impl ProtonClient {
     ) -> Result<FlagsResult, McpError> {
         if self.config.read_only {
             return Err(McpError::Forbidden(
-                "PROTON_READ_ONLY=true disables all write tools".to_string(),
+                "Write tools are disabled while the server is read-only".to_string(),
             ));
         }
 

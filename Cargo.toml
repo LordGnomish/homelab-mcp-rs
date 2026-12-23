@@ -13,6 +13,7 @@ members = [
     "crates/immich-mcp",
     "crates/metrics-mcp",
     "crates/proton-mcp",
+    "crates/r3-read-only-table",
 ]
 resolver = "2"
 

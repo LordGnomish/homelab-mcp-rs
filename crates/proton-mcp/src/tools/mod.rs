@@ -7,8 +7,8 @@ use mcp_core::protocol::ToolRegistry;
 
 use crate::client::ProtonClient;
 
-/// Register all 8 Proton Mail Bridge tools (4 read-only + 4 audited safe write tools;
-/// 4 read-only tools when PROTON_READ_ONLY=true).
+/// Register all 8 Proton Mail Bridge tools (4 read-only + 4 audited write tools;
+/// 4 read-only tools while the server is read-only).
 pub fn register_all(reg: &mut ToolRegistry, client: Arc<ProtonClient>) {
     read::register(reg, &client);
     if !client.is_read_only() {
