@@ -20,7 +20,7 @@ The owner's rule of 23 December 2026. This item comes before all other open item
 
 - **Where:** `crates/home-assistant-mcp/src/validate.rs`, `crates/home-assistant-mcp/src/tools.rs` (`call_service`), `crates/nextcloud-mcp/src/tools.rs` (`create_share`), `crates/proton-mcp/src/config.rs`.
 - **Must:**
-  - No tool sends a mail, a message, an invitation or a share notice to a person. The server prepares it, the owner sends it.
+  - No tool sends a mail, a message, an invitation or a share notice to a person. The server prepares it, the owner sends it. Once R23 exists, the server may also send exactly what the owner has approved there.
   - A `confirm_*` field is not an approval, because the model fills it in.
   - Home Assistant: a list of allowed domains decides what `call_service` can call at all. The confirm for sensitive domains stays on top of it. Services that send text to people are not on the list, and text that is read out loud counts as text. A setting may name the owner's own devices, it is empty by default. Such a device never opens the way for another receiver.
   - Scenes cannot carry a text, so `scene.turn_on` stays possible, with the confirm until R6. Scripts and automations can send, so only those that the owner names in a setting on the machine can be started. That list is empty by default, and a tool that could never succeed is not listed.
@@ -144,6 +144,22 @@ The owner's rule of 23 December 2026. This item comes before all other open item
   - Only the text part of a message is loaded, not the whole message with its attachments. (read)
   - Read-only by default (R3). The README says that mail text is written by strangers and that this server should not share a client profile with tools that change things.
 - **Done when:** there is one test for each of the first three points, and the README has the note.
+
+### R23. Send after the owner's approval
+
+The owner's decision of 23 December 2026: sending is fine, but always with the owner's approval. W13 in `whatsapp-mcp` follows the same rules.
+
+- **Where:** `crates/mcp-core` for the queue and the page, `crates/proton-mcp` as the first server that uses them.
+- **How it feels:** the assistant prepares a mail and gives the owner a link. The owner opens a small page, sees who gets what, and presses send. Nothing else can send.
+- **Must:**
+  - A tool that wants to reach a person stores the message in the server and answers with an id and the address of the page. It sends nothing. Receivers, subject, text and attachments cannot be changed afterwards. An entry expires, and the number of waiting entries is limited.
+  - The page belongs to the server that sends and has its own address. It shows all receivers, the subject and the full text as plain text, and the buttons send and reject.
+  - Only the owner gets in. The server checks the Cloudflare Access token itself: signature, audience, issuer, time, and the owner's e-mail address from the settings. A service token carries no e-mail address and is refused. The MCP token does not work there. Without these settings nothing can be approved.
+  - A button works only with a one-time value from the page. The page cannot be shown inside another page.
+  - Send means exactly the stored message, once. Two clicks at the same time send one message.
+  - "The owner said yes" in a tool call is not an approval, because the server cannot know who said it.
+  - Every step is in the audit log, without the text.
+- **Done when:** tests show that nothing goes out without the page, with a service token, with the MCP token, with another e-mail address, with a bad signature, without the one-time value and after the time limit. An approved message goes out once.
 
 ## Later
 
