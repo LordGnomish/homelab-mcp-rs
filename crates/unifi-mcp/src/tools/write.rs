@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::Arc;
 
 use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
@@ -10,11 +11,24 @@ use urlencoding::encode;
 
 use super::{find_device, site_ref_param};
 use crate::client::UniFiClient;
-use crate::firewall::{
-    apply_update_fields, build_create_body, compare_policy_to_request, created_policy_id,
-    parse_create_request, policy_path, policy_to_write_body, read_policy,
-    require_supported_network_version, require_user_defined_origin, with_block_note,
-};
+use crate::firewall;
+
+/// Each firewall write reads, compares and replaces a whole policy, so they run one after the other.
+static FIREWALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Runs a firewall write to its end, with its audit line, also if the request behind it is cut off.
+async fn to_the_end<F>(write: F) -> Result<Value, McpError>
+where
+    F: Future<Output = Result<Value, McpError>> + Send + 'static,
+{
+    let work = async move {
+        let _turn = FIREWALL.lock().await;
+        write.await
+    };
+    tokio::spawn(work)
+        .await
+        .map_err(|e| McpError::Internal(format!("firewall write stopped: {e}")))?
+}
 
 pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
     // 21. create_firewall_policy (v2 audited write)
@@ -22,7 +36,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
         reg,
         client,
         "create_firewall_policy",
-        "Create a validated, audited USER_DEFINED firewall policy on the local UniFi gateway.",
+        "Create a firewall policy. It is stored switched off, compared with the request, and only then switched on. The name must be new for these two zones. Ports need ip_protocol TCP, UDP or TCP_UDP.",
         json!({
             "type": "object",
             "properties": {
@@ -47,45 +61,11 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             },
             "required": ["name", "action_type", "source_zone_id", "destination_zone_id"]
         }),
-        ToolAnnotations::control(),
+        ToolAnnotations::destructive(),
         |c, args| {
             Box::pin(async move {
                 c.require_local("create_firewall_policy")?;
-                require_supported_network_version(&c).await?;
-                let req = parse_create_request(&args)?;
-                let payload = build_create_body(&req)?;
-                let reason = validate_no_control_chars(
-                    opt_str(&args, "reason")?.unwrap_or(""),
-                    "reason",
-                    256,
-                )?;
-                let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
-                let path = policy_path(&sid, None);
-                let created = c
-                    .local_request(Method::POST, &path, None, Some(&payload))
-                    .await;
-                let res = match created {
-                    Ok(created) => match created_policy_id(&created) {
-                        Ok(pid) => match read_policy(&c, &sid, &pid).await {
-                            Ok(stored) => match compare_policy_to_request(&payload, &stored) {
-                                Ok(()) => Ok(with_block_note(stored)),
-                                Err(e) => Err(e),
-                            },
-                            Err(e) => Err(e),
-                        },
-                        Err(e) => Err(e),
-                    },
-                    Err(e) => Err(e),
-                };
-                let outcome = if res.is_ok() { "ok" } else { "error" };
-                c.audit().log(
-                    "create_firewall_policy",
-                    &req.name,
-                    "create",
-                    outcome,
-                    &json!({ "site_id": sid, "action_type": req.action_type, "reason": reason }),
-                );
-                res
+                to_the_end(firewall::create(c, args)).await
             })
         },
     );
@@ -95,7 +75,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
         reg,
         client,
         "update_firewall_policy",
-        "Update or toggle an existing USER_DEFINED firewall policy (audited, blocks SYSTEM_DEFINED and protects core policies).",
+        "Change or switch a USER_DEFINED firewall policy. The gateway replaces the whole policy, so a change that somebody else makes at the same moment is lost. allow_return_traffic is required when a policy becomes ALLOW.",
         json!({
             "type": "object",
             "properties": {
@@ -112,70 +92,11 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             },
             "required": ["policy_id"]
         }),
-        ToolAnnotations::write_idempotent(),
+        ToolAnnotations::destructive(),
         |c, args| {
             Box::pin(async move {
                 c.require_local("update_firewall_policy")?;
-                require_supported_network_version(&c).await?;
-                let pid = validate_id(req_str(&args, "policy_id")?, "policy_id")?;
-                let confirm_protected = opt_bool_or(&args, "confirm_protected", false)?;
-                let reason = validate_no_control_chars(opt_str(&args, "reason")?.unwrap_or(""), "reason", 256)?;
-                let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
-                let path = policy_path(&sid, Some(&pid));
-
-                let current = read_policy(&c, &sid, &pid).await?;
-                if let Err(err) = require_user_defined_origin(&current, "update") {
-                    c.audit().log(
-                        "update_firewall_policy",
-                        &pid,
-                        "update",
-                        "blocked",
-                        &json!({ "reason": "only USER_DEFINED policies can be updated" }),
-                    );
-                    return Err(err);
-                }
-
-                let cur_name = current
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if c.is_protected_policy_name(&cur_name) && !confirm_protected {
-                    c.audit().log(
-                        "update_firewall_policy",
-                        &pid,
-                        "update",
-                        "blocked",
-                        &json!({ "policy_name": cur_name, "reason": "confirm_protected=true required" }),
-                    );
-                    return Err(McpError::Forbidden(format!(
-                        "Protected core policy '{cur_name}' requires confirm_protected=true"
-                    )));
-                }
-
-                let mut payload = policy_to_write_body(&current)?;
-                apply_update_fields(&mut payload, &args)?;
-
-                let put = c.local_request(Method::PUT, &path, None, Some(&payload)).await;
-                let res = match put {
-                    Ok(_) => match read_policy(&c, &sid, &pid).await {
-                        Ok(stored) => match compare_policy_to_request(&payload, &stored) {
-                            Ok(()) => Ok(with_block_note(stored)),
-                            Err(e) => Err(e),
-                        },
-                        Err(e) => Err(e),
-                    },
-                    Err(e) => Err(e),
-                };
-                let outcome = if res.is_ok() { "ok" } else { "error" };
-                c.audit().log(
-                    "update_firewall_policy",
-                    &pid,
-                    "update",
-                    outcome,
-                    &json!({ "policy_name": cur_name, "confirm_protected": confirm_protected, "reason": reason }),
-                );
-                res
+                to_the_end(firewall::update(c, args)).await
             })
         },
     );
@@ -200,67 +121,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
         |c, args| {
             Box::pin(async move {
                 c.require_local("delete_firewall_policy")?;
-                require_supported_network_version(&c).await?;
-                let pid = validate_id(req_str(&args, "policy_id")?, "policy_id")?;
-                let confirm_protected = opt_bool_or(&args, "confirm_protected", false)?;
-                let reason = validate_no_control_chars(opt_str(&args, "reason")?.unwrap_or(""), "reason", 256)?;
-                let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
-                let path = policy_path(&sid, Some(&pid));
-
-                let current = read_policy(&c, &sid, &pid).await?;
-                if let Err(err) = require_user_defined_origin(&current, "delete") {
-                    c.audit().log(
-                        "delete_firewall_policy",
-                        &pid,
-                        "delete",
-                        "blocked",
-                        &json!({ "reason": "only USER_DEFINED policies can be deleted" }),
-                    );
-                    return Err(err);
-                }
-
-                let cur_name = current
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if c.is_protected_policy_name(&cur_name) && !confirm_protected {
-                    c.audit().log(
-                        "delete_firewall_policy",
-                        &pid,
-                        "delete",
-                        "blocked",
-                        &json!({ "policy_name": cur_name, "reason": "confirm_protected=true required" }),
-                    );
-                    return Err(McpError::Forbidden(format!(
-                        "Protected core policy '{cur_name}' requires confirm_protected=true"
-                    )));
-                }
-
-                let deleted = c.local_request(Method::DELETE, &path, None, None).await;
-                let res = match deleted {
-                    Ok(_) => match read_policy(&c, &sid, &pid).await {
-                        Err(McpError::Upstream { status: 404, .. }) => {
-                            Ok(json!({ "deleted": true, "id": pid }))
-                        }
-                        Ok(_) => Err(McpError::Upstream {
-                            status: 502,
-                            message: "UniFi still returned the firewall policy after delete"
-                                .to_string(),
-                        }),
-                        Err(e) => Err(e),
-                    },
-                    Err(e) => Err(e),
-                };
-                let outcome = if res.is_ok() { "ok" } else { "error" };
-                c.audit().log(
-                    "delete_firewall_policy",
-                    &pid,
-                    "delete",
-                    outcome,
-                    &json!({ "policy_name": cur_name, "confirm_protected": confirm_protected, "reason": reason }),
-                );
-                res
+                to_the_end(firewall::delete(c, args)).await
             })
         },
     );

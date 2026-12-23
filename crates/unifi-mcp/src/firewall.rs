@@ -1,6 +1,11 @@
-//! UniFi Network 10.2+ firewall policy bodies, version gate, and read-back checks.
+//! Firewall policies of UniFi Network 10.2 and later.
+//!
+//! The policy that is read back decides, not the answer to the write. A new policy is stored switched
+//! off, compared, and only then switched on, so a policy that differs from the request is never active.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+use std::sync::Arc;
 
 use mcp_core::args::{opt_bool, opt_bool_or, opt_i64, opt_str, opt_str_list, req_str};
 use mcp_core::error::McpError;
@@ -14,27 +19,30 @@ use crate::tools::{validate_action_type, validate_ip_protocol, validate_ip_versi
 
 const MIN_NETWORK_MAJOR: u32 = 10;
 const MIN_NETWORK_MINOR: u32 = 2;
+/// The gateway sets these itself. They are never sent and never compared.
+const SET_BY_GATEWAY: [&str; 3] = ["id", "index", "metadata"];
+/// Published maximum of the list endpoint.
+const PAGE: usize = 200;
 
 /// Refuse firewall writes on UniFi Network older than 10.2.
-pub async fn require_supported_network_version(client: &UniFiClient) -> Result<String, McpError> {
+pub async fn require_supported_network_version(client: &UniFiClient) -> Result<(), McpError> {
     let info = client.integration_get("/info", None).await?;
     let version = info
         .get("applicationVersion")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            McpError::Validation(
-                "UniFi Network applicationVersion is missing; firewall writes require Network 10.2 or later"
-                    .to_string(),
-            )
-        })?;
-    if !network_version_supported(version) {
+        .unwrap_or("")
+        .trim();
+    if parse_network_version(version).is_none() {
         return Err(McpError::Validation(format!(
-            "UniFi Network {version} is older than 10.2; firewall policy writes require Network 10.2 or later"
+            "The UniFi Network version could not be read ({version:?}); firewall writes require Network 10.2 or later"
         )));
     }
-    Ok(version.to_string())
+    if !network_version_supported(version) {
+        return Err(McpError::Validation(format!(
+            "UniFi Network {version} is older than 10.2; firewall writes require Network 10.2 or later"
+        )));
+    }
+    Ok(())
 }
 
 pub fn network_version_supported(version: &str) -> bool {
@@ -106,9 +114,9 @@ pub fn parse_create_request(args: &Value) -> Result<CreatePolicyRequest, McpErro
         return Err(McpError::Validation("name must not be empty".to_string()));
     }
     let action_type = validate_action_type(req_str(args, "action_type")?)?;
-    let source_zone_id = validate_id(req_str(args, "source_zone_id")?, "source_zone_id")?;
+    let source_zone_id = validate_uuid(req_str(args, "source_zone_id")?, "source_zone_id")?;
     let destination_zone_id =
-        validate_id(req_str(args, "destination_zone_id")?, "destination_zone_id")?;
+        validate_uuid(req_str(args, "destination_zone_id")?, "destination_zone_id")?;
     let ip_protocol = validate_ip_protocol(opt_str(args, "ip_protocol")?.unwrap_or("ALL"))?;
     let ip_version = validate_ip_version(opt_str(args, "ip_version")?.unwrap_or("IPV4"))?;
     let allow_return_traffic_set = opt_bool(args, "allow_return_traffic")?.is_some();
@@ -123,12 +131,20 @@ pub fn parse_create_request(args: &Value) -> Result<CreatePolicyRequest, McpErro
         action_type,
         source_zone_id,
         destination_zone_id,
-        source_ips: parse_ip_list(args, "source_ips", ip_version)?,
-        destination_ips: parse_ip_list(args, "destination_ips", ip_version)?,
-        source_network_ids: parse_id_list(args, "source_network_ids")?,
-        destination_network_ids: parse_id_list(args, "destination_network_ids")?,
-        source_ports: parse_port_list(args, "source_ports")?,
-        destination_ports: parse_port_list(args, "destination_ports")?,
+        source_ips: parse_list(args, "source_ips", |v| {
+            validate_ip_or_cidr(v, "source_ips", ip_version)
+        })?,
+        destination_ips: parse_list(args, "destination_ips", |v| {
+            validate_ip_or_cidr(v, "destination_ips", ip_version)
+        })?,
+        source_network_ids: parse_list(args, "source_network_ids", |v| {
+            validate_uuid(v, "source_network_ids")
+        })?,
+        destination_network_ids: parse_list(args, "destination_network_ids", |v| {
+            validate_uuid(v, "destination_network_ids")
+        })?,
+        source_ports: parse_list(args, "source_ports", validate_port_spec)?,
+        destination_ports: parse_list(args, "destination_ports", validate_port_spec)?,
         ip_protocol,
         ip_version,
         allow_return_traffic,
@@ -168,6 +184,12 @@ pub fn build_create_body(req: &CreatePolicyRequest) -> Result<Value, McpError> {
     if !req.description.is_empty() {
         body["description"] = json!(req.description);
     }
+    if ip_versions(&body) == (false, false) {
+        return Err(McpError::Validation(
+            "source, destination and ip_version have no IP version in common; this policy could never match"
+                .to_string(),
+        ));
+    }
     Ok(body)
 }
 
@@ -184,11 +206,11 @@ fn refuse_unsendable_combinations(req: &CreatePolicyRequest) -> Result<(), McpEr
                 .to_string(),
         ));
     }
-    if req.ip_protocol == "ICMP" && (req.source_ports.is_some() || req.destination_ports.is_some())
+    if (req.source_ports.is_some() || req.destination_ports.is_some())
+        && !matches!(req.ip_protocol, "TCP" | "UDP" | "TCP_UDP")
     {
         return Err(McpError::Validation(
-            "port restrictions cannot be sent with ICMP; refuse rather than create a wider rule"
-                .to_string(),
+            "ports need ip_protocol TCP, UDP or TCP_UDP".to_string(),
         ));
     }
     if req.ip_protocol == "ICMP" && req.ip_version == "IPV4_AND_IPV6" {
@@ -214,20 +236,13 @@ fn build_ip_protocol_scope(ip_version: &str, ip_protocol: &str) -> Result<Value,
         return Ok(scope);
     }
     let filter = match ip_protocol {
-        "TCP" => named_protocol("tcp"),
-        "UDP" => named_protocol("udp"),
+        "TCP" | "UDP" => named_protocol(ip_protocol),
         "TCP_UDP" => json!({
             "type": "PRESET",
             "preset": { "name": "TCP_UDP" }
         }),
-        "ICMP" => {
-            let name = if ip_version == "IPV6" {
-                "icmpv6"
-            } else {
-                "icmp"
-            };
-            named_protocol(name)
-        }
+        "ICMP" if ip_version == "IPV6" => named_protocol("ICMPV6"),
+        "ICMP" => named_protocol("ICMP"),
         other => {
             return Err(McpError::Validation(format!(
                 "ip_protocol {other} cannot be sent in the Network 10.2 schema"
@@ -238,6 +253,8 @@ fn build_ip_protocol_scope(ip_version: &str, ip_protocol: &str) -> Result<Value,
     Ok(scope)
 }
 
+/// The names are the keys of the published mapping, in upper case. The enum next to it in the same
+/// file has them in lower case, but gateways refuse that and answer in upper case.
 fn named_protocol(name: &str) -> Value {
     json!({
         "type": "NAMED_PROTOCOL",
@@ -337,10 +354,11 @@ fn build_port_filter(list: &[String]) -> Result<Value, McpError> {
     }))
 }
 
-fn parse_ip_list(
+/// A list that was given has at least one entry. The published format wants every entry once.
+fn parse_list(
     args: &Value,
     key: &str,
-    ip_version: &str,
+    check: impl Fn(&str) -> Result<String, McpError>,
 ) -> Result<Option<Vec<String>>, McpError> {
     let Some(list) = opt_str_list(args, key)? else {
         return Ok(None);
@@ -350,111 +368,85 @@ fn parse_ip_list(
             "{key} was given as an empty list; refuse rather than create a wider rule"
         )));
     }
-    let mut out = Vec::with_capacity(list.len());
-    for item in list {
-        out.push(validate_ip_or_cidr(&item, key, ip_version)?);
+    let mut out: Vec<String> = Vec::with_capacity(list.len());
+    for item in &list {
+        let item = check(item)?;
+        if !out.contains(&item) {
+            out.push(item);
+        }
     }
     Ok(Some(out))
 }
 
-fn parse_id_list(args: &Value, key: &str) -> Result<Option<Vec<String>>, McpError> {
-    let Some(list) = opt_str_list(args, key)? else {
-        return Ok(None);
-    };
-    if list.is_empty() {
+fn validate_uuid(value: &str, field: &str) -> Result<String, McpError> {
+    let id = value.trim().to_ascii_lowercase();
+    let well_formed = id.len() == 36
+        && id.char_indices().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        });
+    if !well_formed {
         return Err(McpError::Validation(format!(
-            "{key} was given as an empty list; refuse rather than create a wider rule"
+            "{field} must be an id from the gateway (a UUID)"
         )));
     }
-    let mut out = Vec::with_capacity(list.len());
-    for item in list {
-        out.push(validate_id(&item, key)?);
-    }
-    Ok(Some(out))
+    Ok(id)
 }
 
-fn parse_port_list(args: &Value, key: &str) -> Result<Option<Vec<String>>, McpError> {
-    let Some(list) = opt_str_list(args, key)? else {
-        return Ok(None);
-    };
-    if list.is_empty() {
-        return Err(McpError::Validation(format!(
-            "{key} was given as an empty list; refuse rather than create a wider rule"
-        )));
+/// The network of `ip`/`prefix`, or nothing if the prefix is too long for this kind of address.
+fn network(ip: IpAddr, prefix: u32) -> Option<IpAddr> {
+    match ip {
+        IpAddr::V4(ip) if prefix <= 32 => {
+            let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+            Some(IpAddr::from((u32::from(ip) & mask).to_be_bytes()))
+        }
+        IpAddr::V6(ip) if prefix <= 128 => {
+            let mask = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
+            Some(IpAddr::from((u128::from(ip) & mask).to_be_bytes()))
+        }
+        _ => None,
     }
-    let mut out = Vec::with_capacity(list.len());
-    for item in list {
-        out.push(validate_port_spec(&item)?);
-    }
-    Ok(Some(out))
 }
 
 fn validate_ip_or_cidr(value: &str, field: &str, ip_version: &str) -> Result<String, McpError> {
-    let trimmed = value.trim();
-    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
-        let prefix: u8 = prefix_part.parse().map_err(|_| {
-            McpError::Validation(format!("Invalid CIDR prefix in {field}: {trimmed}"))
-        })?;
-        if ip_part.parse::<Ipv4Addr>().is_ok() {
-            if ip_version == "IPV6" {
-                return Err(McpError::Validation(format!(
-                    "{field} must be IPv6 when ip_version is IPV6"
-                )));
-            }
-            if prefix > 32 {
-                return Err(McpError::Validation(format!(
-                    "CIDR prefix out of range (0..=32) in {field}"
-                )));
-            }
-            let ip: Ipv4Addr = ip_part.parse().map_err(|_| {
-                McpError::Validation(format!("Invalid IP CIDR in {field}: {trimmed}"))
-            })?;
-            return Ok(format!("{ip}/{prefix}"));
-        }
-        if ip_part.parse::<Ipv6Addr>().is_ok() {
-            if ip_version == "IPV4" {
-                return Err(McpError::Validation(format!(
-                    "{field} must be IPv4 when ip_version is IPV4"
-                )));
-            }
-            if prefix > 128 {
-                return Err(McpError::Validation(format!(
-                    "CIDR prefix out of range (0..=128) in {field}"
-                )));
-            }
-            let ip: Ipv6Addr = ip_part.parse().map_err(|_| {
-                McpError::Validation(format!("Invalid IP CIDR in {field}: {trimmed}"))
-            })?;
-            return Ok(format!("{ip}/{prefix}"));
-        }
-        return Err(McpError::Validation(format!(
-            "Invalid IP CIDR in {field}: {trimmed}"
-        )));
+    let bad = |why: String| Err(McpError::Validation(format!("{field}: {why}")));
+    let text = value.trim();
+    let (ip, prefix) = match text.split_once('/') {
+        Some((ip, prefix)) => (ip, Some(prefix)),
+        None => (text, None),
+    };
+    let Ok(ip) = ip.parse::<IpAddr>() else {
+        return bad(format!("{text} is not an IP address or a network"));
+    };
+    if matches!(ip, IpAddr::V6(six) if six.to_ipv4_mapped().is_some()) {
+        return bad(format!("{text} is an IPv4 address, write it as one"));
     }
-    if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
-        if ip_version == "IPV6" {
-            return Err(McpError::Validation(format!(
-                "{field} must be IPv6 when ip_version is IPV6"
-            )));
-        }
+    if (ip.is_ipv4() && ip_version == "IPV6") || (ip.is_ipv6() && ip_version == "IPV4") {
+        return bad(format!("{text} does not fit ip_version {ip_version}"));
+    }
+    let Some(prefix) = prefix else {
         return Ok(ip.to_string());
+    };
+    let Some((prefix, net)) = prefix
+        .parse::<u32>()
+        .ok()
+        .and_then(|p| Some((p, network(ip, p)?)))
+    else {
+        return bad(format!("{text} has no valid prefix length"));
+    };
+    if net != ip {
+        return bad(format!(
+            "{text} can mean the address {ip} or the network {net}/{prefix}; send one of the two"
+        ));
     }
-    if let Ok(ip) = trimmed.parse::<Ipv6Addr>() {
-        if ip_version == "IPV4" {
-            return Err(McpError::Validation(format!(
-                "{field} must be IPv4 when ip_version is IPV4"
-            )));
-        }
-        return Ok(ip.to_string());
-    }
-    Err(McpError::Validation(format!(
-        "Invalid IP address in {field}"
-    )))
+    Ok(format!("{ip}/{prefix}"))
 }
 
-/// Build a PUT body from a GET policy, keeping only writable published fields.
-pub fn policy_to_write_body(current: &Value) -> Result<Value, McpError> {
-    let mut body = Map::new();
+/// The body that writes a stored policy back unchanged. A PUT replaces the whole policy, so fields
+/// that this code does not know stay in. A newer gateway may use them to restrict the policy.
+pub fn writable(stored: &Value) -> Result<Value, McpError> {
+    let mut body = stored.as_object().cloned().unwrap_or_default();
+    body.retain(|key, value| !SET_BY_GATEWAY.contains(&key.as_str()) && !value.is_null());
     for key in [
         "name",
         "enabled",
@@ -464,23 +456,10 @@ pub fn policy_to_write_body(current: &Value) -> Result<Value, McpError> {
         "destination",
         "ipProtocolScope",
     ] {
-        let Some(value) = current.get(key) else {
+        if !body.contains_key(key) {
             return Err(McpError::Validation(format!(
                 "current firewall policy is missing {key}; refuse rather than write a wider rule"
             )));
-        };
-        body.insert(key.to_string(), value.clone());
-    }
-    for key in [
-        "description",
-        "connectionStateFilter",
-        "ipsecFilter",
-        "schedule",
-    ] {
-        if let Some(value) = current.get(key) {
-            if !value.is_null() {
-                body.insert(key.to_string(), value.clone());
-            }
         }
     }
     Ok(Value::Object(body))
@@ -507,11 +486,15 @@ pub fn apply_update_fields(body: &mut Value, args: &Value) -> Result<(), McpErro
     if let Some(at) = opt_str(args, "action_type")? {
         let action_type = validate_action_type(at)?;
         let allow = body
-            .get("action")
-            .and_then(|a| a.get("allowReturnTraffic"))
+            .pointer("/action/allowReturnTraffic")
             .and_then(Value::as_bool)
-            .unwrap_or(true);
-        body["action"] = build_action(action_type, allow);
+            .or(opt_bool(args, "allow_return_traffic")?);
+        if action_type == "ALLOW" && allow.is_none() {
+            return Err(McpError::Validation(
+                "allow_return_traffic is required when a policy becomes ALLOW".to_string(),
+            ));
+        }
+        body["action"] = build_action(action_type, allow.unwrap_or(false));
     }
     if let Some(ret) = opt_bool(args, "allow_return_traffic")? {
         let action_type = body
@@ -529,118 +512,528 @@ pub fn apply_update_fields(body: &mut Value, args: &Value) -> Result<(), McpErro
     Ok(())
 }
 
-pub fn compare_policy_to_request(expected: &Value, actual: &Value) -> Result<(), McpError> {
-    let mut diffs = Vec::new();
-    for key in [
-        "name",
-        "enabled",
-        "loggingEnabled",
-        "description",
-        "action",
-        "source",
-        "destination",
-        "ipProtocolScope",
-        "connectionStateFilter",
-        "ipsecFilter",
-        "schedule",
-    ] {
-        match (expected.get(key), actual.get(key)) {
-            (None, _) => {}
-            (Some(exp), Some(act)) if values_match(exp, act) => {}
-            (Some(exp), Some(act)) => diffs.push(format!("{key}: sent {exp}, stored {act}")),
-            (Some(exp), None) => diffs.push(format!("{key}: sent {exp}, stored missing")),
-        }
-    }
-    if diffs.is_empty() {
-        Ok(())
-    } else {
-        Err(McpError::Upstream {
-            status: 502,
-            message: format!(
-                "UniFi stored a firewall policy that differs from the request: {}",
-                diffs.join("; ")
-            ),
+/// Every field that is not the same in both policies. Fields that only the stored one has count too:
+/// a BLOCK policy that the gateway limits to one address does not block what was asked.
+pub fn differences(sent: &Value, stored: &Value) -> Vec<String> {
+    let (a, b) = (comparable(sent), comparable(stored));
+    let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+    let show = |policy: &Value, key: &str| {
+        policy
+            .get(key)
+            .map_or("nothing".to_string(), Value::to_string)
+    };
+    keys.into_iter()
+        .filter(|key| a.get(*key) != b.get(*key))
+        .map(|key| {
+            format!(
+                "{key}: sent {}, stored {}",
+                show(sent, key),
+                show(stored, key)
+            )
         })
-    }
+        .collect()
 }
 
-fn values_match(expected: &Value, actual: &Value) -> bool {
-    match (expected, actual) {
-        (Value::Object(exp), Value::Object(act)) => exp.iter().all(|(k, v)| {
-            act.get(k)
-                .map(|av| values_match(v, av))
-                .unwrap_or(v.is_null())
-        }),
-        (Value::Array(exp), Value::Array(act)) => {
-            exp.len() == act.len() && exp.iter().zip(act.iter()).all(|(e, a)| values_match(e, a))
+/// The policy in one spelling, so that only real differences are left.
+fn comparable(policy: &Value) -> Map<String, Value> {
+    let mut fields = match one_spelling("", policy) {
+        Value::Object(fields) => fields,
+        _ => Map::new(),
+    };
+    fields.retain(|key, _| !SET_BY_GATEWAY.contains(&key.as_str()));
+    // The published format names these two values as the same as a missing field.
+    for (key, unset) in [
+        ("description", json!("")),
+        ("reportFlowEnabled", json!(true)),
+    ] {
+        if fields.get(key) == Some(&unset) {
+            fields.remove(key);
         }
-        _ => expected == actual,
+    }
+    fields
+}
+
+/// No nulls. Lists sorted and without duplicates. Addresses, ports and ids by value. Protocol names
+/// in upper case.
+fn one_spelling(key: &str, value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let mut out: Map<String, Value> = fields
+                .iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k.clone(), one_spelling(k, v)))
+                .collect();
+            if let ("protocol" | "preset", Some(Value::String(name))) = (key, out.get_mut("name")) {
+                *name = name.to_ascii_uppercase();
+            }
+            let kind = out.get("type").and_then(Value::as_str).unwrap_or("");
+            match (kind, out.get("value")) {
+                ("IP_ADDRESS" | "SUBNET", Some(Value::String(text))) => {
+                    if let Some(net) = as_network(text) {
+                        return json!({ "type": "SUBNET", "value": net });
+                    }
+                }
+                ("PORT_NUMBER", Some(port)) => {
+                    return json!({ "type": "PORT_NUMBER_RANGE", "start": port, "stop": port });
+                }
+                _ => {}
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => {
+            let mut out: Vec<Value> = items.iter().map(|v| one_spelling(key, v)).collect();
+            out.sort_by_key(Value::to_string);
+            out.dedup();
+            Value::Array(out)
+        }
+        Value::String(id) if key == "zoneId" || key == "networkIds" => {
+            json!(id.to_ascii_lowercase())
+        }
+        other => other.clone(),
     }
 }
 
-pub fn ipv4_only_block_note(policy: &Value) -> Option<&'static str> {
-    let action = policy
-        .pointer("/action/type")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+/// `192.0.2.10` and `192.0.2.10/32` are the same network.
+fn as_network(text: &str) -> Option<String> {
+    let (ip, prefix) = match text.split_once('/') {
+        Some((ip, prefix)) => (ip.parse::<IpAddr>().ok()?, prefix.parse().ok()?),
+        None => {
+            let ip = text.parse::<IpAddr>().ok()?;
+            (ip, if ip.is_ipv4() { 32 } else { 128 })
+        }
+    };
+    Some(format!("{}/{prefix}", network(ip, prefix)?))
+}
+
+/// (IPv4, IPv6): what the policy can match, from `ipVersion` and the addresses on both sides.
+fn ip_versions(policy: &Value) -> (bool, bool) {
     let version = policy
         .pointer("/ipProtocolScope/ipVersion")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if action == "BLOCK" && version == "IPV4" {
-        Some("This BLOCK rule covers IPv4 only.")
-    } else {
-        None
+    let (mut v4, mut v6) = (version != "IPV6", version != "IPV4");
+    for side in ["source", "destination"] {
+        let filter = policy.pointer(&format!("/{side}/trafficFilter/ipAddressFilter"));
+        let Some(filter) = filter.filter(|f| f.get("matchOpposite") != Some(&json!(true))) else {
+            continue;
+        };
+        let Some(items) = filter.get("items").and_then(Value::as_array) else {
+            continue; // a list that is kept somewhere else on the gateway
+        };
+        let texts: Vec<&str> = items
+            .iter()
+            .filter_map(|i| i.get("value").or(i.get("start"))?.as_str())
+            .collect();
+        v4 &= texts.iter().any(|t| !t.contains(':'));
+        v6 &= texts.iter().any(|t| t.contains(':'));
     }
+    (v4, v6)
 }
 
-pub fn with_block_note(mut policy: Value) -> Value {
-    if let Some(note) = ipv4_only_block_note(&policy) {
-        if let Some(obj) = policy.as_object_mut() {
-            obj.insert("coverageNote".to_string(), json!(note));
+/// What the owner should know about a policy that is stored as asked.
+fn notes(policy: &Value, same_zones: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    let action = policy.pointer("/action/type").and_then(Value::as_str);
+    let covered = match ip_versions(policy) {
+        (true, false) => Some("IPv4"),
+        (false, true) => Some("IPv6"),
+        _ => None,
+    };
+    if let Some(action @ ("BLOCK" | "REJECT")) = action {
+        if let Some(version) = covered {
+            out.push(format!("This {action} policy covers {version} only."));
         }
+        if policy
+            .get("connectionStateFilter")
+            .is_none_or(Value::is_null)
+        {
+            out.push(format!(
+                "This {action} policy covers every connection state, so it can also stop replies to connections that the other side opened."
+            ));
+        }
+    }
+    let index = policy.get("index").and_then(Value::as_i64);
+    let earlier: Vec<String> = same_zones
+        .iter()
+        .filter(|p| p.get("enabled") == Some(&json!(true)))
+        .filter(|p| p.get("index").and_then(Value::as_i64) < index && index.is_some())
+        .map(|p| format!("{} {}", show_action(p), show_name(p)))
+        .collect();
+    if !earlier.is_empty() {
+        out.push(format!(
+            "{} enabled policies for these zones have a lower index and are checked first: {}.",
+            earlier.len(),
+            earlier
+                .iter()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    out
+}
+
+fn show_action(policy: &Value) -> &str {
+    policy
+        .pointer("/action/type")
+        .and_then(Value::as_str)
+        .unwrap_or("?")
+}
+
+fn show_name(policy: &Value) -> String {
+    policy.get("name").map_or("?".to_string(), Value::to_string)
+}
+
+fn with_notes(mut policy: Value, notes: Vec<String>) -> Value {
+    if !notes.is_empty() {
+        policy["notes"] = json!(notes);
     }
     policy
 }
 
-pub fn policy_path(site_id: &str, policy_id: Option<&str>) -> String {
+fn policy_path(site_id: &str, policy_id: Option<&str>) -> String {
+    let base = format!(
+        "/proxy/network/integration/v1/sites/{}/firewall/policies",
+        encode(site_id)
+    );
     match policy_id {
-        Some(pid) => format!(
-            "/proxy/network/integration/v1/sites/{}/firewall/policies/{}",
-            encode(site_id),
-            encode(pid)
-        ),
-        None => format!(
-            "/proxy/network/integration/v1/sites/{}/firewall/policies",
-            encode(site_id)
-        ),
+        Some(id) => format!("{base}/{}", encode(id)),
+        None => base,
     }
 }
 
-pub async fn read_policy(
-    client: &UniFiClient,
-    site_id: &str,
-    policy_id: &str,
-) -> Result<Value, McpError> {
+async fn read_policy(client: &UniFiClient, site: &str, id: &str) -> Result<Value, McpError> {
     client
-        .local_request(
-            Method::GET,
-            &policy_path(site_id, Some(policy_id)),
-            None,
-            None,
-        )
+        .local_request(Method::GET, &policy_path(site, Some(id)), None, None)
         .await
 }
 
-pub fn created_policy_id(created: &Value) -> Result<String, McpError> {
-    created
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| McpError::Upstream {
-            status: 502,
-            message: "UniFi create response did not include a policy id".to_string(),
+/// The policies that `wanted` picks, from every page of the list.
+pub async fn all_policies(
+    client: &UniFiClient,
+    site: &str,
+    wanted: impl Fn(&Value) -> bool,
+) -> Result<Vec<Value>, McpError> {
+    let mut found = Vec::new();
+    let mut offset = 0;
+    loop {
+        let query = [
+            ("offset".to_string(), offset.to_string()),
+            ("limit".to_string(), PAGE.to_string()),
+        ];
+        let page = client
+            .local_request(Method::GET, &policy_path(site, None), Some(&query), None)
+            .await?;
+        let (Some(rows), Some(total)) = (
+            page.get("data").and_then(Value::as_array),
+            page.get("totalCount").and_then(Value::as_u64),
+        ) else {
+            return Err(upstream("the list of policies is incomplete".to_string()));
+        };
+        found.extend(rows.iter().filter(|p| wanted(p)).cloned());
+        offset += rows.len();
+        if rows.is_empty() || offset as u64 >= total {
+            return Ok(found);
+        }
+    }
+}
+
+async fn policies_for_zones(
+    client: &UniFiClient,
+    site: &str,
+    body: &Value,
+) -> Result<Vec<Value>, McpError> {
+    let zones = |p: &Value| {
+        ["source", "destination"].map(|side| {
+            let id = p
+                .pointer(&format!("/{side}/zoneId"))
+                .and_then(Value::as_str);
+            id.unwrap_or("").to_ascii_lowercase()
         })
+    };
+    let wanted = zones(body);
+    all_policies(client, site, |p| zones(p) == wanted).await
+}
+
+fn id_of_same_name(policies: &[Value], body: &Value) -> Option<String> {
+    let twin = policies
+        .iter()
+        .find(|p| p.get("name") == body.get("name"))?;
+    twin.get("id")?.as_str().map(str::to_string)
+}
+
+fn upstream(message: String) -> McpError {
+    McpError::Upstream {
+        status: 502,
+        message,
+    }
+}
+
+/// The error of a write, or what to say if the gateway called it a success.
+fn answer_of(write: &Result<Value, McpError>) -> String {
+    match write {
+        Ok(_) => "the gateway answered without an error".to_string(),
+        Err(e) => e.to_string(),
+    }
+}
+
+fn check_stored(sent: &Value, stored: &Value, id: &str) -> Result<(), McpError> {
+    let differs = differences(sent, stored);
+    if differs.is_empty() {
+        return Ok(());
+    }
+    let state = if stored.get("enabled") == Some(&json!(false)) {
+        "It is switched off and has no effect."
+    } else {
+        "It is active."
+    };
+    Err(upstream(format!(
+        "policy {id} is stored, but differs from the request: {}. {state} Do not repeat the call. Change this policy or delete it instead.",
+        differs.join("; ")
+    )))
+}
+
+fn reason(args: &Value) -> Result<String, McpError> {
+    validate_no_control_chars(opt_str(args, "reason")?.unwrap_or(""), "reason", 256)
+}
+
+pub async fn create(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpError> {
+    let request = parse_create_request(&args)?;
+    let wanted = build_create_body(&request)?;
+    let reason = reason(&args)?;
+    require_supported_network_version(&client).await?;
+    let site = client.resolve_site_id(opt_str(&args, "site_id")?).await?;
+    let same_zones = policies_for_zones(&client, &site, &wanted).await?;
+    if let Some(twin) = id_of_same_name(&same_zones, &wanted) {
+        return Err(McpError::Validation(format!(
+            "policy {twin} already has this name for these zones. Change it with update_firewall_policy or choose another name."
+        )));
+    }
+    let mut id = None;
+    let res = store_then_enable(&client, &site, &wanted, &mut id).await;
+    client.audit().log(
+        "create_firewall_policy",
+        &request.name,
+        "create",
+        if res.is_ok() { "ok" } else { "error" },
+        &json!({
+            "site_id": site,
+            "policy_id": id,
+            "sent": wanted,
+            "error": res.as_ref().err().map(McpError::to_string),
+            "reason": reason,
+        }),
+    );
+    res.map(|stored| {
+        let notes = notes(&stored, &same_zones);
+        with_notes(stored, notes)
+    })
+}
+
+/// Stores the policy switched off, compares it, and only then switches it on.
+async fn store_then_enable(
+    client: &UniFiClient,
+    site: &str,
+    wanted: &Value,
+    policy_id: &mut Option<String>,
+) -> Result<Value, McpError> {
+    let mut off = wanted.clone();
+    off["enabled"] = json!(false);
+    let write = client
+        .local_request(Method::POST, &policy_path(site, None), None, Some(&off))
+        .await;
+    let answered = write.as_ref().ok().and_then(|p| p.get("id")?.as_str());
+    let id = match answered {
+        Some(id) => id.to_string(),
+        // Without an id the policy may still be there, so look before saying anything.
+        None => {
+            let found = policies_for_zones(client, site, wanted).await.map_err(|e| {
+                upstream(format!(
+                    "not certain whether the policy is stored ({}), and the list could not be read ({e}). If it is there, it is switched off. Look with list_firewall_policies before you repeat the call.",
+                    answer_of(&write)
+                ))
+            })?;
+            id_of_same_name(&found, wanted)
+                .ok_or_else(|| upstream(format!("nothing was stored: {}", answer_of(&write))))?
+        }
+    };
+    *policy_id = Some(id.clone());
+    let unread = |state: &str, e: McpError| {
+        upstream(format!(
+            "policy {id} is stored, but could not be read back ({e}). {state} Read it with get_firewall_policy, do not repeat the call."
+        ))
+    };
+    let stored = read_policy(client, site, &id)
+        .await
+        .map_err(|e| unread("It was sent switched off.", e))?;
+    check_stored(&off, &stored, &id)?;
+    if wanted["enabled"] == json!(false) {
+        return Ok(stored);
+    }
+    let write = client
+        .local_request(
+            Method::PUT,
+            &policy_path(site, Some(&id)),
+            None,
+            Some(wanted),
+        )
+        .await;
+    let stored = read_policy(client, site, &id)
+        .await
+        .map_err(|e| unread("It may be active already.", e))?;
+    if differences(&off, &stored).is_empty() {
+        return Err(upstream(format!(
+            "policy {id} is stored as asked, but it is still switched off and has no effect: {}. Switch it on with update_firewall_policy, do not repeat the call.",
+            answer_of(&write)
+        )));
+    }
+    check_stored(wanted, &stored, &id)?;
+    Ok(stored)
+}
+
+/// Reads the policy that is about to change, and refuses what this tool must not touch.
+async fn guarded(
+    client: &UniFiClient,
+    args: &Value,
+    site: &str,
+    id: &str,
+    action: &str,
+) -> Result<Value, McpError> {
+    let current = read_policy(client, site, id).await?;
+    let name = current.get("name").and_then(Value::as_str).unwrap_or("");
+    let refused = match require_user_defined_origin(&current, action) {
+        Err(e) => Some(e),
+        Ok(())
+            if client.is_protected_policy_name(name)
+                && !opt_bool_or(args, "confirm_protected", false)? =>
+        {
+            Some(McpError::Forbidden(format!(
+                "Protected core policy '{name}' requires confirm_protected=true"
+            )))
+        }
+        Ok(()) => None,
+    };
+    let Some(refused) = refused else {
+        return Ok(current);
+    };
+    client.audit().log(
+        &format!("{action}_firewall_policy"),
+        id,
+        action,
+        "blocked",
+        &json!({ "site_id": site, "policy_name": name, "error": refused.to_string() }),
+    );
+    Err(refused)
+}
+
+pub async fn update(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpError> {
+    let id = validate_id(req_str(&args, "policy_id")?, "policy_id")?;
+    let reason = reason(&args)?;
+    require_supported_network_version(&client).await?;
+    let site = client.resolve_site_id(opt_str(&args, "site_id")?).await?;
+    let before = writable(&guarded(&client, &args, &site, &id, "update").await?)?;
+    let mut wanted = before.clone();
+    apply_update_fields(&mut wanted, &args)?;
+    if differences(&before, &wanted).is_empty() {
+        return Err(McpError::Validation(format!(
+            "nothing to change: policy {id} already is as asked"
+        )));
+    }
+    let res = replace(&client, &site, &id, &before, &wanted).await;
+    let changed: Map<String, Value> = wanted
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, value)| before.get(key.as_str()) != Some(*value))
+        .map(|(key, value)| {
+            let change = json!({ "from": before.get(key.as_str()), "to": value });
+            (key.clone(), change)
+        })
+        .collect();
+    client.audit().log(
+        "update_firewall_policy",
+        &id,
+        "update",
+        if res.is_ok() { "ok" } else { "error" },
+        &json!({
+            "site_id": site,
+            "policy_name": before["name"],
+            "changed": changed,
+            "error": res.as_ref().err().map(McpError::to_string),
+            "reason": reason,
+        }),
+    );
+    res.map(|stored| {
+        let notes = notes(&stored, &[]);
+        with_notes(stored, notes)
+    })
+}
+
+async fn replace(
+    client: &UniFiClient,
+    site: &str,
+    id: &str,
+    before: &Value,
+    wanted: &Value,
+) -> Result<Value, McpError> {
+    let write = client
+        .local_request(
+            Method::PUT,
+            &policy_path(site, Some(id)),
+            None,
+            Some(wanted),
+        )
+        .await;
+    let stored = read_policy(client, site, id).await.map_err(|e| {
+        upstream(format!(
+            "not certain whether policy {id} was changed ({}), it could not be read back ({e}). Read it with get_firewall_policy before you repeat the call.",
+            answer_of(&write)
+        ))
+    })?;
+    if differences(before, &stored).is_empty() {
+        return Err(upstream(format!(
+            "policy {id} was not changed: {}",
+            answer_of(&write)
+        )));
+    }
+    check_stored(wanted, &stored, id)?;
+    Ok(stored)
+}
+
+pub async fn delete(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpError> {
+    let id = validate_id(req_str(&args, "policy_id")?, "policy_id")?;
+    let reason = reason(&args)?;
+    require_supported_network_version(&client).await?;
+    let site = client.resolve_site_id(opt_str(&args, "site_id")?).await?;
+    let before = guarded(&client, &args, &site, &id, "delete").await?;
+    let write = client
+        .local_request(Method::DELETE, &policy_path(&site, Some(&id)), None, None)
+        .await;
+    let res = match read_policy(&client, &site, &id).await {
+        Err(McpError::Upstream { status: 404, .. }) => Ok(json!({ "deleted": true, "id": id })),
+        Ok(_) => Err(upstream(format!(
+            "policy {id} is still there: {}",
+            answer_of(&write)
+        ))),
+        Err(e) => Err(upstream(format!(
+            "not certain whether policy {id} was deleted ({}), it could not be read back ({e})",
+            answer_of(&write)
+        ))),
+    };
+    client.audit().log(
+        "delete_firewall_policy",
+        &id,
+        "delete",
+        if res.is_ok() { "ok" } else { "error" },
+        &json!({
+            "site_id": site,
+            "deleted": before,
+            "error": res.as_ref().err().map(McpError::to_string),
+            "reason": reason,
+        }),
+    );
+    res
 }
 
 #[cfg(test)]
@@ -658,62 +1051,62 @@ mod tests {
     }
 
     #[test]
-    fn create_body_sends_network_ids_and_source_ports_in_published_place() {
-        let req = parse_create_request(&json!({
-            "name": "Allow lab net",
-            "action_type": "ALLOW",
-            "source_zone_id": "zone-a",
-            "destination_zone_id": "zone-b",
-            "source_network_ids": ["net-1"],
-            "destination_network_ids": ["net-2"],
-            "source_ports": ["443"],
-            "destination_ports": ["80-81"],
-            "ip_protocol": "TCP",
-            "ip_version": "IPV4"
-        }))
-        .unwrap();
-        let body = build_create_body(&req).unwrap();
-        assert_eq!(body["source"]["trafficFilter"]["type"], "NETWORK");
+    fn one_policy_in_two_spellings_has_no_differences() {
+        let id = "AAAAAAAA-0000-4000-8000-000000000001";
+        let side = |zone: &str, items: Value, ports: Value| {
+            json!({ "zoneId": zone, "trafficFilter": {
+                "type": "IP_ADDRESS",
+                "ipAddressFilter": { "type": "IP_ADDRESSES", "matchOpposite": false, "items": items },
+                "portFilter": { "type": "PORTS", "matchOpposite": false, "items": ports }
+            }})
+        };
+        let sent = json!({
+            "description": "",
+            "connectionStateFilter": ["NEW", "INVALID"],
+            "ipProtocolScope": { "protocolFilter": { "protocol": { "name": "TCP" } } },
+            "source": side(
+                &id.to_lowercase(),
+                json!([{ "type": "IP_ADDRESS", "value": "2001:db8::1" }, { "type": "SUBNET", "value": "192.0.2.0/24" }]),
+                json!([{ "type": "PORT_NUMBER", "value": 443 }]),
+            )
+        });
+        let stored = json!({
+            "id": "x", "index": 7, "metadata": { "origin": "USER_DEFINED" },
+            "schedule": null, "reportFlowEnabled": true,
+            "connectionStateFilter": ["INVALID", "NEW"],
+            "ipProtocolScope": { "protocolFilter": { "protocol": { "name": "tcp" } } },
+            "source": side(
+                id,
+                json!([{ "type": "SUBNET", "value": "192.0.2.10/24" }, { "type": "SUBNET", "value": "2001:0db8:0:0:0:0:0:1/128" }]),
+                json!([{ "type": "PORT_NUMBER_RANGE", "start": 443, "stop": 443 }]),
+            )
+        });
+        assert_eq!(differences(&sent, &stored), Vec::<String>::new());
+        let mut other = stored.clone();
+        other["source"]["trafficFilter"]["ipAddressFilter"]["items"][0]["value"] =
+            json!("192.0.2.0/25");
+        assert_eq!(differences(&sent, &other).len(), 1);
+        let mut other = stored;
+        other["reportFlowEnabled"] = json!(false);
         assert_eq!(
-            body["source"]["trafficFilter"]["networkFilter"]["networkIds"][0],
-            "net-1"
+            differences(&sent, &other),
+            ["reportFlowEnabled: sent nothing, stored false"]
         );
-        assert_eq!(
-            body["source"]["trafficFilter"]["networkFilter"]["matchOpposite"],
-            false
-        );
-        assert_eq!(
-            body["source"]["trafficFilter"]["portFilter"]["items"][0]["type"],
-            "PORT_NUMBER"
-        );
-        assert_eq!(
-            body["destination"]["trafficFilter"]["networkFilter"]["networkIds"][0],
-            "net-2"
-        );
-        assert_eq!(
-            body["destination"]["trafficFilter"]["portFilter"]["items"][0]["type"],
-            "PORT_NUMBER_RANGE"
-        );
-        assert_eq!(
-            body["ipProtocolScope"]["protocolFilter"]["protocol"]["name"],
-            "tcp"
-        );
-        assert!(body.get("index").is_none());
-        assert!(body.get("id").is_none());
-        assert!(body.get("metadata").is_none());
     }
 
     #[test]
-    fn refuses_ip_and_network_together() {
-        let req = parse_create_request(&json!({
-            "name": "Too wide",
-            "action_type": "ALLOW",
-            "source_zone_id": "zone-a",
-            "destination_zone_id": "zone-b",
-            "source_ips": ["192.0.2.10"],
-            "source_network_ids": ["net-1"]
-        }))
-        .unwrap();
-        assert!(build_create_body(&req).is_err());
+    fn a_field_of_a_newer_gateway_stays_in_the_body() {
+        let mut stored = json!({
+            "id": "x", "index": 7, "metadata": { "origin": "USER_DEFINED" },
+            "name": "n", "enabled": true, "loggingEnabled": true, "action": {}, "source": {},
+            "destination": {}, "ipProtocolScope": {}, "schedule": null, "somethingNew": { "limit": 1 }
+        });
+        let body = writable(&stored).unwrap();
+        assert_eq!(body["somethingNew"]["limit"], 1);
+        for key in ["id", "index", "metadata", "schedule"] {
+            assert!(body.get(key).is_none(), "{key}");
+        }
+        stored.as_object_mut().unwrap().remove("source");
+        assert!(writable(&stored).is_err());
     }
 }

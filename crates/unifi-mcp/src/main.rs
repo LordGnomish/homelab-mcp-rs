@@ -31,9 +31,10 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use axum::body::Bytes;
     use axum::extract::State;
@@ -46,11 +47,14 @@ mod tests {
     use serde_json::{json, Value};
 
     use crate::client::UniFiClient;
-    use crate::openapi_check::{parse_query, validate_recorded_request, RecordedRequest};
+    use crate::openapi_check::{check_request, parse_query, RecordedRequest};
     use crate::tools;
     use crate::SERVICE_NAME;
 
     const SITE: &str = "site-default-001";
+    const ZONE_A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const ZONE_B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+    const NET: &str = "cccccccc-0000-4000-8000-000000000003";
 
     fn test_audit_path(label: &str) -> PathBuf {
         let audit_dir =
@@ -79,8 +83,8 @@ mod tests {
             "description": "fixture",
             "loggingEnabled": true,
             "action": { "type": "ALLOW", "allowReturnTraffic": true },
-            "source": { "zoneId": "zone-src" },
-            "destination": { "zoneId": "zone-dst" },
+            "source": { "zoneId": ZONE_A },
+            "destination": { "zoneId": ZONE_B },
             "ipProtocolScope": { "ipVersion": "IPV4" }
         });
         if let Some(origin) = origin {
@@ -99,7 +103,20 @@ mod tests {
         policies: HashMap<String, Value>,
         requests: Vec<RecordedRequest>,
         created: u32,
-        mismatch_after_write: bool,
+        /// What the gateway does to a policy when it stores it.
+        on_store: fn(&mut Value),
+        /// One entry per firewall request of this method, `None` is a normal answer.
+        faults: HashMap<&'static str, VecDeque<Option<Fault>>>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Fault {
+        /// Nothing is done, the answer is this status.
+        NotDone(u16),
+        /// It is done, but the answer is this status.
+        DoneBut(u16),
+        /// It is done, the answer takes this many milliseconds.
+        Slow(u64),
     }
 
     impl MockHandle {
@@ -131,7 +148,8 @@ mod tests {
                     policies,
                     requests: Vec::new(),
                     created: 0,
-                    mismatch_after_write: false,
+                    on_store: |_| {},
+                    faults: HashMap::new(),
                 })),
             }
         }
@@ -152,13 +170,34 @@ mod tests {
                 .expect("write body")
         }
 
-        fn set_mismatch(&self) {
-            self.inner.lock().unwrap().mismatch_after_write = true;
+        fn on_store(self, change: fn(&mut Value)) -> Self {
+            self.inner.lock().unwrap().on_store = change;
+            self
+        }
+
+        fn faults(self, method: &'static str, faults: &[Option<Fault>]) -> Self {
+            let faults = faults.iter().copied().collect();
+            self.inner.lock().unwrap().faults.insert(method, faults);
+            self
+        }
+
+        fn policy(&self, id: &str) -> Value {
+            self.inner.lock().unwrap().policies[id].clone()
+        }
+
+        fn put_policy(&self, id: &str, change: impl FnOnce(&mut Value)) {
+            change(self.inner.lock().unwrap().policies.get_mut(id).unwrap());
+        }
+
+        /// Methods and bodies of all writes, in order.
+        fn writes(&self) -> Vec<(String, Option<Value>)> {
+            let writes = self.requests().into_iter().filter(|r| r.method != "GET");
+            writes.map(|r| (r.method, r.body)).collect()
         }
     }
 
     async fn spawn_mock_unifi() -> String {
-        spawn_mock_with_handle(MockHandle::new("11.1.0")).await.0
+        spawn_mock_with_handle(MockHandle::new("11.1.65")).await.0
     }
 
     async fn spawn_mock_with_handle(handle: MockHandle) -> (String, MockHandle) {
@@ -180,43 +219,57 @@ mod tests {
         body: Bytes,
     ) -> Response {
         let path = uri.path().to_string();
-        let query = parse_query(uri.query());
         let parsed_body = if body.is_empty() {
             None
         } else {
             serde_json::from_slice::<Value>(&body).ok()
         };
-        {
+        let request = RecordedRequest {
+            method: method.as_str().to_string(),
+            path: path.clone(),
+            query: parse_query(uri.query()),
+            body: parsed_body,
+        };
+        let (version, fault) = {
             let mut state = handle.inner.lock().unwrap();
-            state.requests.push(RecordedRequest {
-                method: method.as_str().to_string(),
-                path: path.clone(),
-                query: query.clone(),
-                body: parsed_body.clone(),
-            });
-        }
-
+            state.requests.push(request.clone());
+            let faults = state.faults.get_mut(method.as_str());
+            let fault = faults
+                .filter(|_| path.contains("/firewall/policies"))
+                .and_then(VecDeque::pop_front)
+                .flatten();
+            (state.version.clone(), fault)
+        };
         if path.starts_with("/proxy/network/integration") {
-            if let Err(err) = validate_recorded_request(&RecordedRequest {
-                method: method.as_str().to_string(),
-                path: path.clone(),
-                query: query.clone(),
-                body: parsed_body.clone(),
-            }) {
+            if let Err(err) = check_request(&version, &request) {
                 return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
             }
         }
-
-        route_mock(&handle, method, &path, parsed_body)
+        let status = |code| StatusCode::from_u16(code).unwrap().into_response();
+        if let Some(Fault::NotDone(code)) = fault {
+            return status(code);
+        }
+        let answer = route_mock(&handle, method, &path, &request);
+        match fault {
+            Some(Fault::DoneBut(code)) => status(code),
+            Some(Fault::Slow(millis)) => {
+                tokio::time::sleep(Duration::from_millis(millis)).await;
+                answer
+            }
+            _ => answer,
+        }
     }
 
     fn route_mock(
         handle: &MockHandle,
         method: Method,
         path: &str,
-        body: Option<Value>,
+        request: &RecordedRequest,
     ) -> Response {
-        let mut state = handle.inner.lock().unwrap();
+        if let Some((_, id)) = path.split_once("/firewall/policies") {
+            return firewall_mock(handle, method, id.trim_start_matches('/'), request);
+        }
+        let (state, body) = (handle.inner.lock().unwrap(), &request.body);
         match (method.as_str(), path) {
             ("GET", "/proxy/network/integration/v1/info") => {
                 Json(json!({ "applicationVersion": state.version })).into_response()
@@ -236,74 +289,6 @@ mod tests {
                 "data": [{ "id": "cli-001", "macAddress": "aa:bb:cc:dd:ee:ff" }]
             }))
             .into_response(),
-            ("GET", "/proxy/network/integration/v1/sites/site-default-001/firewall/policies") => {
-                let data: Vec<Value> = state.policies.values().cloned().collect();
-                Json(json!({ "data": data })).into_response()
-            }
-            ("POST", "/proxy/network/integration/v1/sites/site-default-001/firewall/policies") => {
-                let Some(mut stored) = body else {
-                    return StatusCode::BAD_REQUEST.into_response();
-                };
-                state.created += 1;
-                let id = format!("pol-created-{}", state.created);
-                stored["id"] = json!(id);
-                stored["index"] = json!(10000 + state.created);
-                stored["metadata"] = json!({ "origin": "USER_DEFINED" });
-                if state.mismatch_after_write {
-                    stored["name"] = json!("stored-different-name");
-                }
-                state.policies.insert(id.clone(), stored.clone());
-                (StatusCode::CREATED, Json(stored)).into_response()
-            }
-            _ if path.starts_with(
-                "/proxy/network/integration/v1/sites/site-default-001/firewall/policies/",
-            ) =>
-            {
-                let id = path.rsplit('/').next().unwrap_or("").to_string();
-                match method.as_str() {
-                    "GET" => match state.policies.get(&id) {
-                        Some(policy) => Json(policy.clone()).into_response(),
-                        None => (
-                            StatusCode::NOT_FOUND,
-                            Json(json!({ "error": "not found" })),
-                        )
-                            .into_response(),
-                    },
-                    "PUT" => {
-                        if !state.policies.contains_key(&id) {
-                            return (
-                                StatusCode::NOT_FOUND,
-                                Json(json!({ "error": "not found" })),
-                            )
-                                .into_response();
-                        }
-                        let Some(mut stored) = body else {
-                            return StatusCode::BAD_REQUEST.into_response();
-                        };
-                        stored["id"] = json!(id);
-                        stored["index"] = json!(10000);
-                        stored["metadata"] = json!({ "origin": "USER_DEFINED" });
-                        if state.mismatch_after_write {
-                            stored["enabled"] = json!(true);
-                            stored["name"] = json!("stored-different-name");
-                        }
-                        state.policies.insert(id, stored.clone());
-                        Json(stored).into_response()
-                    }
-                    "DELETE" => {
-                        if state.policies.remove(&id).is_some() {
-                            StatusCode::NO_CONTENT.into_response()
-                        } else {
-                            (
-                                StatusCode::NOT_FOUND,
-                                Json(json!({ "error": "not found" })),
-                            )
-                                .into_response()
-                        }
-                    }
-                    _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
-                }
-            }
             ("GET", "/proxy/network/api/s/default/stat/device") => Json(json!({
                 "data": [{
                     "_id": "dev-001",
@@ -345,6 +330,57 @@ mod tests {
         }
     }
 
+    fn firewall_mock(
+        handle: &MockHandle,
+        method: Method,
+        id: &str,
+        request: &RecordedRequest,
+    ) -> Response {
+        let mut state = handle.inner.lock().unwrap();
+        let not_found = (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" })));
+        let store = |state: &mut MockState, id: String, index: u32| {
+            let mut stored = request.body.clone().unwrap();
+            stored["id"] = json!(id);
+            stored["index"] = json!(index);
+            stored["metadata"] = json!({ "origin": "USER_DEFINED" });
+            (state.on_store)(&mut stored);
+            state.policies.insert(id, stored.clone());
+            Json(stored).into_response()
+        };
+        match (method.as_str(), id) {
+            ("GET", "") => {
+                let number = |name: &str| {
+                    let found = request.query.iter().find(|(n, _)| n == name);
+                    found.map_or(25, |(_, v)| v.parse::<usize>().unwrap())
+                };
+                let mut all: Vec<Value> = state.policies.values().cloned().collect();
+                all.sort_by_key(|p| p["id"].to_string());
+                let (offset, limit) = (number("offset"), number("limit"));
+                let data: Vec<Value> = all.iter().skip(offset).take(limit).cloned().collect();
+                Json(json!({
+                    "offset": offset, "limit": limit, "count": data.len(),
+                    "totalCount": all.len(), "data": data
+                }))
+                .into_response()
+            }
+            ("POST", "") => {
+                state.created += 1;
+                let number = state.created;
+                store(&mut state, format!("pol-created-{number}"), 10000 + number)
+            }
+            ("GET", id) => match state.policies.get(id) {
+                Some(policy) => Json(policy.clone()).into_response(),
+                None => not_found.into_response(),
+            },
+            ("PUT", id) if state.policies.contains_key(id) => {
+                let index = state.policies[id]["index"].as_u64().unwrap() as u32;
+                store(&mut state, id.to_string(), index)
+            }
+            ("DELETE", id) if state.policies.remove(id).is_some() => StatusCode::OK.into_response(),
+            _ => not_found.into_response(),
+        }
+    }
+
     fn registry_for(base: String) -> ToolRegistry {
         let client = Arc::new(UniFiClient::new_for_test(base, "example-unifi-key"));
         let mut reg = ToolRegistry::new();
@@ -356,8 +392,8 @@ mod tests {
         json!({
             "name": "Allow lab to gateway",
             "action_type": "ALLOW",
-            "source_zone_id": "zone-src",
-            "destination_zone_id": "zone-dst"
+            "source_zone_id": ZONE_A,
+            "destination_zone_id": ZONE_B
         })
     }
 
@@ -453,7 +489,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_firewall_policy_validates_inputs_and_logs_audit() {
-        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.0")).await;
+        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.65")).await;
         let audit_path = test_audit_path("create-fw");
         let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
         let client = Arc::new(UniFiClient::new_for_test_with_audit(
@@ -469,8 +505,8 @@ mod tests {
             .call(json!({
                 "name": "Bad Action",
                 "action_type": "DROP_ALL",
-                "source_zone_id": "zone-1",
-                "destination_zone_id": "zone-2"
+                "source_zone_id": ZONE_A,
+                "destination_zone_id": ZONE_B
             }))
             .await
             .is_err());
@@ -478,8 +514,8 @@ mod tests {
             .call(json!({
                 "name": "Bad Proto",
                 "action_type": "ALLOW",
-                "source_zone_id": "zone-1",
-                "destination_zone_id": "zone-2",
+                "source_zone_id": ZONE_A,
+                "destination_zone_id": ZONE_B,
                 "ip_protocol": "SCTP"
             }))
             .await
@@ -488,8 +524,8 @@ mod tests {
             .call(json!({
                 "name": "Bad IP",
                 "action_type": "ALLOW",
-                "source_zone_id": "zone-1",
-                "destination_zone_id": "zone-2",
+                "source_zone_id": ZONE_A,
+                "destination_zone_id": ZONE_B,
                 "source_ips": ["999.999.1.1/32"]
             }))
             .await
@@ -498,8 +534,8 @@ mod tests {
             .call(json!({
                 "name": "Bad Port",
                 "action_type": "ALLOW",
-                "source_zone_id": "zone-1",
-                "destination_zone_id": "zone-2",
+                "source_zone_id": ZONE_A,
+                "destination_zone_id": ZONE_B,
                 "destination_ports": ["not-a-port"]
             }))
             .await
@@ -509,7 +545,7 @@ mod tests {
                 "name": "Bad Zone",
                 "action_type": "ALLOW",
                 "source_zone_id": "../zone",
-                "destination_zone_id": "zone-2"
+                "destination_zone_id": ZONE_B
             }))
             .await
             .is_err());
@@ -518,8 +554,8 @@ mod tests {
             .call(json!({
                 "name": "Allow MCP Hub to gateway",
                 "action_type": "ALLOW",
-                "source_zone_id": "zone-src",
-                "destination_zone_id": "zone-dst",
+                "source_zone_id": ZONE_A,
+                "destination_zone_id": ZONE_B,
                 "source_ips": ["192.0.2.10/32"],
                 "destination_ports": ["443"],
                 "ip_protocol": "TCP",
@@ -548,7 +584,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_and_delete_firewall_policy_enforce_guards_and_audit() {
-        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.0")).await;
+        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.65")).await;
         let audit_path = test_audit_path("upd-del-fw");
         let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
         let client = Arc::new(UniFiClient::new_for_test_with_audit(
@@ -752,123 +788,32 @@ mod tests {
             .await;
     }
 
-    #[test]
-    fn stored_openapi_file_has_published_version() {
-        let raw = include_str!("../openapi/unifi-network-10.2.105.openapi.json");
-        let spec: Value = serde_json::from_str(raw).unwrap();
-        assert_eq!(spec["info"]["version"], "10.2.105");
-        let version_file = include_str!("../openapi/VERSION");
-        assert!(version_file.contains("10.2.105"));
-    }
-
-    #[test]
-    fn fake_upstream_rejects_body_that_breaks_openapi() {
-        let err = validate_recorded_request(&RecordedRequest {
-            method: "POST".to_string(),
-            path: "/proxy/network/integration/v1/sites/site-default-001/firewall/policies"
-                .to_string(),
-            query: vec![],
-            body: Some(json!({
-                "name": "bad",
-                "enabled": true,
-                "loggingEnabled": true,
-                "action": { "type": "ALLOW", "allowReturnTraffic": true },
-                "source": { "zoneId": "zone-src" },
-                "destination": {
-                    "zoneId": "zone-dst",
-                    "portFilter": { "items": ["443"] }
-                },
-                "ipProtocolScope": { "ipVersion": "IPV4", "protocolFilter": { "type": "TCP" } }
-            })),
-        })
-        .unwrap_err();
-        assert!(
-            err.contains("unknown field")
-                || err.contains("discriminator")
-                || err.contains("protocolFilter")
-                || err.contains("portFilter"),
-            "{err}"
-        );
-    }
-
     #[tokio::test]
-    async fn create_refuses_network_older_than_10_2() {
-        let (base, handle) = spawn_mock_with_handle(MockHandle::new("10.1.85")).await;
-        let reg = registry_for(base);
-        let err = reg
-            .get("create_firewall_policy")
-            .unwrap()
-            .call(base_create())
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("10.2"));
-        assert!(handle.requests().iter().all(|r| r.method != "POST"));
-    }
-
-    #[tokio::test]
-    async fn create_readback_mismatch_is_an_error() {
-        let handle = MockHandle::new("10.2.105");
-        handle.set_mismatch();
-        let (base, _) = spawn_mock_with_handle(handle).await;
-        let reg = registry_for(base);
-        let err = reg
-            .get("create_firewall_policy")
-            .unwrap()
-            .call(base_create())
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("differs from the request"));
-    }
-
-    #[tokio::test]
-    async fn update_readback_mismatch_is_an_error() {
-        let handle = MockHandle::new("10.2.105");
-        handle.set_mismatch();
-        let (base, _) = spawn_mock_with_handle(handle).await;
-        let reg = registry_for(base);
-        let err = reg
-            .get("update_firewall_policy")
-            .unwrap()
-            .call(json!({ "policy_id": "user-1", "enabled": false }))
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("differs from the request"));
-    }
-
-    #[tokio::test]
-    async fn block_ipv4_rule_says_so_in_the_answer() {
-        let (base, _) = spawn_mock_with_handle(MockHandle::new("11.1.0")).await;
-        let reg = registry_for(base);
-        let mut args = base_create();
-        args["action_type"] = json!("BLOCK");
-        args["ip_version"] = json!("IPV4");
-        let created = reg
-            .get("create_firewall_policy")
-            .unwrap()
-            .call(args)
-            .await
-            .unwrap();
-        assert_eq!(created["coverageNote"], "This BLOCK rule covers IPv4 only.");
-    }
-
-    #[tokio::test]
-    async fn create_refuses_when_ip_and_network_restrictions_cannot_both_be_sent() {
-        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.0")).await;
-        let reg = registry_for(base);
-        let mut args = base_create();
-        args["source_ips"] = json!(["192.0.2.10"]);
-        args["source_network_ids"] = json!(["net-1"]);
-        assert!(reg
-            .get("create_firewall_policy")
-            .unwrap()
-            .call(args)
-            .await
-            .is_err());
-        assert!(handle.requests().iter().all(|r| r.method != "POST"));
+    async fn no_firewall_write_on_an_old_or_unreadable_version() {
+        for (version, words) in [
+            ("10.1.85", "older than 10.2"),
+            ("9.5.21", "older than 10.2"),
+            ("unknown", "could not be read"),
+            ("", "could not be read"),
+        ] {
+            for (tool, args) in [
+                ("create_firewall_policy", base_create()),
+                (
+                    "update_firewall_policy",
+                    json!({ "policy_id": "user-1", "enabled": false }),
+                ),
+                ("delete_firewall_policy", json!({ "policy_id": "user-1" })),
+            ] {
+                let handle = MockHandle::new(version);
+                let error = call(&handle, tool, args).await.unwrap_err();
+                assert!(error.contains(words), "{tool} on {version:?}: {error}");
+                assert!(handle.writes().is_empty(), "{tool} on {version:?}");
+            }
+        }
     }
 
     async fn create_and_body(args: Value) -> (Value, Value, MockHandle) {
-        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.0")).await;
+        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.65")).await;
         let reg = registry_for(base);
         let created = reg
             .get("create_firewall_policy")
@@ -900,17 +845,17 @@ mod tests {
     #[tokio::test]
     async fn create_field_source_zone_id_is_in_the_body() {
         let mut args = base_create();
-        args["source_zone_id"] = json!("zone-src-proof");
+        args["source_zone_id"] = json!(NET);
         let (_, body, _) = create_and_body(args).await;
-        assert_eq!(body["source"]["zoneId"], "zone-src-proof");
+        assert_eq!(body["source"]["zoneId"], NET);
     }
 
     #[tokio::test]
     async fn create_field_destination_zone_id_is_in_the_body() {
         let mut args = base_create();
-        args["destination_zone_id"] = json!("zone-dst-proof");
+        args["destination_zone_id"] = json!(NET);
         let (_, body, _) = create_and_body(args).await;
-        assert_eq!(body["destination"]["zoneId"], "zone-dst-proof");
+        assert_eq!(body["destination"]["zoneId"], NET);
     }
 
     #[tokio::test]
@@ -947,12 +892,12 @@ mod tests {
     #[tokio::test]
     async fn create_field_source_network_ids_is_in_the_body() {
         let mut args = base_create();
-        args["source_network_ids"] = json!(["net-src-1"]);
+        args["source_network_ids"] = json!([NET]);
         let (_, body, _) = create_and_body(args).await;
         assert_eq!(body["source"]["trafficFilter"]["type"], "NETWORK");
         assert_eq!(
             body["source"]["trafficFilter"]["networkFilter"]["networkIds"][0],
-            "net-src-1"
+            NET
         );
         assert_eq!(
             body["source"]["trafficFilter"]["networkFilter"]["matchOpposite"],
@@ -963,11 +908,11 @@ mod tests {
     #[tokio::test]
     async fn create_field_destination_network_ids_is_in_the_body() {
         let mut args = base_create();
-        args["destination_network_ids"] = json!(["net-dst-1"]);
+        args["destination_network_ids"] = json!([NET]);
         let (_, body, _) = create_and_body(args).await;
         assert_eq!(
             body["destination"]["trafficFilter"]["networkFilter"]["networkIds"][0],
-            "net-dst-1"
+            NET
         );
     }
 
@@ -975,6 +920,7 @@ mod tests {
     async fn create_field_source_ports_is_in_the_body() {
         let mut args = base_create();
         args["source_ports"] = json!(["443"]);
+        args["ip_protocol"] = json!("TCP");
         let (_, body, _) = create_and_body(args).await;
         assert_eq!(body["source"]["trafficFilter"]["type"], "PORT");
         assert_eq!(
@@ -995,6 +941,7 @@ mod tests {
     async fn create_field_destination_ports_is_in_the_body() {
         let mut args = base_create();
         args["destination_ports"] = json!(["80-81"]);
+        args["ip_protocol"] = json!("UDP");
         let (_, body, _) = create_and_body(args).await;
         assert_eq!(
             body["destination"]["trafficFilter"]["portFilter"]["items"][0]["start"],
@@ -1017,7 +964,7 @@ mod tests {
         );
         assert_eq!(
             body["ipProtocolScope"]["protocolFilter"]["protocol"]["name"],
-            "udp"
+            "UDP"
         );
         assert_eq!(
             body["ipProtocolScope"]["protocolFilter"]["matchOpposite"],
@@ -1067,10 +1014,10 @@ mod tests {
 
     #[tokio::test]
     async fn create_field_site_id_is_in_the_path() {
-        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.0")).await;
+        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.65")).await;
         let reg = registry_for(base);
         let mut args = base_create();
-        args["site_id"] = json!(SITE);
+        args["site_id"] = json!(NET);
         reg.get("create_firewall_policy")
             .unwrap()
             .call(args)
@@ -1078,8 +1025,7 @@ mod tests {
             .unwrap();
         assert!(handle.requests().iter().any(|r| {
             r.method == "POST"
-                && r.path
-                    == "/proxy/network/integration/v1/sites/site-default-001/firewall/policies"
+                && r.path == format!("/proxy/network/integration/v1/sites/{NET}/firewall/policies")
         }));
     }
 
@@ -1092,7 +1038,7 @@ mod tests {
     }
 
     async fn update_and_body(args: Value) -> (Value, Value) {
-        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.0")).await;
+        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.65")).await;
         let reg = registry_for(base);
         let updated = reg
             .get("update_firewall_policy")
@@ -1105,7 +1051,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_field_policy_id_is_in_the_path() {
-        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.0")).await;
+        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.65")).await;
         let reg = registry_for(base);
         reg.get("update_firewall_policy")
             .unwrap()
@@ -1163,23 +1109,23 @@ mod tests {
 
     #[tokio::test]
     async fn update_field_site_id_is_in_the_path() {
-        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.0")).await;
+        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.65")).await;
         let reg = registry_for(base);
         reg.get("update_firewall_policy")
             .unwrap()
-            .call(json!({ "policy_id": "user-1", "site_id": SITE, "name": "Site proof" }))
+            .call(json!({ "policy_id": "user-1", "site_id": NET, "name": "Site proof" }))
             .await
             .unwrap();
         assert!(handle.requests().iter().any(|r| {
             r.method == "PUT"
                 && r.path
-                    .contains("/sites/site-default-001/firewall/policies/user-1")
+                    .contains(&format!("/sites/{NET}/firewall/policies/user-1"))
         }));
     }
 
     #[tokio::test]
     async fn update_field_confirm_protected_allows_protected_policy() {
-        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.0")).await;
+        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.65")).await;
         let reg = registry_for(base);
         reg.get("update_firewall_policy")
             .unwrap()
@@ -1196,13 +1142,14 @@ mod tests {
     #[tokio::test]
     async fn update_field_reason_is_not_sent_in_the_body() {
         let (_, body) =
-            update_and_body(json!({ "policy_id": "user-1", "reason": "lab change" })).await;
+            update_and_body(json!({ "policy_id": "user-1", "enabled": false, "reason": "lab" }))
+                .await;
         assert!(body.get("reason").is_none());
     }
 
     #[tokio::test]
     async fn delete_field_policy_id_is_in_the_path() {
-        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.0")).await;
+        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.65")).await;
         let reg = registry_for(base);
         reg.get("delete_firewall_policy")
             .unwrap()
@@ -1218,21 +1165,21 @@ mod tests {
 
     #[tokio::test]
     async fn delete_field_site_id_is_in_the_path() {
-        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.0")).await;
+        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.65")).await;
         let reg = registry_for(base);
         reg.get("delete_firewall_policy")
             .unwrap()
-            .call(json!({ "policy_id": "user-1", "site_id": SITE }))
+            .call(json!({ "policy_id": "user-1", "site_id": NET }))
             .await
             .unwrap();
         assert!(handle.requests().iter().any(|r| r.method == "DELETE"
             && r.path
-                .contains("/sites/site-default-001/firewall/policies/user-1")));
+                .contains(&format!("/sites/{NET}/firewall/policies/user-1"))));
     }
 
     #[tokio::test]
     async fn delete_field_confirm_protected_allows_protected_policy() {
-        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.0")).await;
+        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.65")).await;
         let reg = registry_for(base);
         reg.get("delete_firewall_policy")
             .unwrap()
@@ -1247,7 +1194,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_field_reason_is_accepted() {
-        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.0")).await;
+        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.65")).await;
         let reg = registry_for(base);
         reg.get("delete_firewall_policy")
             .unwrap()
@@ -1257,25 +1204,617 @@ mod tests {
         assert!(handle.requests().iter().any(|r| r.method == "DELETE"));
     }
 
-    #[tokio::test]
-    async fn every_firewall_write_request_matches_stored_openapi() {
-        let (base, handle) = spawn_mock_with_handle(MockHandle::new("11.1.0")).await;
+    async fn call(handle: &MockHandle, tool: &str, args: Value) -> Result<Value, String> {
+        let (base, _) = spawn_mock_with_handle(handle.clone()).await;
         let reg = registry_for(base);
+        let answer = reg.get(tool).unwrap().call(args).await;
+        answer.map_err(|e| e.to_string())
+    }
+
+    fn create_with(more: Value) -> Value {
         let mut args = base_create();
-        args["source_network_ids"] = json!(["net-1"]);
-        args["source_ports"] = json!(["443"]);
-        args["destination_ips"] = json!(["192.0.2.8"]);
-        args["destination_ports"] = json!(["80"]);
-        args["ip_protocol"] = json!("TCP_UDP");
-        reg.get("create_firewall_policy")
-            .unwrap()
-            .call(args)
+        for (key, value) in more.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        args
+    }
+
+    fn v11() -> MockHandle {
+        MockHandle::new("11.1.65")
+    }
+
+    #[tokio::test]
+    async fn a_new_policy_is_compared_before_it_is_switched_on() {
+        let handle = v11();
+        let stored = call(&handle, "create_firewall_policy", base_create())
             .await
             .unwrap();
-        for req in handle.requests() {
-            if req.path.starts_with("/proxy/network/integration") {
-                validate_recorded_request(&req).unwrap();
+        assert_eq!(stored["enabled"], true);
+        let sent: Vec<(String, Value)> = handle
+            .requests()
+            .into_iter()
+            .filter(|r| r.path.contains("/firewall/policies"))
+            .map(|r| {
+                (
+                    r.method,
+                    r.body.map_or(Value::Null, |b| b["enabled"].clone()),
+                )
+            })
+            .collect();
+        let sent: Vec<(&str, &Value)> = sent.iter().map(|(m, b)| (m.as_str(), b)).collect();
+        assert_eq!(
+            sent,
+            [
+                ("GET", &Value::Null), // the names that exist
+                ("POST", &json!(false)),
+                ("GET", &Value::Null),
+                ("PUT", &json!(true)),
+                ("GET", &Value::Null),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_policy_that_is_stored_differently_is_never_active() {
+        let changes: [fn(&mut Value); 9] = [
+            |p| p["connectionStateFilter"] = json!(["INVALID"]),
+            |p| p["ipsecFilter"] = json!("MATCH_ENCRYPTED"),
+            |p| p["schedule"] = json!({ "mode": "EVERY_DAY" }),
+            |p| p["somethingNew"] = json!({ "limit": 1 }),
+            |p| p["action"]["type"] = json!("BLOCK"),
+            |p| p["ipProtocolScope"]["ipVersion"] = json!("IPV6"),
+            |p| p["source"]["zoneId"] = json!(NET),
+            |p| p["source"]["trafficFilter"] = json!({ "type": "MAC_ADDRESS" }),
+            |p| p["destination"] = json!({ "zoneId": ZONE_B }),
+        ];
+        for change in changes {
+            let handle = v11().on_store(change);
+            let args = create_with(json!({ "destination_ips": ["192.0.2.7"] }));
+            let error = call(&handle, "create_firewall_policy", args)
+                .await
+                .unwrap_err();
+            let stored = handle.policy("pol-created-1");
+            assert_eq!(stored["enabled"], false, "{error}");
+            assert!(error.contains("policy pol-created-1 is stored, but differs"));
+            assert!(error.contains("switched off"), "{error}");
+            assert_eq!(handle.writes().len(), 1, "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_stored_policy_decides_not_the_answer() {
+        use Fault::{DoneBut, NotDone};
+        let create = "create_firewall_policy";
+        let (off, on) = (Some(json!(false)), Some(json!(true)));
+        type Case = (MockHandle, Result<(), &'static str>, Option<Value>);
+        let cases: [Case; 10] = [
+            // the answer to the POST is lost, the policy is there
+            (
+                v11().faults("POST", &[Some(DoneBut(504))]),
+                Ok(()),
+                on.clone(),
+            ),
+            (
+                v11().faults("POST", &[Some(NotDone(504))]),
+                Err("nothing was stored"),
+                None,
+            ),
+            // the list after it cannot be read either
+            (
+                v11()
+                    .faults("POST", &[Some(DoneBut(504))])
+                    .faults("GET", &[None, Some(NotDone(500))]),
+                Err("not certain whether the policy is stored"),
+                off.clone(),
+            ),
+            // the first and the second read-back fail
+            (
+                v11().faults("GET", &[None, Some(NotDone(500))]),
+                Err("pol-created-1 is stored, but could not be read back"),
+                off.clone(),
+            ),
+            (
+                v11().faults("GET", &[None, None, Some(NotDone(500))]),
+                Err("It may be active already"),
+                on.clone(),
+            ),
+            // switching on
+            (v11().faults("PUT", &[Some(DoneBut(504))]), Ok(()), on),
+            (
+                v11().faults("PUT", &[Some(NotDone(500))]),
+                Err("still switched off"),
+                off.clone(),
+            ),
+            // the gateway says yes and does nothing
+            (
+                v11().faults("POST", &[Some(NotDone(200))]),
+                Err("nothing was stored: the gateway answered without an error"),
+                None,
+            ),
+            (
+                v11().faults("PUT", &[Some(NotDone(200))]),
+                Err("still switched off"),
+                off,
+            ),
+            // it changes the policy when it is switched on
+            (
+                v11().on_store(|p| {
+                    if p["enabled"] == true {
+                        p["connectionStateFilter"] = json!(["NEW"]);
+                    }
+                }),
+                Err("connectionStateFilter: sent nothing, stored [\"NEW\"]. It is active."),
+                Some(json!(true)),
+            ),
+        ];
+        for (handle, expected, enabled) in cases {
+            let result = call(&handle, create, base_create()).await;
+            match (&result, expected) {
+                (Ok(_), Ok(())) => {}
+                (Err(error), Err(words)) => assert!(error.contains(words), "{words}: {error}"),
+                _ => panic!("{expected:?}, got {result:?}"),
             }
+            let state = handle.inner.lock().unwrap();
+            let stored = state.policies.get("pol-created-1");
+            assert_eq!(
+                stored.map(|p| p["enabled"].clone()),
+                enabled,
+                "{expected:?}"
+            );
+            assert_eq!(state.created, u32::from(enabled.is_some()));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_same_call_twice_makes_one_policy() {
+        let handle = v11();
+        // more policies than one page of the list
+        for i in 0..450 {
+            let policy = sample_policy(&format!("a-{i}"), "Other", Some("USER_DEFINED"));
+            let mut state = handle.inner.lock().unwrap();
+            state.policies.insert(format!("a-{i}"), policy);
+        }
+        call(&handle, "create_firewall_policy", base_create())
+            .await
+            .unwrap();
+        let error = call(&handle, "create_firewall_policy", base_create())
+            .await
+            .unwrap_err();
+        assert!(error.contains("pol-created-1 already has this name"));
+        let other_zones = create_with(json!({ "source_zone_id": ZONE_B }));
+        call(&handle, "create_firewall_policy", other_zones)
+            .await
+            .unwrap();
+        assert_eq!(handle.inner.lock().unwrap().created, 2);
+    }
+
+    #[tokio::test]
+    async fn requests_that_cannot_be_met_are_refused_before_any_write() {
+        let cases = [
+            (
+                json!({ "destination_ports": ["443"] }),
+                "TCP, UDP or TCP_UDP",
+            ),
+            (
+                json!({ "source_ports": ["443"], "ip_protocol": "ICMP" }),
+                "TCP, UDP or TCP_UDP",
+            ),
+            (
+                json!({ "ip_protocol": "ICMP", "ip_version": "IPV4_AND_IPV6" }),
+                "ICMP",
+            ),
+            (
+                json!({ "source_ips": ["192.0.2.10/24"] }),
+                "the network 192.0.2.0/24",
+            ),
+            (json!({ "source_ips": ["192.0.2.0/33"] }), "prefix length"),
+            (json!({ "source_ips": ["any"] }), "not an IP address"),
+            (
+                json!({ "source_ips": ["::ffff:192.0.2.1"], "ip_version": "IPV6" }),
+                "write it as one",
+            ),
+            (json!({ "source_ips": [] }), "empty list"),
+            (json!({ "destination_network_ids": [] }), "empty list"),
+            (
+                json!({ "source_ports": [], "ip_protocol": "TCP" }),
+                "empty list",
+            ),
+            (
+                json!({ "source_ips": ["2001:db8::1"] }),
+                "does not fit ip_version IPV4",
+            ),
+            (
+                json!({ "source_ips": ["192.0.2.1"], "ip_version": "IPV6" }),
+                "does not fit",
+            ),
+            (json!({ "source_network_ids": ["any"] }), "UUID"),
+            (json!({ "source_zone_id": "any" }), "UUID"),
+            (
+                json!({ "source_ips": ["192.0.2.1"], "source_network_ids": [NET] }),
+                "cannot both be sent",
+            ),
+            (
+                json!({ "destination_ips": ["192.0.2.1"], "destination_network_ids": [NET] }),
+                "cannot both be sent",
+            ),
+            (
+                json!({
+                    "source_ips": ["192.0.2.1"],
+                    "destination_ips": ["2001:db8::1"],
+                    "ip_version": "IPV4_AND_IPV6"
+                }),
+                "no IP version in common",
+            ),
+        ];
+        for (more, words) in cases {
+            let handle = v11();
+            let result = call(&handle, "create_firewall_policy", create_with(more.clone())).await;
+            let error = result.expect_err(&more.to_string());
+            assert!(error.contains(words), "{more}: {error}");
+            assert!(handle.writes().is_empty(), "{more}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_restriction_is_sent_in_the_published_format() {
+        let protocols = [
+            ("TCP", "IPV4", Some("TCP")),
+            ("UDP", "IPV6", Some("UDP")),
+            ("ICMP", "IPV4", Some("ICMP")),
+            ("ICMP", "IPV6", Some("ICMPV6")),
+            ("TCP", "IPV4_AND_IPV6", Some("TCP")),
+            ("TCP_UDP", "IPV4", None),
+            ("TCP_UDP", "IPV6", None),
+            ("TCP_UDP", "IPV4_AND_IPV6", None),
+        ];
+        let sides = [
+            json!({ "source_ips": ["ADDRESS", "ADDRESS"], "destination_network_ids": [NET, NET] }),
+            json!({ "source_network_ids": [NET], "destination_ips": ["ADDRESS"] }),
+        ];
+        for network in ["10.2.105", "11.1.65"] {
+            for (protocol, version, name) in protocols {
+                let address = if version == "IPV6" {
+                    "2001:db8::1"
+                } else {
+                    "192.0.2.1"
+                };
+                for side in &sides {
+                    let side = side.to_string().replace("ADDRESS", address);
+                    let mut args = create_with(serde_json::from_str(&side).unwrap());
+                    args["ip_protocol"] = json!(protocol);
+                    args["ip_version"] = json!(version);
+                    if protocol != "ICMP" {
+                        args["source_ports"] = json!([443, "443", "80-81"]);
+                        args["destination_ports"] = json!(["8443"]);
+                    }
+                    // the fake gateway refuses a body that is not in the published format
+                    let handle = MockHandle::new(network);
+                    let stored = call(&handle, "create_firewall_policy", args).await.unwrap();
+                    let filter = &stored["ipProtocolScope"]["protocolFilter"];
+                    match name {
+                        Some(name) => assert_eq!(filter["protocol"]["name"], name),
+                        None => assert_eq!(filter["preset"]["name"], "TCP_UDP"),
+                    }
+                    // each side has its one address or network, once, and its ports next to it
+                    for (side, ports) in [("source", 2), ("destination", 1)] {
+                        let filter = &stored[side]["trafficFilter"];
+                        let place = &filter["ipAddressFilter"]["items"];
+                        let place = place
+                            .as_array()
+                            .or(filter["networkFilter"]["networkIds"].as_array());
+                        assert_eq!(place.map(Vec::len), Some(1), "{side}: {stored}");
+                        let expected = if protocol == "ICMP" {
+                            None
+                        } else {
+                            Some(ports)
+                        };
+                        let ports = filter["portFilter"]["items"].as_array();
+                        assert_eq!(ports.map(Vec::len), expected, "{side}: {stored}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_answer_says_what_a_policy_covers() {
+        let states = |action| {
+            format!("This {action} policy covers every connection state, so it can also stop replies to connections that the other side opened.")
+        };
+        let only = |action, version| format!("This {action} policy covers {version} only.");
+        let both = "IPV4_AND_IPV6";
+        let cases = [
+            (
+                json!({ "action_type": "BLOCK" }),
+                vec![only("BLOCK", "IPv4"), states("BLOCK")],
+            ),
+            (
+                json!({ "action_type": "REJECT", "ip_version": "IPV6" }),
+                vec![only("REJECT", "IPv6"), states("REJECT")],
+            ),
+            (
+                json!({ "action_type": "BLOCK", "ip_version": both, "destination_ips": ["192.0.2.0/24"] }),
+                vec![only("BLOCK", "IPv4"), states("BLOCK")],
+            ),
+            (
+                json!({ "action_type": "BLOCK", "ip_version": both, "source_ips": ["192.0.2.1", "2001:db8::1"] }),
+                vec![states("BLOCK")],
+            ),
+            (json!({ "action_type": "ALLOW" }), vec![]),
+        ];
+        for (more, notes) in cases {
+            let handle = v11();
+            handle.inner.lock().unwrap().policies.clear();
+            let stored = call(&handle, "create_firewall_policy", create_with(more.clone()))
+                .await
+                .unwrap();
+            let expected = if notes.is_empty() {
+                Value::Null
+            } else {
+                json!(notes)
+            };
+            assert_eq!(stored["notes"], expected, "{more}");
+        }
+        // an update can make a policy block something too
+        let args = json!({ "policy_id": "user-1", "action_type": "BLOCK" });
+        let stored = call(&v11(), "update_firewall_policy", args).await.unwrap();
+        assert_eq!(
+            stored["notes"],
+            json!([only("BLOCK", "IPv4"), states("BLOCK")])
+        );
+    }
+
+    #[tokio::test]
+    async fn own_policies_are_found_behind_many_others() {
+        let handle = v11();
+        for i in 0..450 {
+            let policy = sample_policy(&format!("a-{i}"), "Other", Some("DERIVED"));
+            let mut state = handle.inner.lock().unwrap();
+            state.policies.insert(format!("a-{i}"), policy);
+        }
+        let list = "list_firewall_policies";
+        let own = json!({ "user_defined_only": true });
+        let answer = call(&handle, list, own).await.unwrap();
+        let ids: Vec<&str> = answer["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        assert_eq!(ids, ["user-1", "vpn-1"]);
+        assert_eq!(
+            (&answer["count"], &answer["totalCount"]),
+            (&json!(2), &json!(2))
+        );
+        let second = json!({ "user_defined_only": true, "offset": 1, "limit": 1 });
+        let answer = call(&handle, list, second).await.unwrap();
+        assert_eq!(answer["data"][0]["id"], "vpn-1");
+        assert_eq!(
+            (&answer["count"], &answer["totalCount"]),
+            (&json!(1), &json!(2))
+        );
+    }
+
+    #[tokio::test]
+    async fn policies_that_are_checked_first_are_named() {
+        let handle = v11();
+        for id in ["sys-1", "vpn-1", "derived-1", "no-origin-1"] {
+            handle.put_policy(id, |p| p["enabled"] = json!(false));
+        }
+        let stored = call(&handle, "create_firewall_policy", base_create())
+            .await
+            .unwrap();
+        assert_eq!(
+            stored["notes"][0],
+            "1 enabled policies for these zones have a lower index and are checked first: ALLOW \"Allow IoT to Printer\"."
+        );
+    }
+
+    #[tokio::test]
+    async fn an_update_changes_only_what_was_asked() {
+        let handle = v11();
+        handle.put_policy("user-1", |p| {
+            p["reportFlowEnabled"] = json!(false);
+            p["connectionStateFilter"] = json!(["NEW", "INVALID"]);
+            p["ipsecFilter"] = json!("MATCH_ENCRYPTED");
+            p["schedule"] = Value::Null;
+            p["source"]["trafficFilter"] = json!({
+                "type": "NETWORK",
+                "networkFilter": { "matchOpposite": true, "networkIds": [NET] }
+            });
+        });
+        let before = handle.policy("user-1");
+        let args = json!({ "policy_id": "user-1", "description": "new text" });
+        call(&handle, "update_firewall_policy", args).await.unwrap();
+        let mut expected = before;
+        expected["description"] = json!("new text");
+        expected.as_object_mut().unwrap().remove("schedule"); // null and missing are the same
+        assert_eq!(handle.policy("user-1"), expected);
+    }
+
+    #[tokio::test]
+    async fn an_update_reports_what_is_stored() {
+        use Fault::{DoneBut, NotDone};
+        let cases: [(MockHandle, Option<&str>); 7] = [
+            (v11().faults("PUT", &[Some(DoneBut(504))]), None),
+            (
+                v11().faults("PUT", &[Some(NotDone(200))]),
+                Some("policy user-1 was not changed"),
+            ),
+            (
+                v11().faults("PUT", &[Some(NotDone(504))]),
+                Some("policy user-1 was not changed"),
+            ),
+            (
+                v11().faults("PUT", &[Some(NotDone(400))]),
+                Some("policy user-1 was not changed"),
+            ),
+            (
+                v11().faults("GET", &[None, Some(NotDone(500))]),
+                Some("not certain whether policy user-1 was changed"),
+            ),
+            (
+                v11().on_store(|p| p["connectionStateFilter"] = json!(["NEW"])),
+                Some("differs from the request: connectionStateFilter: sent nothing"),
+            ),
+            (
+                v11().on_store(|p| p["name"] = json!("Other")),
+                Some("It is active."),
+            ),
+        ];
+        for (handle, words) in cases {
+            let args = json!({ "policy_id": "user-1", "description": "new text" });
+            let result = call(&handle, "update_firewall_policy", args).await;
+            match words {
+                None => assert_eq!(result.unwrap()["description"], "new text"),
+                Some(words) => {
+                    let error = result.unwrap_err();
+                    assert!(error.contains(words), "{words}: {error}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_without_a_change_is_refused() {
+        for more in [
+            json!({}),
+            json!({ "reason": "lab" }),
+            json!({ "enabled": true, "name": "Allow IoT to Printer" }),
+            json!({ "enabled": null }),
+        ] {
+            let handle = v11();
+            let mut args = more.clone();
+            args["policy_id"] = json!("user-1");
+            let result = call(&handle, "update_firewall_policy", args).await;
+            assert!(result.unwrap_err().contains("nothing to change"), "{more}");
+            assert!(handle.writes().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn return_traffic_is_a_decision_when_a_policy_becomes_allow() {
+        let handle = v11();
+        handle.put_policy("user-1", |p| p["action"] = json!({ "type": "BLOCK" }));
+        let mut args = json!({ "policy_id": "user-1", "action_type": "ALLOW" });
+        let result = call(&handle, "update_firewall_policy", args.clone()).await;
+        assert!(result
+            .unwrap_err()
+            .contains("allow_return_traffic is required"));
+        assert!(handle.writes().is_empty());
+        args["allow_return_traffic"] = json!(false);
+        call(&handle, "update_firewall_policy", args).await.unwrap();
+        assert_eq!(
+            handle.policy("user-1")["action"],
+            json!({ "type": "ALLOW", "allowReturnTraffic": false })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delete_reports_what_is_left() {
+        use Fault::{DoneBut, NotDone};
+        let cases = [
+            (v11().faults("DELETE", &[Some(DoneBut(504))]), None),
+            (
+                v11().faults("DELETE", &[Some(NotDone(504))]),
+                Some("user-1 is still there"),
+            ),
+            (
+                v11().faults("DELETE", &[Some(NotDone(200))]),
+                Some("user-1 is still there"),
+            ),
+            (
+                v11().faults("GET", &[None, Some(NotDone(500))]),
+                Some("not certain whether policy user-1 was deleted"),
+            ),
+        ];
+        for (handle, words) in cases {
+            let result = call(
+                &handle,
+                "delete_firewall_policy",
+                json!({ "policy_id": "user-1" }),
+            );
+            match (result.await, words) {
+                (Ok(answer), None) => assert_eq!(answer["deleted"], true),
+                (Err(error), Some(words)) => assert!(error.contains(words), "{error}"),
+                (result, _) => panic!("{words:?}, got {result:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn every_write_leaves_an_audit_line_with_the_id_also_when_the_call_is_cut_off() {
+        let handle = v11()
+            .faults("POST", &[Some(Fault::Slow(200)), None])
+            .on_store(|p| {
+                if p["name"] == "Differs" {
+                    p["connectionStateFilter"] = json!(["NEW"]);
+                }
+            });
+        let (base, _) = spawn_mock_with_handle(handle.clone()).await;
+        let path = test_audit_path("firewall-lines");
+        let audit = AuditLogger::with_file(SERVICE_NAME, path.clone());
+        let client = UniFiClient::new_for_test_with_audit(base, "example-unifi-key", audit);
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, Arc::new(client));
+        let create = reg.get("create_firewall_policy").unwrap();
+        // the server gives up on the call, the work goes on
+        let cut = tokio::time::timeout(Duration::from_millis(50), create.call(base_create()));
+        assert!(cut.await.is_err());
+        // the next write waits for the first one
+        let result = create.call(create_with(json!({ "name": "Differs" }))).await;
+        assert!(result.is_err());
+        let update = reg.get("update_firewall_policy").unwrap();
+        update
+            .call(json!({ "policy_id": "user-1", "enabled": false, "reason": "lab" }))
+            .await
+            .unwrap();
+        let events = read_audit_events(&path);
+        let lines: Vec<(&str, &str)> = events
+            .iter()
+            .map(|e| (e["tool"].as_str().unwrap(), e["outcome"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("create_firewall_policy", "ok"),
+                ("create_firewall_policy", "error"),
+                ("update_firewall_policy", "ok")
+            ]
+        );
+        assert_eq!(events[0]["details"]["policy_id"], "pol-created-1");
+        assert_eq!(events[1]["details"]["policy_id"], "pol-created-2");
+        assert_eq!(events[2]["target"], "user-1");
+        assert_eq!(
+            events[2]["details"]["changed"],
+            json!({ "enabled": { "from": true, "to": false } })
+        );
+        assert_eq!(handle.policy("pol-created-1")["enabled"], true);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn two_updates_at_the_same_time_keep_both_changes() {
+        let handle = v11().faults("PUT", &[Some(Fault::Slow(100))]);
+        let (base, _) = spawn_mock_with_handle(handle.clone()).await;
+        let reg = registry_for(base);
+        let update = reg.get("update_firewall_policy").unwrap();
+        let (a, b) = tokio::join!(
+            update.call(json!({ "policy_id": "user-1", "name": "New name" })),
+            update.call(json!({ "policy_id": "user-1", "description": "new text" })),
+        );
+        assert!(a.is_ok() && b.is_ok());
+        let stored = handle.policy("user-1");
+        assert_eq!(stored["name"], "New name");
+        assert_eq!(stored["description"], "new text");
+    }
+
+    #[test]
+    fn firewall_writes_are_labelled_as_destructive() {
+        let reg = registry_for("http://192.0.2.1".to_string());
+        for action in ["create", "update", "delete"] {
+            let tool = reg.get(&format!("{action}_firewall_policy")).unwrap();
+            assert!(tool.definition().annotations.destructive_hint, "{action}");
         }
     }
 }

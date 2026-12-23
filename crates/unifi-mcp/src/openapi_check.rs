@@ -1,28 +1,31 @@
-//! Test-only OpenAPI checker for the stored UniFi Network Integration API file.
+//! Test-only: checks requests against the published format of the UniFi Network Integration API.
+//! The extracts come from `openapi/extract.py`.
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use serde_json::Value;
 
-const OPENAPI_JSON: &str = include_str!("../openapi/unifi-network-10.2.105.openapi.json");
-const OPENAPI_VERSION: &str = "10.2.105";
-
-fn spec() -> &'static Value {
-    static SPEC: OnceLock<Value> = OnceLock::new();
-    SPEC.get_or_init(|| {
-        let value: Value = serde_json::from_str(OPENAPI_JSON).expect("stored UniFi OpenAPI file");
-        let version = value
-            .pointer("/info/version")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        assert_eq!(
-            version, OPENAPI_VERSION,
-            "stored OpenAPI version must match VERSION"
-        );
-        value
-    })
-}
+/// A schema that uses anything else is an error, so that no rule is skipped without a word.
+const KNOWN: [&str; 18] = [
+    "$ref",
+    "allOf",
+    "default",
+    "discriminator",
+    "enum",
+    "format",
+    "items",
+    "maxItems",
+    "maxLength",
+    "maximum",
+    "minItems",
+    "minLength",
+    "minimum",
+    "properties",
+    "required",
+    "title",
+    "type",
+    "uniqueItems",
+];
 
 #[derive(Debug, Clone)]
 pub struct RecordedRequest {
@@ -32,311 +35,360 @@ pub struct RecordedRequest {
     pub body: Option<Value>,
 }
 
-pub fn validate_recorded_request(req: &RecordedRequest) -> Result<(), String> {
-    let spec = spec();
-    let integration_path = strip_integration_prefix(&req.path)?;
-    let (template, path_item) = find_path_item(spec, &integration_path)?;
-    let method = req.method.to_ascii_lowercase();
-    let operation = path_item
-        .get(&method)
-        .ok_or_else(|| format!("OpenAPI path {template} has no {method} operation"))?;
-    validate_query(operation, &req.query)?;
-    if matches!(method.as_str(), "post" | "put" | "patch") {
-        let body = req
-            .body
-            .as_ref()
-            .ok_or_else(|| format!("{method} {template} requires a JSON body"))?;
-        let schema = operation
-            .pointer("/requestBody/content/application~1json/schema")
-            .ok_or_else(|| format!("{method} {template} has no JSON request schema"))?;
-        validate_schema(spec, schema, body, "$")?;
-    } else if req.body.is_some() {
-        return Err(format!("{method} {template} must not send a body"));
+/// The published format for the version that the fake gateway plays.
+fn published(version: &str) -> &'static Value {
+    static FORMATS: OnceLock<[Value; 2]> = OnceLock::new();
+    let [v10, v11] = FORMATS.get_or_init(|| {
+        [
+            include_str!("../openapi/network-10.2.105.json"),
+            include_str!("../openapi/network-11.1.65.json"),
+        ]
+        .map(|text| serde_json::from_str(text).expect("extract of the published file"))
+    });
+    if version.starts_with("10.") {
+        v10
+    } else {
+        v11
     }
-    Ok(())
 }
 
-fn strip_integration_prefix(path: &str) -> Result<String, String> {
-    const PREFIX: &str = "/proxy/network/integration";
-    path.strip_prefix(PREFIX)
-        .map(|rest| {
-            if rest.is_empty() {
-                "/".to_string()
-            } else {
-                rest.to_string()
-            }
-        })
-        .ok_or_else(|| format!("path {path} is not a UniFi Integration API path"))
-}
-
-fn find_path_item<'a>(spec: &'a Value, path: &str) -> Result<(String, &'a Value), String> {
-    let paths = spec
-        .get("paths")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "OpenAPI file has no paths".to_string())?;
-    if let Some(item) = paths.get(path) {
-        return Ok((path.to_string(), item));
-    }
-    for (template, item) in paths {
-        if path_matches(template, path) {
-            return Ok((template.clone(), item));
-        }
-    }
-    Err(format!("path {path} is not in the stored OpenAPI file"))
-}
-
-fn path_matches(template: &str, path: &str) -> bool {
-    let t: Vec<&str> = template.split('/').collect();
-    let p: Vec<&str> = path.split('/').collect();
-    if t.len() != p.len() {
-        return false;
-    }
-    t.iter()
-        .zip(p.iter())
-        .all(|(ts, ps)| (ts.starts_with('{') && ts.ends_with('}') && !ps.is_empty()) || ts == ps)
-}
-
-fn validate_query(operation: &Value, query: &[(String, String)]) -> Result<(), String> {
-    let params = operation
-        .get("parameters")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut allowed: HashMap<String, Value> = HashMap::new();
-    for param in params {
-        let resolved = resolve_param(spec(), &param)?;
-        if resolved.get("in").and_then(Value::as_str) == Some("query") {
-            if let Some(name) = resolved.get("name").and_then(Value::as_str) {
-                allowed.insert(name.to_string(), resolved);
-            }
-        }
-    }
-    for (name, value) in query {
-        let Some(param) = allowed.get(name) else {
-            return Err(format!("query parameter {name} is not in the OpenAPI file"));
+pub fn check_request(version: &str, req: &RecordedRequest) -> Result<(), String> {
+    let format = published(version);
+    let called = format!(
+        "{} {}",
+        req.method,
+        req.path
+            .strip_prefix("/proxy/network/integration")
+            .ok_or_else(|| format!("{} is not a path of the Integration API", req.path))?
+    );
+    let call = format["paths"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(template, _)| fits(template, &called))
+        .min_by_key(|(template, _)| template.matches('{').count())
+        .map(|(_, call)| call)
+        .ok_or_else(|| format!("{called} is not a published call"))?;
+    for (name, text) in &req.query {
+        let schema = call["query"]
+            .get(name)
+            .ok_or_else(|| format!("query.{name} is not published"))?;
+        let value = match schema["type"].as_str() {
+            Some("integer" | "boolean") => serde_json::from_str(text).unwrap_or(Value::Null),
+            _ => Value::from(text.as_str()),
         };
-        if let Some(schema) = param.get("schema") {
-            let parsed = parse_query_value(schema, value)?;
-            validate_schema(spec(), schema, &parsed, &format!("query.{name}"))?;
+        check(format, schema, &value, &format!("query.{name}"))?;
+    }
+    match (&call["body"], &req.body) {
+        (Value::Null, None) => Ok(()),
+        (Value::Null, Some(_)) => Err(format!("{called} takes no body")),
+        (_, None) => Err(format!("{called} needs a body")),
+        (schema, Some(body)) => check(format, schema, body, "body"),
+    }
+}
+
+fn fits(template: &str, called: &str) -> bool {
+    let (t, c) = (template.split('/'), called.split('/'));
+    t.clone().count() == c.clone().count()
+        && t.zip(c)
+            .all(|(t, c)| t == c || (t.starts_with('{') && !c.is_empty()))
+}
+
+fn check(format: &Value, schema: &Value, value: &Value, at: &str) -> Result<(), String> {
+    let mut parts = Vec::new();
+    collect(format, schema, value, at, &mut parts)?;
+    for part in &parts {
+        check_limits(format, part, value, at)?;
+    }
+    let Some(fields) = value.as_object() else {
+        return Ok(());
+    };
+    for name in parts
+        .iter()
+        .filter_map(|p| p["required"].as_array())
+        .flatten()
+    {
+        let name = name.as_str().unwrap_or("");
+        if !fields.contains_key(name) {
+            return Err(format!("{at}.{name} is missing"));
+        }
+    }
+    for (name, child) in fields {
+        // The discriminator has checked its own field. For protocol names its keys are in upper case,
+        // the enum next to them is in lower case. Gateways use the keys.
+        if parts
+            .iter()
+            .any(|p| p["discriminator"]["propertyName"] == name.as_str())
+        {
+            continue;
+        }
+        let at = format!("{at}.{name}");
+        let mut schemas = parts
+            .iter()
+            .filter_map(|p| p["properties"].get(name))
+            .peekable();
+        if schemas.peek().is_none() {
+            return Err(format!("{at} is not published"));
+        }
+        for schema in schemas {
+            check(format, schema, child, &at)?;
         }
     }
     Ok(())
 }
 
-fn resolve_param(spec: &Value, param: &Value) -> Result<Value, String> {
-    if let Some(r) = param.get("$ref").and_then(Value::as_str) {
-        resolve_ref(spec, r)
-    } else {
-        Ok(param.clone())
+/// Everything that applies to `value`: the schema, what it refers to, its `allOf` parts, and the
+/// variant that its discriminator names.
+fn collect<'a>(
+    format: &'a Value,
+    schema: &'a Value,
+    value: &Value,
+    at: &str,
+    parts: &mut Vec<&'a Value>,
+) -> Result<(), String> {
+    if parts.iter().any(|p| std::ptr::eq(*p, schema)) {
+        return Ok(()); // a variant refers back to its base
     }
-}
-
-fn parse_query_value(schema: &Value, raw: &str) -> Result<Value, String> {
-    let schema = resolve_schema(spec(), schema)?;
-    match schema.get("type").and_then(Value::as_str) {
-        Some("integer") => raw
-            .parse::<i64>()
-            .map(Value::from)
-            .map_err(|_| format!("query value {raw} is not an integer")),
-        Some("number") => raw
-            .parse::<f64>()
-            .map(json_number)
-            .map_err(|_| format!("query value {raw} is not a number")),
-        Some("boolean") => match raw {
-            "true" => Ok(Value::Bool(true)),
-            "false" => Ok(Value::Bool(false)),
-            _ => Err(format!("query value {raw} is not a boolean")),
-        },
-        _ => Ok(Value::String(raw.to_string())),
-    }
-}
-
-fn json_number(n: f64) -> Value {
-    serde_json::Number::from_f64(n)
-        .map(Value::Number)
-        .unwrap_or(Value::Null)
-}
-
-fn resolve_ref(spec: &Value, reference: &str) -> Result<Value, String> {
-    let pointer = reference
-        .strip_prefix('#')
-        .ok_or_else(|| format!("unsupported $ref {reference}"))?;
-    spec.pointer(pointer)
-        .cloned()
-        .ok_or_else(|| format!("unresolved $ref {reference}"))
-}
-
-fn resolve_schema(spec: &Value, schema: &Value) -> Result<Value, String> {
-    if let Some(r) = schema.get("$ref").and_then(Value::as_str) {
-        resolve_schema(spec, &resolve_ref(spec, r)?)
-    } else {
-        Ok(schema.clone())
-    }
-}
-
-fn validate_schema(spec: &Value, schema: &Value, value: &Value, path: &str) -> Result<(), String> {
-    let schema = resolve_schema(spec, schema)?;
-    if let Some(all_of) = schema.get("allOf").and_then(Value::as_array) {
-        for sub in all_of {
-            validate_schema(spec, sub, value, path)?;
+    for keyword in schema.as_object().into_iter().flatten().map(|(k, _)| k) {
+        if !KNOWN.contains(&keyword.as_str()) {
+            return Err(format!("{at}: this checker does not know {keyword}"));
         }
     }
-    if let Some(one_of) = schema.get("oneOf").and_then(Value::as_array) {
-        let mut ok = false;
-        for sub in one_of {
-            if validate_schema(spec, sub, value, path).is_ok() {
-                ok = true;
-                break;
-            }
-        }
-        if !ok {
-            return Err(format!("{path} matches none of the oneOf schemas"));
-        }
+    parts.push(schema);
+    let mut named = |reference: &str| {
+        let name = reference.rsplit('/').next().unwrap_or("");
+        let schema = format["schemas"]
+            .get(name)
+            .ok_or_else(|| format!("{at}: {reference} is not in the extract"))?;
+        collect(format, schema, value, at, parts)
+    };
+    if let Some(reference) = schema["$ref"].as_str() {
+        named(reference)?;
     }
-    if let Some(any_of) = schema.get("anyOf").and_then(Value::as_array) {
-        let mut ok = false;
-        for sub in any_of {
-            if validate_schema(spec, sub, value, path).is_ok() {
-                ok = true;
-                break;
-            }
-        }
-        if !ok {
-            return Err(format!("{path} matches none of the anyOf schemas"));
-        }
+    if let Some(discriminator) = schema.get("discriminator") {
+        let field = discriminator["propertyName"].as_str().unwrap_or("");
+        let tag = value.get(field).and_then(Value::as_str);
+        let tag = tag.ok_or_else(|| format!("{at}.{field} is missing"))?;
+        let variant = discriminator["mapping"].get(tag).and_then(Value::as_str);
+        named(variant.ok_or_else(|| format!("{at}.{field}: {tag} is not published"))?)?;
     }
-    if let Some(disc) = schema.get("discriminator") {
-        let prop = disc
-            .get("propertyName")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("{path} discriminator has no propertyName"))?;
-        let tag = value
-            .get(prop)
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("{path} is missing discriminator {prop}"))?;
-        if let Some(mapping) = disc.get("mapping").and_then(Value::as_object) {
-            let mapped = mapping
-                .get(tag)
-                .or_else(|| mapping.get(&tag.to_ascii_uppercase()))
-                .ok_or_else(|| {
-                    format!("{path} discriminator {prop} value {tag} is not in the OpenAPI mapping")
-                })?;
-            validate_schema(spec, mapped, value, path)?;
-            return Ok(());
-        }
-    }
-    if let Some(expected) = schema.get("type") {
-        check_type(expected, value, path)?;
-    }
-    if let Some(en) = schema.get("enum").and_then(Value::as_array) {
-        if !en.iter().any(|item| item == value) {
-            return Err(format!("{path} value {value} is not in the OpenAPI enum"));
-        }
-    }
-    if let Some(min) = schema.get("minLength").and_then(Value::as_u64) {
-        if let Some(s) = value.as_str() {
-            if (s.len() as u64) < min {
-                return Err(format!("{path} is shorter than minLength {min}"));
-            }
-        }
-    }
-    if let Some(max) = schema.get("maxLength").and_then(Value::as_u64) {
-        if let Some(s) = value.as_str() {
-            if (s.len() as u64) > max {
-                return Err(format!("{path} is longer than maxLength {max}"));
-            }
-        }
-    }
-    if let Some(min) = schema.get("minimum").and_then(Value::as_f64) {
-        if let Some(n) = value.as_f64() {
-            if n < min {
-                return Err(format!("{path} is below minimum {min}"));
-            }
-        }
-    }
-    if let Some(max) = schema.get("maximum").and_then(Value::as_f64) {
-        if let Some(n) = value.as_f64() {
-            if n > max {
-                return Err(format!("{path} is above maximum {max}"));
-            }
-        }
-    }
-    if let Some(obj) = value.as_object() {
-        if let Some(required) = schema.get("required").and_then(Value::as_array) {
-            for key in required {
-                let Some(name) = key.as_str() else { continue };
-                if !obj.contains_key(name) {
-                    return Err(format!("{path} is missing required field {name}"));
-                }
-            }
-        }
-        if let Some(props) = schema.get("properties").and_then(Value::as_object) {
-            for (key, child) in obj {
-                if let Some(child_schema) = props.get(key) {
-                    validate_schema(spec, child_schema, child, &format!("{path}.{key}"))?;
-                } else if schema.get("additionalProperties") != Some(&Value::Bool(true)) {
-                    return Err(format!("{path} has unknown field {key}"));
-                }
-            }
-        }
-    }
-    if let Some(arr) = value.as_array() {
-        if let Some(min) = schema.get("minItems").and_then(Value::as_u64) {
-            if (arr.len() as u64) < min {
-                return Err(format!("{path} has fewer than minItems {min}"));
-            }
-        }
-        if let Some(max) = schema.get("maxItems").and_then(Value::as_u64) {
-            if (arr.len() as u64) > max {
-                return Err(format!("{path} has more than maxItems {max}"));
-            }
-        }
-        if let Some(items) = schema.get("items") {
-            for (i, item) in arr.iter().enumerate() {
-                validate_schema(spec, items, item, &format!("{path}[{i}]"))?;
-            }
-        }
+    for part in schema["allOf"].as_array().into_iter().flatten() {
+        collect(format, part, value, at, parts)?;
     }
     Ok(())
 }
 
-fn check_type(expected: &Value, value: &Value, path: &str) -> Result<(), String> {
-    let types: Vec<&str> = match expected {
-        Value::String(s) => vec![s.as_str()],
-        Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
-        _ => return Ok(()),
+fn check_limits(format: &Value, part: &Value, value: &Value, at: &str) -> Result<(), String> {
+    let kind = part["type"].as_str().unwrap_or("");
+    let fits = match kind {
+        "" => true,
+        "array" => value.is_array(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "object" => value.is_object(),
+        "string" => value.is_string(),
+        _ => false,
     };
-    let actual = match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    };
-    if types.contains(&actual) || (actual == "integer" && types.contains(&"number")) {
-        Ok(())
-    } else {
-        Err(format!("{path} expected {expected}, got {actual}"))
+    if !fits {
+        return Err(format!("{at} is not of type {kind}"));
     }
+    if let Some(allowed) = part["enum"].as_array() {
+        if !allowed.contains(value) {
+            return Err(format!("{at}: {value} is not published"));
+        }
+    }
+    let size = match value {
+        Value::Array(items) => Some((items.len() as f64, "minItems", "maxItems")),
+        Value::String(text) => Some((text.chars().count() as f64, "minLength", "maxLength")),
+        Value::Number(number) => number.as_f64().map(|n| (n, "minimum", "maximum")),
+        _ => None,
+    };
+    if let Some((size, min, max)) = size {
+        if part[min].as_f64().is_some_and(|min| size < min)
+            || part[max].as_f64().is_some_and(|max| size > max)
+        {
+            return Err(format!("{at} is outside {min} and {max}"));
+        }
+    }
+    if part["format"] == "uuid" {
+        let groups: Vec<usize> = value
+            .as_str()
+            .unwrap_or("")
+            .split('-')
+            .map(str::len)
+            .collect();
+        if groups != [8, 4, 4, 4, 12] {
+            return Err(format!("{at} is not a UUID"));
+        }
+    }
+    for (i, item) in value.as_array().into_iter().flatten().enumerate() {
+        if part["uniqueItems"] == true && value.as_array().is_some_and(|a| a[..i].contains(item)) {
+            return Err(format!("{at} has {item} twice"));
+        }
+        if let Some(items) = part.get("items") {
+            check(format, items, item, &format!("{at}[{i}]"))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn parse_query(query: Option<&str>) -> Vec<(String, String)> {
-    let Some(raw) = query.filter(|q| !q.is_empty()) else {
-        return Vec::new();
+    let decode = |text: &str| {
+        urlencoding::decode(text).map_or_else(|_| text.to_string(), |decoded| decoded.into_owned())
     };
-    raw.split('&')
+    query
+        .unwrap_or("")
+        .split('&')
         .filter(|part| !part.is_empty())
-        .map(|part| {
-            let (k, v) = part.split_once('=').unwrap_or((part, ""));
-            (urlencoding_decode(k), urlencoding_decode(v))
-        })
+        .map(|part| part.split_once('=').unwrap_or((part, "")))
+        .map(|(name, value)| (decode(name), decode(value)))
         .collect()
 }
 
-fn urlencoding_decode(value: &str) -> String {
-    urlencoding::decode(value)
-        .map(|s| s.into_owned())
-        .unwrap_or_else(|_| value.to_string())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const ID: &str = "11111111-1111-4111-8111-111111111111";
+
+    fn body() -> Value {
+        json!({
+            "name": "Rule", "enabled": false, "loggingEnabled": true,
+            "action": { "type": "ALLOW", "allowReturnTraffic": true },
+            "source": { "zoneId": ID, "trafficFilter": {
+                "type": "IP_ADDRESS",
+                "ipAddressFilter": { "type": "IP_ADDRESSES", "matchOpposite": false,
+                    "items": [{ "type": "SUBNET", "value": "192.0.2.0/24" }] },
+                "portFilter": { "type": "PORTS", "matchOpposite": false,
+                    "items": [{ "type": "PORT_NUMBER_RANGE", "start": 80, "stop": 81 }] }
+            } },
+            "destination": { "zoneId": ID, "trafficFilter": {
+                "type": "NETWORK",
+                "networkFilter": { "matchOpposite": false, "networkIds": [ID] }
+            } },
+            "ipProtocolScope": { "ipVersion": "IPV4", "protocolFilter": {
+                "type": "NAMED_PROTOCOL", "matchOpposite": false, "protocol": { "name": "TCP" }
+            } }
+        })
+    }
+
+    fn post(version: &str, body: Value) -> Result<(), String> {
+        check_request(
+            version,
+            &RecordedRequest {
+                method: "POST".to_string(),
+                path: format!("/proxy/network/integration/v1/sites/{ID}/firewall/policies"),
+                query: Vec::new(),
+                body: Some(body),
+            },
+        )
+    }
+
+    /// One broken body per level of the format. Each must be refused at the place that is broken.
+    #[test]
+    fn broken_bodies_are_refused_on_every_level() {
+        let items = "/source/trafficFilter/ipAddressFilter/items";
+        let ports = "/source/trafficFilter/portFilter/items";
+        let protocol = "/ipProtocolScope/protocolFilter";
+        let cases = [
+            ("/name", json!(""), "body.name"),
+            ("/enabled", json!("yes"), "body.enabled"),
+            (
+                "/action",
+                json!({ "type": "ALLOW" }),
+                "allowReturnTraffic is missing",
+            ),
+            ("/action/type", json!("DROP"), "body.action.type: DROP"),
+            (
+                "/action",
+                json!({ "type": "BLOCK", "allowReturnTraffic": true }),
+                "allowReturnTraffic is not published",
+            ),
+            (
+                "/source/zoneId",
+                json!("zone-a"),
+                "body.source.zoneId is not a UUID",
+            ),
+            (
+                "/destination",
+                json!({ "zoneId": ID, "portFilter": {} }),
+                "body.destination.portFilter",
+            ),
+            (
+                "/source/trafficFilter",
+                json!({ "type": "PORT" }),
+                "portFilter is missing",
+            ),
+            (
+                "/source/trafficFilter",
+                json!({ "type": "IP_ADDRESS" }),
+                "ipAddressFilter is missing",
+            ),
+            (
+                "/source/trafficFilter/ipAddressFilter/type",
+                json!("SPECIFIC"),
+                "SPECIFIC",
+            ),
+            (items, json!([]), "outside minItems"),
+            (
+                items,
+                json!([{ "type": "SUBNET", "value": "a" }, { "type": "SUBNET", "value": "a" }]),
+                "twice",
+            ),
+            (
+                items,
+                json!([{ "type": "SUBNET" }]),
+                "items[0].value is missing",
+            ),
+            (items, json!(["192.0.2.1"]), "items[0].type is missing"),
+            (
+                ports,
+                json!([{ "type": "PORT_NUMBER", "value": 65536 }]),
+                "outside minimum",
+            ),
+            (
+                ports,
+                json!([{ "type": "PORT_NUMBER", "value": "443" }]),
+                "not of type integer",
+            ),
+            (
+                "/destination/trafficFilter/networkFilter/networkIds",
+                json!(["any"]),
+                "networkIds[0] is not a UUID",
+            ),
+            (
+                protocol,
+                json!({ "type": "TCP" }),
+                "protocolFilter.type: TCP",
+            ),
+            (
+                "/ipProtocolScope/protocolFilter/protocol/name",
+                json!("tcp"),
+                "protocol.name: tcp",
+            ),
+            ("/ipProtocolScope/ipVersion", json!("IPV5"), "IPV5"),
+        ];
+        for version in ["10.2.105", "11.1.65"] {
+            assert_eq!(post(version, body()), Ok(()));
+            for (place, broken, expected) in &cases {
+                let mut body = body();
+                *body.pointer_mut(place).unwrap() = broken.clone();
+                let error = post(version, body).expect_err(place);
+                assert!(error.contains(expected), "{place}: {error}");
+            }
+        }
+        let mut icmp6 = body();
+        icmp6["ipProtocolScope"]["protocolFilter"]["protocol"]["name"] = json!("ICMPV6");
+        assert!(post("10.2.105", icmp6).unwrap_err().contains("ICMPV6"));
+    }
+
+    #[test]
+    fn the_two_versions_differ_where_they_were_published_differently() {
+        let mut body = body();
+        body["reportFlowEnabled"] = json!(false);
+        assert!(post("10.2.105", body.clone()).is_err());
+        assert_eq!(post("11.1.65", body), Ok(()));
+    }
 }
