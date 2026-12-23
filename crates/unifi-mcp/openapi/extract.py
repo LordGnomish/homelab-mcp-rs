@@ -53,8 +53,10 @@ def extract(version, published):
                 continue
             call = item[method]
             body = call.get("requestBody", {}).get("content", {}).get("application/json", {}).get("schema")
-            query = {p["name"]: facts(p["schema"]) for p in call.get("parameters", []) if p["in"] == "query"}
-            paths[f"{method.upper()} {path}"] = {"body": facts(body), "query": query}
+            asked = [p for p in call.get("parameters", []) if p["in"] == "query"]
+            query = {p["name"]: facts(p["schema"]) for p in asked}
+            required = sorted(p["name"] for p in asked if p.get("required"))
+            paths[f"{method.upper()} {path}"] = {"body": facts(body), "query": query, "required": required}
             todo += references([facts(body), query])
     while todo:
         name = todo.pop().rsplit("/", 1)[-1]

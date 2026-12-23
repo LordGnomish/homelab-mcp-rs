@@ -69,6 +69,11 @@ pub fn check_request(version: &str, req: &RecordedRequest) -> Result<(), String>
         .min_by_key(|(template, _)| template.matches('{').count())
         .map(|(_, call)| call)
         .ok_or_else(|| format!("{called} is not a published call"))?;
+    for name in call["required"].as_array().into_iter().flatten() {
+        if !req.query.iter().any(|(sent, _)| name == sent.as_str()) {
+            return Err(format!("query.{name} is missing"));
+        }
+    }
     for (name, text) in &req.query {
         let schema = call["query"]
             .get(name)
@@ -211,15 +216,20 @@ fn check_limits(format: &Value, part: &Value, value: &Value, at: &str) -> Result
             return Err(format!("{at} is outside {min} and {max}"));
         }
     }
-    if part["format"] == "uuid" {
-        let groups: Vec<usize> = value
-            .as_str()
-            .unwrap_or("")
-            .split('-')
-            .map(str::len)
-            .collect();
-        if groups != [8, 4, 4, 4, 12] {
-            return Err(format!("{at} is not a UUID"));
+    let parts_of_text = |mark: char| -> Vec<usize> {
+        let text = value.as_str().unwrap_or("");
+        text.split(mark).map(str::len).collect()
+    };
+    match part["format"].as_str() {
+        None | Some("int32" | "int64" | "double") => {}
+        Some("uuid") if parts_of_text('-') == [8, 4, 4, 4, 12] => {}
+        Some("date") if parts_of_text('-') == [4, 2, 2] => {}
+        Some("uuid") => return Err(format!("{at} is not a UUID")),
+        Some("date") => return Err(format!("{at} is not a date")),
+        Some(other) => {
+            return Err(format!(
+                "{at}: this checker does not know the format {other}"
+            ))
         }
     }
     for (i, item) in value.as_array().into_iter().flatten().enumerate() {

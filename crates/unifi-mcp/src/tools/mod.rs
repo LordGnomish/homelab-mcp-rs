@@ -3,6 +3,8 @@ mod write;
 
 use std::sync::Arc;
 
+pub use write::finish_writes;
+
 use mcp_core::args::{opt_i64, opt_str};
 use mcp_core::error::McpError;
 use mcp_core::protocol::ToolRegistry;

@@ -219,15 +219,25 @@ impl UniFiClient {
     }
 }
 
-async fn send_json(req: reqwest::RequestBuilder) -> Result<Value, McpError> {
-    let resp = req.send().await.map_err(|e| McpError::Upstream {
+/// What to say when no complete answer came. The address of the gateway stays out of it.
+fn no_answer(e: reqwest::Error) -> McpError {
+    let message = if e.is_timeout() {
+        "the gateway did not answer in time".to_string()
+    } else {
+        format!("no complete answer from the gateway: {}", e.without_url())
+    };
+    McpError::Upstream {
         status: 502,
-        message: format!("UniFi transport error: {e}"),
-    })?;
+        message,
+    }
+}
+
+async fn send_json(req: reqwest::RequestBuilder) -> Result<Value, McpError> {
+    let resp = req.send().await.map_err(no_answer)?;
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let body = resp.text().await;
     if !status.is_success() {
-        let excerpt: String = text.chars().take(240).collect();
+        let excerpt: String = body.unwrap_or_default().chars().take(240).collect();
         return Err(McpError::Upstream {
             status: status.as_u16(),
             message: if excerpt.is_empty() {
@@ -237,6 +247,7 @@ async fn send_json(req: reqwest::RequestBuilder) -> Result<Value, McpError> {
             },
         });
     }
+    let text = body.map_err(no_answer)?;
     if text.trim().is_empty() {
         return Ok(serde_json::json!({ "ok": true }));
     }

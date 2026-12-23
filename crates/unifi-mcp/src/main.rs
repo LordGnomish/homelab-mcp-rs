@@ -27,6 +27,7 @@ async fn main() {
         },
     )
     .await;
+    tools::finish_writes().await;
 }
 
 #[cfg(test)]
@@ -1328,7 +1329,7 @@ mod tests {
             // the gateway says yes and does nothing
             (
                 v11().faults("POST", &[Some(NotDone(200))]),
-                Err("nothing was stored: the gateway answered without an error"),
+                Err("nothing was stored so far: the gateway answered without an error"),
                 None,
             ),
             (
@@ -1343,8 +1344,8 @@ mod tests {
                         p["connectionStateFilter"] = json!(["NEW"]);
                     }
                 }),
-                Err("connectionStateFilter: sent nothing, stored [\"NEW\"]. It is active."),
-                Some(json!(true)),
+                Err("connectionStateFilter: sent nothing, stored [\"NEW\"]. It was switched off again."),
+                Some(json!(false)),
             ),
         ];
         for (handle, expected, enabled) in cases {
@@ -1816,5 +1817,213 @@ mod tests {
             let tool = reg.get(&format!("{action}_firewall_policy")).unwrap();
             assert!(tool.definition().annotations.destructive_hint, "{action}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_no_policy_is_not_a_read_back() {
+        let cases = [
+            (
+                "create_firewall_policy",
+                base_create(),
+                "could not be read back",
+            ),
+            (
+                "update_firewall_policy",
+                json!({ "policy_id": "user-1", "enabled": false }),
+                "not certain",
+            ),
+            (
+                "delete_firewall_policy",
+                json!({ "policy_id": "user-1" }),
+                "not certain",
+            ),
+        ];
+        for (tool, args, words) in cases {
+            // the read-back is an empty 200
+            let handle = v11().faults("GET", &[None, Some(Fault::NotDone(200))]);
+            let error = call(&handle, tool, args).await.unwrap_err();
+            assert!(
+                error.contains(words) && !error.contains("It is active"),
+                "{tool}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_whose_caller_is_gone_is_never_started() {
+        let handle = v11().faults("POST", &[Some(Fault::Slow(300))]);
+        let (base, _) = spawn_mock_with_handle(handle.clone()).await;
+        let reg = registry_for(base);
+        let create = reg.get("create_firewall_policy").unwrap();
+        let update = reg.get("update_firewall_policy").unwrap();
+        let gone = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let call = update.call(json!({ "policy_id": "user-1", "enabled": false }));
+            assert!(tokio::time::timeout(Duration::from_millis(50), call)
+                .await
+                .is_err());
+        };
+        let (created, ()) = tokio::join!(create.call(base_create()), gone);
+        created.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(handle.policy("user-1")["enabled"], true);
+    }
+
+    #[tokio::test]
+    async fn only_a_refusal_is_final() {
+        use Fault::NotDone;
+        let id = json!({ "policy_id": "user-1" });
+        for (code, refused) in [
+            (400, true),
+            (429, true),
+            (200, false),
+            (408, false),
+            (504, false),
+        ] {
+            for (method, tool, args) in [
+                ("POST", "create_firewall_policy", base_create()),
+                ("PUT", "create_firewall_policy", base_create()),
+                (
+                    "PUT",
+                    "update_firewall_policy",
+                    json!({ "policy_id": "user-1", "enabled": false }),
+                ),
+                ("DELETE", "delete_firewall_policy", id.clone()),
+            ] {
+                let handle = v11().faults(method, &[Some(NotDone(code))]);
+                let error = call(&handle, tool, args).await.unwrap_err();
+                assert_eq!(
+                    error.contains("can still arrive"),
+                    !refused,
+                    "{tool} {code}: {error}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_create_says_whether_the_policy_is_on() {
+        let handle = v11().faults("GET", &[None, Some(Fault::NotDone(500))]);
+        call(&handle, "create_firewall_policy", base_create())
+            .await
+            .unwrap_err();
+        let error = call(&handle, "create_firewall_policy", base_create())
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("enabled: sent true, stored false"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_field_inside_an_item_counts_too() {
+        let handle = v11().on_store(|p| {
+            p["destination"]["trafficFilter"]["ipAddressFilter"]["items"][0]["somethingNew"] =
+                json!(1);
+        });
+        let args = create_with(json!({ "destination_ips": ["192.0.2.7"] }));
+        assert!(call(&handle, "create_firewall_policy", args).await.is_err());
+        assert_eq!(handle.policy("pol-created-1")["enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn a_page_that_is_empty_too_early_is_no_end() {
+        let app = Router::new().fallback(any(|uri: Uri| async move {
+            let row = |i| sample_policy(&format!("a-{i}"), "Other", Some("USER_DEFINED"));
+            let first = uri.query().unwrap_or("").contains("offset=0");
+            let data: Vec<Value> = (0..200).filter(|_| first).map(row).collect();
+            Json(json!({ "data": data, "totalCount": 201 }))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let list = registry_for(base).get("list_firewall_policies").unwrap();
+        let answer = list.call(json!({ "user_defined_only": true })).await;
+        assert!(answer.unwrap_err().to_string().contains("incomplete"));
+    }
+
+    #[tokio::test]
+    async fn a_404_after_a_failed_delete_is_checked_in_the_list() {
+        use Fault::NotDone;
+        let handle = v11()
+            .faults("DELETE", &[Some(NotDone(404))])
+            .faults("GET", &[None, Some(NotDone(404))]);
+        let result = call(
+            &handle,
+            "delete_firewall_policy",
+            json!({ "policy_id": "user-1" }),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "{result:?}, but the policy is still there: {}",
+            handle.policy("user-1")["name"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_policy_that_differs_once_it_is_on_is_switched_off_again() {
+        let handle = v11().on_store(|p| {
+            if p["enabled"] == true {
+                p["connectionStateFilter"] = json!(["NEW"]);
+            }
+        });
+        call(&handle, "create_firewall_policy", base_create())
+            .await
+            .unwrap_err();
+        assert_eq!(handle.policy("pol-created-1")["enabled"], false);
+    }
+
+    #[test]
+    fn an_action_that_stays_the_same_keeps_its_fields() {
+        let mut body = json!({ "action": { "type": "BLOCK", "somethingNew": 1 } });
+        crate::firewall::apply_update_fields(&mut body, &json!({ "action_type": "BLOCK" }))
+            .unwrap();
+        assert_eq!(body["action"]["somethingNew"], 1);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_created_without_a_complete_list() {
+        // unreadable, and readable without totalCount (an empty 200)
+        for code in [500, 200] {
+            let handle = v11().faults("GET", &[Some(Fault::NotDone(code))]);
+            let result = call(&handle, "create_firewall_policy", base_create()).await;
+            assert!(result.is_err() && handle.writes().is_empty(), "{code}");
+        }
+        let upper = v11();
+        upper.put_policy("user-1", |p| {
+            p["source"]["zoneId"] = json!(ZONE_A.to_uppercase())
+        });
+        let twin = create_with(json!({ "name": "Allow IoT to Printer" }));
+        assert!(call(&upper, "create_firewall_policy", twin).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_audit_lines_say_what_happened() {
+        let handle = v11().faults("DELETE", &[Some(Fault::NotDone(504))]);
+        let (base, _) = spawn_mock_with_handle(handle.clone()).await;
+        let path = test_audit_path("firewall-content");
+        let audit = AuditLogger::with_file(SERVICE_NAME, path.clone());
+        let client = UniFiClient::new_for_test_with_audit(base, "example-unifi-key", audit);
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, Arc::new(client));
+        let create = reg.get("create_firewall_policy").unwrap();
+        let delete = reg.get("delete_firewall_policy").unwrap();
+        create.call(base_create()).await.unwrap();
+        for id in ["user-1", "sys-1"] {
+            delete.call(json!({ "policy_id": id })).await.unwrap_err();
+        }
+        let events = read_audit_events(&path);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["details"]["sent"]["name"], "Allow lab to gateway");
+        assert_eq!(
+            events[1]["details"]["deleted"]["name"],
+            "Allow IoT to Printer"
+        );
+        let error = events[1]["details"]["error"].as_str().unwrap_or("");
+        assert!(error.contains("still there"), "{error}");
+        assert_eq!(events[2]["outcome"], "blocked");
+        let _ = std::fs::remove_file(&path);
     }
 }

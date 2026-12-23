@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
@@ -7,6 +8,7 @@ use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
 use mcp_core::validate::{validate_id, validate_ipv4, validate_mac, validate_no_control_chars};
 use reqwest::Method;
 use serde_json::{json, Map, Value};
+use tokio::time::{timeout, timeout_at, Instant};
 use urlencoding::encode;
 
 use super::{find_device, site_ref_param};
@@ -16,18 +18,38 @@ use crate::firewall;
 /// Each firewall write reads, compares and replaces a whole policy, so they run one after the other.
 static FIREWALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Before the server cuts a request off with an empty answer, after 30 seconds by default.
+const ANSWER_WITHIN: Duration = Duration::from_secs(27);
+
 /// Runs a firewall write to its end, with its audit line, also if the request behind it is cut off.
+/// The request itself waits for the turn, so a write whose caller is gone never starts.
 async fn to_the_end<F>(write: F) -> Result<Value, McpError>
 where
     F: Future<Output = Result<Value, McpError>> + Send + 'static,
 {
-    let work = async move {
-        let _turn = FIREWALL.lock().await;
-        write.await
+    let late = |message: &str| McpError::Upstream {
+        status: 504,
+        message: message.to_string(),
     };
-    tokio::spawn(work)
-        .await
-        .map_err(|e| McpError::Internal(format!("firewall write stopped: {e}")))?
+    let end = Instant::now() + ANSWER_WITHIN;
+    let Ok(turn) = timeout_at(end, FIREWALL.lock()).await else {
+        return Err(late(
+            "other firewall writes are still running. Nothing was sent, repeat the call later.",
+        ));
+    };
+    let work = tokio::spawn(async move {
+        let _turn = turn;
+        write.await
+    });
+    match timeout_at(end, work).await {
+        Ok(done) => done.map_err(|e| McpError::Internal(format!("firewall write stopped: {e}")))?,
+        Err(_) => Err(late("the gateway is slow. The write goes on, its result will be in the audit log. Look at the policy before you repeat the call.")),
+    }
+}
+
+/// Lets a running firewall write end, with its audit line, before the server stops.
+pub async fn finish_writes() {
+    let _ = timeout(Duration::from_secs(8), FIREWALL.lock()).await;
 }
 
 pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {

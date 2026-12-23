@@ -1,7 +1,7 @@
 //! Firewall policies of UniFi Network 10.2 and later.
 //!
 //! The policy that is read back decides, not the answer to the write. A new policy is stored switched
-//! off, compared, and only then switched on, so a policy that differs from the request is never active.
+//! off, compared, and only then switched on, so a policy that differs from the request does not stay active.
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -483,7 +483,8 @@ pub fn apply_update_fields(body: &mut Value, args: &Value) -> Result<(), McpErro
     if let Some(log_en) = opt_bool(args, "logging_enabled")? {
         body["loggingEnabled"] = json!(log_en);
     }
-    if let Some(at) = opt_str(args, "action_type")? {
+    let now = body.pointer("/action/type").cloned();
+    if let Some(at) = opt_str(args, "action_type")?.filter(|at| now != Some(json!(at))) {
         let action_type = validate_action_type(at)?;
         let allow = body
             .pointer("/action/allowReturnTraffic")
@@ -567,13 +568,14 @@ fn one_spelling(key: &str, value: &Value) -> Value {
                 *name = name.to_ascii_uppercase();
             }
             let kind = out.get("type").and_then(Value::as_str).unwrap_or("");
-            match (kind, out.get("value")) {
-                ("IP_ADDRESS" | "SUBNET", Some(Value::String(text))) => {
+            // Only these two fields. Anything next to them has to stay visible in the comparison.
+            match (kind, out.get("value"), out.len()) {
+                ("IP_ADDRESS" | "SUBNET", Some(Value::String(text)), 2) => {
                     if let Some(net) = as_network(text) {
                         return json!({ "type": "SUBNET", "value": net });
                     }
                 }
-                ("PORT_NUMBER", Some(port)) => {
+                ("PORT_NUMBER", Some(port), 2) => {
                     return json!({ "type": "PORT_NUMBER_RANGE", "start": port, "stop": port });
                 }
                 _ => {}
@@ -703,10 +705,16 @@ fn policy_path(site_id: &str, policy_id: Option<&str>) -> String {
     }
 }
 
+/// The policy as it is stored. An empty, cut or foreign answer is an error, not a policy.
 async fn read_policy(client: &UniFiClient, site: &str, id: &str) -> Result<Value, McpError> {
-    client
+    let policy = client
         .local_request(Method::GET, &policy_path(site, Some(id)), None, None)
-        .await
+        .await?;
+    let found = policy.get("id").and_then(Value::as_str).unwrap_or("");
+    if found.eq_ignore_ascii_case(id) && policy.get("enabled").is_some_and(Value::is_boolean) {
+        return Ok(policy);
+    }
+    Err(upstream("the answer is not this policy".to_string()))
 }
 
 /// The policies that `wanted` picks, from every page of the list.
@@ -716,6 +724,8 @@ pub async fn all_policies(
     wanted: impl Fn(&Value) -> bool,
 ) -> Result<Vec<Value>, McpError> {
     let mut found = Vec::new();
+    let mut ids = BTreeSet::new();
+    let mut expected = None;
     let mut offset = 0;
     loop {
         let query = [
@@ -733,7 +743,16 @@ pub async fn all_policies(
         };
         found.extend(rows.iter().filter(|p| wanted(p)).cloned());
         offset += rows.len();
-        if rows.is_empty() || offset as u64 >= total {
+        ids.extend(rows.iter().map(|p| p["id"].to_string()));
+        let done = offset as u64 >= total;
+        // A page that is empty too early, comes twice or belongs to another state can hide a policy.
+        if (rows.is_empty() && !done)
+            || ids.len() != offset
+            || *expected.get_or_insert(total) != total
+        {
+            return Err(upstream("the list of policies changed while it was read, or it is incomplete. Nothing was sent, try again".to_string()));
+        }
+        if done {
             return Ok(found);
         }
     }
@@ -756,11 +775,11 @@ async fn policies_for_zones(
     all_policies(client, site, |p| zones(p) == wanted).await
 }
 
-fn id_of_same_name(policies: &[Value], body: &Value) -> Option<String> {
+fn same_name<'a>(policies: &'a [Value], body: &Value) -> Option<(&'a str, &'a Value)> {
     let twin = policies
         .iter()
         .find(|p| p.get("name") == body.get("name"))?;
-    twin.get("id")?.as_str().map(str::to_string)
+    Some((twin.get("id")?.as_str()?, twin))
 }
 
 fn upstream(message: String) -> McpError {
@@ -773,8 +792,23 @@ fn upstream(message: String) -> McpError {
 /// The error of a write, or what to say if the gateway called it a success.
 fn answer_of(write: &Result<Value, McpError>) -> String {
     match write {
-        Ok(_) => "the gateway answered without an error".to_string(),
+        Ok(answer) => match answer.get("message").and_then(Value::as_str) {
+            Some(error) => format!("the gateway answered with an error: {error}"),
+            None => "the gateway answered without an error".to_string(),
+        },
         Err(e) => e.to_string(),
+    }
+}
+
+/// Why a write shows no effect. Only a clear refusal is final, after anything else it can still come.
+fn no_effect(write: &Result<Value, McpError>) -> String {
+    let said = answer_of(write);
+    match write {
+        Err(McpError::Upstream {
+            status: 400..=407 | 409..=499,
+            ..
+        }) => said,
+        _ => format!("{said}. It can still arrive, so look again before you repeat the call"),
     }
 }
 
@@ -805,9 +839,18 @@ pub async fn create(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
     require_supported_network_version(&client).await?;
     let site = client.resolve_site_id(opt_str(&args, "site_id")?).await?;
     let same_zones = policies_for_zones(&client, &site, &wanted).await?;
-    if let Some(twin) = id_of_same_name(&same_zones, &wanted) {
+    if let Some((id, twin)) = same_name(&same_zones, &wanted) {
+        let differs = differences(&wanted, twin);
+        let state = if differs.is_empty() {
+            "is as asked. Nothing was sent.".to_string()
+        } else {
+            format!(
+                "differs from this request: {}. Change or delete it, or choose another name.",
+                differs.join("; ")
+            )
+        };
         return Err(McpError::Validation(format!(
-            "policy {twin} already has this name for these zones. Change it with update_firewall_policy or choose another name."
+            "policy {id} already has this name for these zones and {state}"
         )));
     }
     let mut id = None;
@@ -854,8 +897,11 @@ async fn store_then_enable(
                     answer_of(&write)
                 ))
             })?;
-            id_of_same_name(&found, wanted)
-                .ok_or_else(|| upstream(format!("nothing was stored: {}", answer_of(&write))))?
+            same_name(&found, wanted)
+                .map(|(id, _)| id.to_string())
+                .ok_or_else(|| {
+                    upstream(format!("nothing was stored so far: {}", no_effect(&write)))
+                })?
         }
     };
     *policy_id = Some(id.clone());
@@ -884,12 +930,26 @@ async fn store_then_enable(
         .map_err(|e| unread("It may be active already.", e))?;
     if differences(&off, &stored).is_empty() {
         return Err(upstream(format!(
-            "policy {id} is stored as asked, but it is still switched off and has no effect: {}. Switch it on with update_firewall_policy, do not repeat the call.",
-            answer_of(&write)
+            "policy {id} is stored as asked, but still switched off: {}. If it stays off, switch it on with update_firewall_policy.",
+            no_effect(&write)
         )));
     }
-    check_stored(wanted, &stored, &id)?;
-    Ok(stored)
+    let differs = differences(wanted, &stored);
+    if differs.is_empty() {
+        return Ok(stored);
+    }
+    // Switched off it was as asked, so back to that.
+    let _ = client
+        .local_request(Method::PUT, &policy_path(site, Some(&id)), None, Some(&off))
+        .await;
+    let state = match read_policy(client, site, &id).await {
+        Ok(now) if now["enabled"] == json!(false) => "It was switched off again.",
+        _ => "It could not be switched off again and may be active.",
+    };
+    Err(upstream(format!(
+        "policy {id} differed from the request as soon as it was switched on: {}. {state} Do not repeat the call. Change this policy or delete it instead.",
+        differs.join("; ")
+    )))
 }
 
 /// Reads the policy that is about to change, and refuses what this tool must not touch.
@@ -993,8 +1053,8 @@ async fn replace(
     })?;
     if differences(before, &stored).is_empty() {
         return Err(upstream(format!(
-            "policy {id} was not changed: {}",
-            answer_of(&write)
+            "policy {id} was not changed so far: {}",
+            no_effect(&write)
         )));
     }
     check_stored(wanted, &stored, id)?;
@@ -1010,11 +1070,25 @@ pub async fn delete(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
     let write = client
         .local_request(Method::DELETE, &policy_path(&site, Some(&id)), None, None)
         .await;
-    let res = match read_policy(&client, &site, &id).await {
+    let mut left = read_policy(&client, &site, &id).await;
+    if let (Err(_), Err(McpError::Upstream { status: 404, .. })) = (&write, &left) {
+        // Something in front of the application can answer 404 too. The list settles it.
+        let same = |p: &Value| {
+            p["id"]
+                .as_str()
+                .is_some_and(|i| i.eq_ignore_ascii_case(&id))
+        };
+        match all_policies(&client, &site, same).await {
+            Ok(rows) if rows.is_empty() => {}
+            Ok(mut rows) => left = Ok(rows.remove(0)),
+            Err(e) => left = Err(upstream(format!("the list could not be read either: {e}"))),
+        }
+    }
+    let res = match left {
         Err(McpError::Upstream { status: 404, .. }) => Ok(json!({ "deleted": true, "id": id })),
         Ok(_) => Err(upstream(format!(
             "policy {id} is still there: {}",
-            answer_of(&write)
+            no_effect(&write)
         ))),
         Err(e) => Err(upstream(format!(
             "not certain whether policy {id} was deleted ({}), it could not be read back ({e})",
