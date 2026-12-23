@@ -119,4 +119,21 @@ mod tests {
             other => panic!("expected McpError::Upstream, got {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn all_tools_reject_unknown_field_with_zero_upstream_calls() {
+        let (_base, port, hits) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
+        let client = Arc::new(
+            TeslaMateClient::from_url(
+                &format!("postgres://teslamate_ro:example@127.0.0.1:{port}/teslamate"),
+                1000,
+                1,
+            )
+            .expect("lazy pool creation should succeed"),
+        );
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        mcp_core::test_support::assert_all_tools_enforce_schema(crate::SERVICE_NAME, &reg, &hits)
+            .await;
+    }
 }

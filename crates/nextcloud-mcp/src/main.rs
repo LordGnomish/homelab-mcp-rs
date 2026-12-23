@@ -210,4 +210,14 @@ mod tests {
             .await
             .is_err());
     }
+
+    #[tokio::test]
+    async fn all_tools_reject_unknown_field_with_zero_upstream_calls() {
+        let (base, _port, hits) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
+        let client = Arc::new(NextcloudClient::new_for_test(base, "alice"));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        mcp_core::test_support::assert_all_tools_enforce_schema(crate::SERVICE_NAME, &reg, &hits)
+            .await;
+    }
 }

@@ -659,4 +659,20 @@ mod tests {
             .is_err());
         assert!(mock.protection_calls.lock().await.is_empty());
     }
+
+    #[tokio::test]
+    async fn all_tools_reject_unknown_field_with_zero_upstream_calls() {
+        let (base, _port, hits) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
+        let client = Arc::new(HetznerClient::new_for_test(
+            base,
+            "example-rw-token",
+            false,
+            &[],
+            AuditLogger::new(crate::SERVICE_NAME),
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        mcp_core::test_support::assert_all_tools_enforce_schema(crate::SERVICE_NAME, &reg, &hits)
+            .await;
+    }
 }
