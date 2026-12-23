@@ -61,7 +61,7 @@ impl MetricsClient {
         })
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn new_for_test(prom_url: Option<String>, kuma_url: Option<String>) -> Self {
         let http = build_http_client(None, 10).expect("test http client");
         Self {

@@ -47,7 +47,7 @@ impl ImmichClient {
         })
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn new_for_test(base_url: String, api_key: &str) -> Self {
         let http = build_http_client(None, 10).expect("test http client");
         Self {

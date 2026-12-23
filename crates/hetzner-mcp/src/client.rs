@@ -10,23 +10,6 @@ use serde_json::{json, Value};
 
 pub const DEFAULT_HETZNER_API_BASE: &str = "https://api.hetzner.cloud/v1";
 
-pub fn parse_bool_env(var_name: &str, default: bool) -> Result<bool, McpError> {
-    match std::env::var(var_name) {
-        Err(_) => Ok(default),
-        Ok(raw) => {
-            let v = raw.trim().to_ascii_lowercase();
-            match v.as_str() {
-                "" => Ok(default),
-                "1" | "true" | "yes" => Ok(true),
-                "0" | "false" | "no" => Ok(false),
-                _ => Err(McpError::Config(format!(
-                    "{var_name} must be a boolean (true/false/1/0), got '{raw}'"
-                ))),
-            }
-        }
-    }
-}
-
 pub fn parse_protected_servers(raw: &str) -> HashSet<String> {
     raw.split(',')
         .map(|s| s.trim().to_ascii_lowercase())
@@ -35,7 +18,7 @@ pub fn parse_protected_servers(raw: &str) -> HashSet<String> {
 }
 
 /// Hetzner Cloud HTTP client supporting read-only GET queries and strictly guarded,
-/// JSON-audited write operations (which can be globally disabled via HETZNER_READ_ONLY=true).
+/// JSON-audited write operations (disabled while the server is read-only).
 #[derive(Clone)]
 pub struct HetznerClient {
     base_url: String,
@@ -57,7 +40,7 @@ impl HetznerClient {
             .unwrap_or_default()
             .trim()
             .to_string();
-        let read_only = parse_bool_env("HETZNER_READ_ONLY", false)?;
+        let read_only = mcp_core::read_only::enabled_for_service("hetzner-mcp")?;
         let protected_raw = std::env::var("HETZNER_PROTECTED_SERVERS").unwrap_or_default();
         let protected_servers = parse_protected_servers(&protected_raw);
         let http = build_http_client(None, 20)?;
@@ -71,7 +54,7 @@ impl HetznerClient {
         })
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn new_for_test(
         base_url: String,
         api_token: &str,
@@ -99,10 +82,6 @@ impl HetznerClient {
         !self.api_token.is_empty()
     }
 
-    pub fn is_read_only(&self) -> bool {
-        self.read_only
-    }
-
     pub fn is_server_protected(&self, server_id: u64, server_name: &str) -> bool {
         if self.protected_servers.is_empty() {
             return false;
@@ -125,7 +104,7 @@ impl HetznerClient {
     ) -> Result<Value, McpError> {
         if method != Method::GET && self.read_only {
             return Err(McpError::Forbidden(
-                "Write operations are disabled (HETZNER_READ_ONLY=true)".to_string(),
+                "Write operations are disabled while the server is read-only".to_string(),
             ));
         }
 

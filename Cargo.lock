@@ -1257,6 +1257,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
+name = "r3-read-only-table"
+version = "0.1.0"
+dependencies = [
+ "adguard-mcp",
+ "evcc-mcp",
+ "hetzner-mcp",
+ "home-assistant-mcp",
+ "immich-mcp",
+ "mcp-core",
+ "metrics-mcp",
+ "nextcloud-mcp",
+ "paperless-mcp",
+ "proton-mcp",
+ "proxmox-mcp",
+ "serde_json",
+ "teslamate-mcp",
+ "tokio",
+ "unifi-mcp",
+]
+
+[[package]]
 name = "rand"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -2,6 +2,7 @@ pub mod args;
 pub mod audit;
 pub mod error;
 pub mod protocol;
+pub mod read_only;
 pub mod security;
 pub mod server;
 pub mod tls;

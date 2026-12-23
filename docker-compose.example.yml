@@ -1,3 +1,6 @@
+# MCP_READ_ONLY in .env is one switch for all twelve servers. To let a single server change
+# things, leave it out of .env and write MCP_READ_ONLY: "false" into the block of that server.
+# Images from before this switch do not know it. Update with: docker compose up -d --build
 services:
   unifi-mcp:
     build:
@@ -18,6 +21,7 @@ services:
       MCP_BIND_HOST: "0.0.0.0"
       MCP_PORT: "8765"
       MCP_BEARER_TOKEN: "${UNIFI_MCP_BEARER_TOKEN}"
+      MCP_READ_ONLY: "${MCP_READ_ONLY:-true}"
       MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,unifi-mcp.example.com"
       UNIFI_LOCAL_BASE_URL: "https://192.0.2.1"
       UNIFI_LOCAL_API_KEY: "${UNIFI_LOCAL_API_KEY}"
@@ -44,9 +48,11 @@ services:
       MCP_BIND_HOST: "0.0.0.0"
       MCP_PORT: "8766"
       MCP_BEARER_TOKEN: "${HETZNER_MCP_BEARER_TOKEN}"
+      # Both names without a default: the program is read-only without them and stops if they disagree.
+      MCP_READ_ONLY:
+      HETZNER_READ_ONLY: # older name, for one release
       MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,hetzner-mcp.example.com"
       HETZNER_API_TOKEN: "${HETZNER_API_TOKEN}"
-      HETZNER_READ_ONLY: "${HETZNER_READ_ONLY:-false}"
       HETZNER_PROTECTED_SERVERS: "${HETZNER_PROTECTED_SERVERS:-}"
     mem_limit: 64m
     cpus: 0.5
@@ -70,12 +76,14 @@ services:
       MCP_BIND_HOST: "0.0.0.0"
       MCP_PORT: "8769"
       MCP_BEARER_TOKEN: "${PROXMOX_MCP_BEARER_TOKEN}"
+      # Both names without a default: the program is read-only without them and stops if they disagree.
+      MCP_READ_ONLY:
+      PROXMOX_READ_ONLY: # older name, for one release
       MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,proxmox-mcp.example.com"
       PROXMOX_BASE_URL: "https://192.0.2.10:8006"
       PROXMOX_API_TOKEN_ID: "${PROXMOX_API_TOKEN_ID}"
       PROXMOX_API_TOKEN_SECRET: "${PROXMOX_API_TOKEN_SECRET}"
       PROXMOX_TLS_FINGERPRINT: "${PROXMOX_TLS_FINGERPRINT}"
-      PROXMOX_READ_ONLY: "${PROXMOX_READ_ONLY:-false}"
     mem_limit: 64m
     cpus: 0.5
 
@@ -98,6 +106,7 @@ services:
       MCP_BIND_HOST: "0.0.0.0"
       MCP_PORT: "8767"
       MCP_BEARER_TOKEN: "${EVCC_MCP_BEARER_TOKEN}"
+      MCP_READ_ONLY: "${MCP_READ_ONLY:-true}"
       MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,evcc-mcp.example.com"
       EVCC_BASE_URL: "http://192.0.2.20:7070"
       EVCC_API_TOKEN: "${EVCC_API_TOKEN:-}"
@@ -124,6 +133,7 @@ services:
       MCP_BIND_HOST: "0.0.0.0"
       MCP_PORT: "8774"
       MCP_BEARER_TOKEN: "${HOME_ASSISTANT_MCP_BEARER_TOKEN}"
+      MCP_READ_ONLY: "${MCP_READ_ONLY:-true}"
       MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,ha-mcp.example.com"
       HOME_ASSISTANT_URL: "http://192.0.2.21:8123"
       HOME_ASSISTANT_TOKEN: "${HOME_ASSISTANT_TOKEN}"
@@ -152,6 +162,7 @@ services:
       MCP_BIND_HOST: "0.0.0.0"
       MCP_PORT: "8768"
       MCP_BEARER_TOKEN: "${TESLAMATE_MCP_BEARER_TOKEN}"
+      MCP_READ_ONLY: "${MCP_READ_ONLY:-true}"
       MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,teslamate-mcp.example.com"
       TESLAMATE_DATABASE_URL: "${TESLAMATE_DATABASE_URL}"
       TESLAMATE_STATEMENT_TIMEOUT_MS: "5000"
@@ -177,6 +188,7 @@ services:
       MCP_BIND_HOST: "0.0.0.0"
       MCP_PORT: "8770"
       MCP_BEARER_TOKEN: "${PAPERLESS_MCP_BEARER_TOKEN}"
+      MCP_READ_ONLY: "${MCP_READ_ONLY:-true}"
       MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,paperless-mcp.example.com"
       PAPERLESS_BASE_URL: "http://192.0.2.20:8000"
       PAPERLESS_API_TOKEN: "${PAPERLESS_API_TOKEN}"
@@ -202,6 +214,7 @@ services:
       MCP_BIND_HOST: "0.0.0.0"
       MCP_PORT: "8771"
       MCP_BEARER_TOKEN: "${ADGUARD_MCP_BEARER_TOKEN}"
+      MCP_READ_ONLY: "${MCP_READ_ONLY:-true}"
       MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,adguard-mcp.example.com"
       ADGUARD_BASE_URL: "http://192.0.2.53:3000"
       ADGUARD_USERNAME: "${ADGUARD_USERNAME}"
@@ -228,6 +241,7 @@ services:
       MCP_BIND_HOST: "0.0.0.0"
       MCP_PORT: "8772"
       MCP_BEARER_TOKEN: "${IMMICH_MCP_BEARER_TOKEN}"
+      MCP_READ_ONLY: "${MCP_READ_ONLY:-true}"
       MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,immich-mcp.example.com"
       IMMICH_BASE_URL: "http://192.0.2.30:2283"
       IMMICH_API_KEY: "${IMMICH_API_KEY}"
@@ -253,6 +267,7 @@ services:
       MCP_BIND_HOST: "0.0.0.0"
       MCP_PORT: "8773"
       MCP_BEARER_TOKEN: "${METRICS_MCP_BEARER_TOKEN}"
+      MCP_READ_ONLY: "${MCP_READ_ONLY:-true}"
       MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,metrics-mcp.example.com"
       PROMETHEUS_BASE_URL: "http://192.0.2.40:9090"
       UPTIME_KUMA_METRICS_URL: "http://192.0.2.41:3001/metrics"
@@ -279,6 +294,7 @@ services:
       MCP_BIND_HOST: "0.0.0.0"
       MCP_PORT: "8775"
       MCP_BEARER_TOKEN: "${NEXTCLOUD_MCP_BEARER_TOKEN}"
+      MCP_READ_ONLY: "${MCP_READ_ONLY:-true}"
       MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,nextcloud-mcp.example.com"
       NEXTCLOUD_BASE_URL: "https://cloud.example.com"
       NEXTCLOUD_USERNAME: "${NEXTCLOUD_USERNAME}"
@@ -305,6 +321,7 @@ services:
       MCP_BIND_HOST: "0.0.0.0"
       MCP_PORT: "8776"
       MCP_BEARER_TOKEN: "${PROTON_MCP_BEARER_TOKEN}"
+      MCP_READ_ONLY: "${MCP_READ_ONLY:-true}"
       MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,proton-mcp.example.com"
       PROTON_BRIDGE_HOST: "127.0.0.1"
       PROTON_BRIDGE_IMAP_PORT: "1143"
@@ -312,6 +329,5 @@ services:
       PROTON_BRIDGE_CERT_SHA256: "${PROTON_BRIDGE_CERT_SHA256}"
       PROTON_BRIDGE_USERNAME: "${PROTON_BRIDGE_USERNAME}"
       PROTON_BRIDGE_PASSWORD: "${PROTON_BRIDGE_PASSWORD}"
-      PROTON_READ_ONLY: "false"
     mem_limit: 64m
     cpus: 0.5

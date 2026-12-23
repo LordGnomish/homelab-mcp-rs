@@ -44,10 +44,7 @@ impl EvccConfig {
             .filter(|&v| (1..=120).contains(&v))
             .unwrap_or(DEFAULT_TIMEOUT_SECS);
 
-        let read_only = std::env::var("EVCC_READ_ONLY")
-            .ok()
-            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false);
+        let read_only = mcp_core::read_only::enabled_for_service("evcc-mcp")?;
 
         Ok(Self {
             base_url,

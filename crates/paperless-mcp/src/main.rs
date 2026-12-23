@@ -1,10 +1,10 @@
-mod client;
-mod tools;
-
 use std::sync::Arc;
 
 use mcp_core::protocol::ToolRegistry;
 use mcp_core::server::run_service;
+
+use paperless_mcp::client;
+use paperless_mcp::tools;
 
 const SERVICE_NAME: &str = "paperless-mcp";
 const DEFAULT_PORT: u16 = 8770;
@@ -35,8 +35,8 @@ mod tests {
     use mcp_core::protocol::ToolRegistry;
     use serde_json::{json, Value};
 
-    use crate::client::PaperlessClient;
-    use crate::tools;
+    use paperless_mcp::client::PaperlessClient;
+    use paperless_mcp::tools;
 
     async fn spawn_mock_paperless() -> String {
         let app = Router::new()

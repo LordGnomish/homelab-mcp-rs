@@ -1,7 +1,3 @@
-mod client;
-mod firewall;
-mod tools;
-
 #[cfg(test)]
 mod openapi_check;
 
@@ -9,6 +5,9 @@ use std::sync::Arc;
 
 use mcp_core::protocol::ToolRegistry;
 use mcp_core::server::run_service;
+
+use unifi_mcp::client;
+use unifi_mcp::tools;
 
 const SERVICE_NAME: &str = "unifi-mcp";
 const DEFAULT_PORT: u16 = 8765;
@@ -47,10 +46,10 @@ mod tests {
     use mcp_core::protocol::ToolRegistry;
     use serde_json::{json, Value};
 
-    use crate::client::UniFiClient;
     use crate::openapi_check::{check_request, parse_query, RecordedRequest};
-    use crate::tools;
     use crate::SERVICE_NAME;
+    use unifi_mcp::client::UniFiClient;
+    use unifi_mcp::tools;
 
     const SITE: &str = "site-default-001";
     const ZONE_A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
@@ -1978,7 +1977,7 @@ mod tests {
     #[test]
     fn an_action_that_stays_the_same_keeps_its_fields() {
         let mut body = json!({ "action": { "type": "BLOCK", "somethingNew": 1 } });
-        crate::firewall::apply_update_fields(&mut body, &json!({ "action_type": "BLOCK" }))
+        unifi_mcp::firewall::apply_update_fields(&mut body, &json!({ "action_type": "BLOCK" }))
             .unwrap();
         assert_eq!(body["action"]["somethingNew"], 1);
     }

@@ -10,7 +10,7 @@ Production-grade Streamable HTTP MCP server for **Proton Mail Bridge** over pinn
 - **UIDVALIDITY checks**: list, search and get return `uid_validity`. Move and flag tools require that value and refuse the write if `SELECT` reports a different one.
 - **Non-destructive organization**: `proton_move_message` verifies destination mailbox existence and uses RFC 6851 `UID MOVE` — never permanent `EXPUNGE`. `proton_move_messages` does the same for up to 500 UIDs and is marked destructive because a large Trash move can lose mail after automatic clean-up.
 - **Structured JSON audit logs**: Every write tool call (`proton_create_draft`, `proton_move_message`, `proton_move_messages`, `proton_set_flags`) emits a single-line JSON audit event with automatic secret redaction.
-- **Optional read-only mode**: Set `PROTON_READ_ONLY=true` to expose only the 4 read-only tools.
+- **Read-only by default**: `MCP_READ_ONLY` is on unless it is set to a clear no. In that mode only the 4 read-only tools are listed or callable. `PROTON_READ_ONLY` keeps working for one release.
 
 ## Tools (8 total)
 
@@ -45,6 +45,7 @@ Production-grade Streamable HTTP MCP server for **Proton Mail Bridge** over pinn
 | `PROTON_BRIDGE_PASSWORD` | Yes | — | Proton Mail Bridge generated IMAP password |
 | `PROTON_BRIDGE_FROM_ADDRESS` | No | `PROTON_BRIDGE_USERNAME` | Default `From:` address for `proton_create_draft` |
 | `PROTON_DRAFTS_MAILBOX` | No | `Drafts` | Target Drafts mailbox name |
-| `PROTON_READ_ONLY` | No | `false` | Expose only the 4 read-only tools when `true` |
+| `MCP_READ_ONLY` | No | `true` | Hide and block write tools unless set to a clear no |
+| `PROTON_READ_ONLY` | No | — | Legacy alias for `MCP_READ_ONLY`, kept for one release |
 | `PROTON_BRIDGE_TIMEOUT_SECS` | No | `15` | Per-operation IMAP/TLS timeout (1..120s) |
 | `PROTON_MAX_BODY_BYTES` | No | `65536` | Max plain-text body size returned by `proton_get_message` |

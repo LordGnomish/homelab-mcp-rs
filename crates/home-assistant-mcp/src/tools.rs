@@ -14,7 +14,7 @@ use crate::validate::{
     SENSITIVE_DOMAINS,
 };
 
-/// Default tool count when `HOME_ASSISTANT_ALLOWED_ACTIONS` is empty:
+/// Tool count with writes on when `HOME_ASSISTANT_ALLOWED_ACTIONS` is empty:
 /// 11 read-only tools plus `call_service` and `set_input_helper`.
 pub const TOOL_COUNT: usize = 13;
 

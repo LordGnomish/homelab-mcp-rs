@@ -1,10 +1,15 @@
+use std::path::Path;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpListener;
 
 use crate::protocol::{JsonRpcRequest, ToolRegistry};
+use crate::read_only::{legacy_env_name, ENV_NAME};
 
 /// Spawn a local TCP listener that counts every incoming connection attempt.
 ///
@@ -373,4 +378,140 @@ fn assert_optional_nulls_accepted(service_name: &str, tool: &str, schema: &Value
     }
 
     walk(service_name, tool, schema, &mut Vec::new(), schema);
+}
+
+/// Start the real program of a server with each value of the write switch (R3).
+///
+/// Only `run_service` puts the switch into force, so a registry that a test builds
+/// itself proves nothing about the program. `settings` is what the server needs to
+/// start. `write_tool` is one of its write tools, `None` if it only reads. The call
+/// carries an argument that no tool has, so nothing is ever sent upstream.
+pub async fn assert_program_obeys_write_switch(
+    program: &str,
+    settings: &[(&str, &str)],
+    write_tool: Option<&str>,
+) {
+    let service = Path::new(program)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .expect("program name");
+
+    // Setting, value, and the expected mode. No mode: the start must stop.
+    let mut cases = vec![
+        (ENV_NAME, None, Some(true)),
+        (ENV_NAME, Some("true"), Some(true)),
+        (ENV_NAME, Some("false"), Some(false)),
+        (ENV_NAME, Some("maybe"), None),
+    ];
+    if let Some(old_name) = legacy_env_name(service) {
+        cases.push((old_name, Some("true"), Some(true)));
+        cases.push((old_name, Some("false"), Some(false)));
+    }
+
+    for (name, value, mode) in cases {
+        let mut env = settings.to_vec();
+        env.extend(value.map(|v| (name, v)));
+        let run = run_program(program, &env, write_tool.unwrap_or("no_such_tool"));
+        let (answers, exit_code, log) = tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .unwrap_or_else(|_| panic!("{service} with {name}={value:?} hangs"));
+        let case = format!("{service} with {name}={value:?}, log:\n{log}\n");
+
+        let Some(read_only) = mode else {
+            assert!(answers.is_none(), "{case}must not start");
+            assert_eq!(exit_code, Some(1), "{case}wrong exit code");
+            assert!(log.contains(name), "{case}the message must name {name}");
+            continue;
+        };
+
+        let (list, call) = answers.unwrap_or_else(|| panic!("{case}must start"));
+        let tools = list["result"]["tools"].as_array().expect("tools/list");
+        assert!(!tools.is_empty(), "{case}no tools");
+        let lists_writes = tools
+            .iter()
+            .any(|tool| tool["annotations"]["readOnlyHint"] != true);
+        assert_eq!(
+            lists_writes,
+            !read_only && write_tool.is_some(),
+            "{case}write tools listed"
+        );
+        assert!(
+            log.contains(&format!("\"read_only\":{read_only}")),
+            "{case}the start line must say which mode is on"
+        );
+        assert!(
+            name == ENV_NAME || log.contains(name),
+            "{case}the log must say that {name} is an old name"
+        );
+
+        if let Some(tool) = write_tool {
+            // -32003: stopped by the switch. -32602: let through, stopped by the argument check.
+            let expected = if read_only { -32003 } else { -32602 };
+            assert_eq!(call["error"]["code"], expected, "{case}{tool}: {call}");
+            let names_setting = call.to_string().contains(ENV_NAME);
+            assert_eq!(names_setting, read_only, "{case}{tool}: {call}");
+            let audited = log
+                .lines()
+                .any(|line| line.contains(tool) && line.contains("\"outcome\":\"denied\""));
+            assert_eq!(audited, read_only, "{case}audit line for the refused call");
+        }
+    }
+}
+
+/// Start `program` with exactly `env`, ask for `tools/list`, call `tool`, stop it.
+/// Returns both answers (none if it did not start), the exit code and the whole log.
+async fn run_program(
+    program: &str,
+    env: &[(&str, &str)],
+    tool: &str,
+) -> (Option<(Value, Value)>, Option<i32>, String) {
+    let mut child = tokio::process::Command::new(program)
+        .env_clear()
+        .envs(env.iter().copied())
+        .env("MCP_BEARER_TOKEN", "example-token")
+        .env("MCP_PORT", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start the program");
+
+    let mut answers = None;
+    let mut log = String::new();
+    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    while let Some(line) = lines.next_line().await.expect("log line") {
+        let event: Value = serde_json::from_str(&line).unwrap_or_default();
+        if event["fields"]["message"] == "starting MCP Streamable HTTP server" {
+            // Port 0 above: the program takes a free port and names it here.
+            let address = event["fields"]["bind"].as_str().expect("address");
+            let call = json!({ "name": tool, "arguments": { "not_a_field": true } });
+            answers = Some((
+                ask(address, "tools/list", json!({})).await,
+                ask(address, "tools/call", call).await,
+            ));
+            child.start_kill().expect("stop the program");
+        }
+        log.push_str(&line);
+        log.push('\n');
+    }
+    let output = child.wait_with_output().await.expect("program output");
+    log.push_str(&String::from_utf8_lossy(&output.stderr));
+    (answers, output.status.code(), log)
+}
+
+async fn ask(address: &str, method: &str, params: Value) -> Value {
+    let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client")
+        .post(format!("http://{address}/mcp"))
+        .bearer_auth("example-token")
+        .json(&request)
+        .send()
+        .await
+        .expect("answer")
+        .json()
+        .await
+        .expect("json answer")
 }

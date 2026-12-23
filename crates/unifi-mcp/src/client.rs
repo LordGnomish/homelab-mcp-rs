@@ -82,7 +82,7 @@ impl UniFiClient {
         })
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn new_for_test_with_audit(
         local_base_url: String,
         local_api_key: &str,
@@ -93,7 +93,7 @@ impl UniFiClient {
         client
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn new_for_test(local_base_url: String, local_api_key: &str) -> Self {
         let http = build_http_client(None, 10).expect("test http client");
         Self {

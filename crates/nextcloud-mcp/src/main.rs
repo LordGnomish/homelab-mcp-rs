@@ -1,10 +1,10 @@
-mod client;
-mod tools;
-
 use std::sync::Arc;
 
 use mcp_core::protocol::ToolRegistry;
 use mcp_core::server::run_service;
+
+use nextcloud_mcp::client;
+use nextcloud_mcp::tools;
 
 const SERVICE_NAME: &str = "nextcloud-mcp";
 const DEFAULT_PORT: u16 = 8775;
@@ -35,8 +35,8 @@ mod tests {
     use mcp_core::protocol::ToolRegistry;
     use serde_json::json;
 
-    use crate::client::{normalize_webdav_path, parse_propfind_xml, NextcloudClient};
-    use crate::tools;
+    use nextcloud_mcp::client::{normalize_webdav_path, parse_propfind_xml, NextcloudClient};
+    use nextcloud_mcp::tools;
 
     const SAMPLE_PROPFIND: &str = r#"<?xml version="1.0"?>
 <d:multistatus xmlns:d="DAV:">

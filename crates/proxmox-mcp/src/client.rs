@@ -11,23 +11,6 @@ use serde_json::{json, Value};
 
 pub const DEFAULT_PROXMOX_BASE_URL: &str = "https://192.0.2.10:8006";
 
-pub fn parse_bool_env(var_name: &str, default: bool) -> Result<bool, McpError> {
-    match std::env::var(var_name) {
-        Err(_) => Ok(default),
-        Ok(raw) => {
-            let v = raw.trim().to_ascii_lowercase();
-            match v.as_str() {
-                "" => Ok(default),
-                "1" | "true" | "yes" => Ok(true),
-                "0" | "false" | "no" => Ok(false),
-                _ => Err(McpError::Config(format!(
-                    "{var_name} must be a boolean (true/false/1/0), got '{raw}'"
-                ))),
-            }
-        }
-    }
-}
-
 fn re_token_id() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -79,7 +62,7 @@ impl ProxmoxClient {
 
         let fingerprint = std::env::var("PROXMOX_TLS_FINGERPRINT").ok();
         let http = build_http_client(fingerprint.as_deref(), 20)?;
-        let read_only = parse_bool_env("PROXMOX_READ_ONLY", false)?;
+        let read_only = mcp_core::read_only::enabled_for_service("proxmox-mcp")?;
 
         Ok(Self {
             base_url,
@@ -90,7 +73,7 @@ impl ProxmoxClient {
         })
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn new_for_test_with_audit(
         base_url: String,
         token_id: &str,
@@ -102,7 +85,7 @@ impl ProxmoxClient {
         client
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn new_for_test_read_only(
         base_url: String,
         token_id: &str,
@@ -114,7 +97,7 @@ impl ProxmoxClient {
         client
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn new_for_test(base_url: String, token_id: &str, token_secret: &str) -> Self {
         let http = build_http_client(None, 10).expect("test http client");
         Self {
@@ -130,10 +113,6 @@ impl ProxmoxClient {
         !self.auth_header.is_empty()
     }
 
-    pub fn is_read_only(&self) -> bool {
-        self.read_only
-    }
-
     pub fn audit(&self) -> &AuditLogger {
         &self.audit
     }
@@ -145,6 +124,11 @@ impl ProxmoxClient {
         query: Option<&[(String, String)]>,
         form_data: Option<&[(String, String)]>,
     ) -> Result<Value, McpError> {
+        if method != Method::GET && self.read_only {
+            return Err(McpError::Forbidden(
+                "Write operations are disabled while the server is read-only".to_string(),
+            ));
+        }
         if self.auth_header.is_empty() {
             return Err(McpError::Config(
                 "PROXMOX_API_TOKEN_ID and PROXMOX_API_TOKEN_SECRET must be configured".to_string(),

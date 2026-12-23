@@ -1,10 +1,10 @@
-mod client;
-mod tools;
-
 use std::sync::Arc;
 
 use mcp_core::protocol::ToolRegistry;
 use mcp_core::server::run_service;
+
+use adguard_mcp::client;
+use adguard_mcp::tools;
 
 const SERVICE_NAME: &str = "adguard-mcp";
 const DEFAULT_PORT: u16 = 8771;
@@ -35,8 +35,8 @@ mod tests {
     use mcp_core::protocol::ToolRegistry;
     use serde_json::{json, Value};
 
-    use crate::client::AdGuardClient;
-    use crate::tools::{self, validate_rewrite_answer, validate_rewrite_domain};
+    use adguard_mcp::client::AdGuardClient;
+    use adguard_mcp::tools::{self, validate_rewrite_answer, validate_rewrite_domain};
 
     async fn spawn_mock_adguard() -> String {
         let app = Router::new()
