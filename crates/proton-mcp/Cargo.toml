@@ -14,7 +14,6 @@ mail-parser = "0.9"
 mcp-core = { version = "0.1.0", path = "../mcp-core" }
 regex.workspace = true
 rustls.workspace = true
-rustls-pemfile = "2"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -25,4 +24,3 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-rcgen = "0.13"

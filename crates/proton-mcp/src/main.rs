@@ -38,7 +38,7 @@ mod tests {
     use mcp_core::audit::AuditLogger;
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::server::HealthProbe;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -156,16 +156,51 @@ mod tests {
     }
 
     async fn spawn_mock_starttls_bridge(state: Arc<Mutex<MockBridgeState>>) -> SpawnedBridge {
-        let cert = rcgen::generate_simple_self_signed(vec![
-            "127.0.0.1".to_string(),
-            "localhost".to_string(),
-        ])
-        .unwrap();
-        let cert_der = cert.cert.der().to_vec();
-        let cert_pem = cert.cert.pem();
-        let key_der = cert.key_pair.serialize_der();
+        use rustls::pki_types::pem::PemObject;
+        let dir = test_artifact_dir();
+        let pid = std::process::id();
+        let key_path = dir.join(format!("mock-bridge-key-{pid}.pem"));
+        let cert_path = dir.join(format!("mock-bridge-cert-{pid}.pem"));
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                key_path.to_str().unwrap(),
+                "-out",
+                cert_path.to_str().unwrap(),
+                "-days",
+                "1",
+                "-subj",
+                "/CN=127.0.0.1",
+                "-addext",
+                "subjectAltName=IP:127.0.0.1,DNS:localhost",
+                "-addext",
+                "basicConstraints=critical,CA:FALSE",
+                "-addext",
+                "keyUsage=critical,digitalSignature",
+                "-addext",
+                "extendedKeyUsage=serverAuth",
+            ])
+            .output()
+            .expect("openssl must be available for TLS integration tests");
+        assert!(
+            status.status.success(),
+            "openssl failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let cert_pem = std::fs::read_to_string(&cert_path).unwrap();
+        let cert_der = CertificateDer::from_pem_file(&cert_path).unwrap();
+        let key_der = PrivateKeyDer::from_pem_file(&key_path).unwrap();
+        let _ = std::fs::remove_file(&key_path);
+        let _ = std::fs::remove_file(&cert_path);
 
-        let digest_slice = Sha256::digest(&cert_der);
+        let digest_slice = Sha256::digest(cert_der.as_ref());
         let mut cert_sha256 = [0u8; 32];
         cert_sha256.copy_from_slice(&digest_slice);
 
@@ -175,10 +210,7 @@ mod tests {
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(cert_der)],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
-            )
+            .with_single_cert(vec![cert_der], key_der)
             .unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
 

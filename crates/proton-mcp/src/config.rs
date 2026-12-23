@@ -1,6 +1,4 @@
 use std::fmt;
-use std::fs::File;
-use std::io::BufReader;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,6 +6,7 @@ use std::time::Duration;
 
 use mcp_core::error::McpError;
 use mcp_core::tls::{normalize_sha256_fingerprint, PinnedCertVerifier};
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use sha2::{Digest, Sha256};
@@ -159,21 +158,18 @@ fn parse_port_env(var_name: &str, default: u16) -> Result<u16, McpError> {
 }
 
 fn read_pem_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, McpError> {
-    let file = File::open(path).map_err(|e| {
+    let iter = CertificateDer::pem_file_iter(path).map_err(|e| {
         McpError::Config(format!(
             "Failed to open PROTON_BRIDGE_CERT_PATH '{}': {e}",
             path.display()
         ))
     })?;
-    let mut reader = BufReader::new(file);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| {
-            McpError::Config(format!(
-                "Failed to parse PEM certificates from '{}': {e}",
-                path.display()
-            ))
-        })?;
+    let certs: Vec<CertificateDer<'static>> = iter.collect::<Result<Vec<_>, _>>().map_err(|e| {
+        McpError::Config(format!(
+            "Failed to parse PEM certificates from '{}': {e}",
+            path.display()
+        ))
+    })?;
     if certs.is_empty() {
         return Err(McpError::Config(format!(
             "PROTON_BRIDGE_CERT_PATH '{}' contains no valid PEM certificates",
