@@ -27,6 +27,7 @@ pub const ALLOWED_CALL_SERVICE_DOMAINS: &[&str] = &[
     "media_player",
     "number",
     "remote",
+    "scene",
     "select",
     "siren",
     "switch",
@@ -35,10 +36,21 @@ pub const ALLOWED_CALL_SERVICE_DOMAINS: &[&str] = &[
     "water_heater",
 ];
 
+/// Allowed domains that also need `confirm_sensitive=true` and a named entity.
+/// The confirm stops slips. It is not an approval, because the model fills it in.
+pub const SENSITIVE_DOMAINS: &[&str] = &[
+    "alarm_control_panel",
+    "cover",
+    "lock",
+    "scene",
+    "siren",
+    "valve",
+    "water_heater",
+];
+
 /// Domains whose members run other actions, so the devices that change cannot
 /// be known from the service name alone.
-pub const INDIRECT_CALL_DOMAINS: &[&str] =
-    &["automation", "group", "homeassistant", "scene", "script"];
+pub const INDIRECT_CALL_DOMAINS: &[&str] = &["automation", "group", "homeassistant", "script"];
 
 pub const INPUT_HELPER_DOMAINS: &[&str] = &[
     "input_boolean",
@@ -173,6 +185,50 @@ pub fn entity_domain(entity_id: &str) -> &str {
     entity_id.split('.').next().unwrap_or("")
 }
 
+/// Parse `HOME_ASSISTANT_ALLOWED_ACTIONS`. Empty or unset means no scripts or
+/// automations may be started.
+pub fn parse_allowed_actions(raw: &str) -> Result<Vec<String>, McpError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut actions = Vec::new();
+    for part in trimmed.split(',') {
+        let entry = part.trim();
+        if entry.is_empty() {
+            return Err(McpError::Config(
+                "HOME_ASSISTANT_ALLOWED_ACTIONS must be a comma-separated list of script and automation entity IDs"
+                    .to_string(),
+            ));
+        }
+        let entity_id = validate_entity_id(entry).map_err(|_| {
+            McpError::Config(format!(
+                "HOME_ASSISTANT_ALLOWED_ACTIONS entry '{entry}' must be a script.<object_id> or automation.<object_id> entity ID"
+            ))
+        })?;
+        let domain = entity_domain(&entity_id);
+        if domain != "script" && domain != "automation" {
+            return Err(McpError::Config(format!(
+                "HOME_ASSISTANT_ALLOWED_ACTIONS entry '{entity_id}' must belong to the script or automation domain"
+            )));
+        }
+        if !actions.iter().any(|existing| existing == &entity_id) {
+            actions.push(entity_id);
+        }
+    }
+    Ok(actions)
+}
+
+pub fn allowed_actions_for_domain<'a>(actions: &'a [String], domain: &str) -> Vec<&'a str> {
+    let prefix = format!("{domain}.");
+    actions
+        .iter()
+        .filter(|id| id.starts_with(&prefix))
+        .map(String::as_str)
+        .collect()
+}
+
 /// Parse `HOME_ASSISTANT_OWNER_DEVICES`. Empty or unset means no notify targets.
 pub fn parse_owner_devices(raw: &str) -> Result<Vec<String>, McpError> {
     let trimmed = raw.trim();
@@ -249,58 +305,14 @@ fn collect_entity_id_value(
     }
 }
 
-fn collect_notify_targets(
-    service: &str,
-    entity_ids: &[String],
-    service_data: &serde_json::Map<String, serde_json::Value>,
-) -> Result<Vec<String>, McpError> {
-    let mut targets = entity_ids.to_vec();
-
-    if let Some(value) = service_data.get("target") {
-        match value {
-            serde_json::Value::Null => {}
-            serde_json::Value::String(s) => {
-                let trimmed = s.trim();
-                if trimmed.contains('.') {
-                    targets.push(validate_entity_id(trimmed)?);
-                } else {
-                    targets.push(validate_entity_id(&format!("notify.{trimmed}"))?);
-                }
-            }
-            serde_json::Value::Array(items) => {
-                for item in items {
-                    let Some(s) = item.as_str() else {
-                        return Err(McpError::Validation(
-                            "notify target entries must be strings".to_string(),
-                        ));
-                    };
-                    let trimmed = s.trim();
-                    if trimmed.contains('.') {
-                        targets.push(validate_entity_id(trimmed)?);
-                    } else {
-                        targets.push(validate_entity_id(&format!("notify.{trimmed}"))?);
-                    }
-                }
-            }
-            _ => {
-                return Err(McpError::Validation(
-                    "notify target must be a string or an array of strings".to_string(),
-                ))
-            }
-        }
+/// True if any text inside the value asks for text to speech.
+fn asks_for_speech(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => s.trim().to_lowercase().starts_with("media-source://tts"),
+        serde_json::Value::Array(items) => items.iter().any(asks_for_speech),
+        serde_json::Value::Object(map) => map.values().any(asks_for_speech),
+        _ => false,
     }
-
-    if targets.is_empty()
-        && service != "send_message"
-        && service != "notify"
-        && service != "persistent_notification"
-    {
-        targets.push(validate_entity_id(&format!("notify.{service}"))?);
-    }
-
-    targets.sort();
-    targets.dedup();
-    Ok(targets)
 }
 
 /// Decide whether `call_service` may run. Refusals happen before any upstream call.
@@ -310,15 +322,8 @@ pub fn authorize_call_service(
     entity_id: Option<&str>,
     service_data: &serde_json::Map<String, serde_json::Value>,
     owner_devices: &[String],
+    confirm_sensitive: bool,
 ) -> Result<(), McpError> {
-    for field in UNKNOWN_TARGET_FIELDS {
-        if service_data.contains_key(*field) {
-            return Err(McpError::Forbidden(format!(
-                "call_service refuses '{field}' because the affected devices cannot be known"
-            )));
-        }
-    }
-
     let entity_ids = collect_entity_ids(entity_id, service_data)?;
 
     for eid in &entity_ids {
@@ -360,47 +365,60 @@ pub fn authorize_call_service(
         }
     }
 
+    if SENSITIVE_DOMAINS.contains(&domain) {
+        if !confirm_sensitive {
+            return Err(McpError::Forbidden(format!(
+                "domain '{domain}' is sensitive and requires explicit confirm_sensitive=true"
+            )));
+        }
+        let by_group = UNKNOWN_TARGET_FIELDS
+            .iter()
+            .any(|field| service_data.contains_key(*field));
+        if entity_ids.is_empty() || by_group {
+            return Err(McpError::Forbidden(format!(
+                "domain '{domain}' requires the exact entity_id"
+            )));
+        }
+    }
+    if domain == "scene" && service != "turn_on" {
+        return Err(McpError::Forbidden(
+            "only scene.turn_on is allowed".to_string(),
+        ));
+    }
+    if service_data.values().any(asks_for_speech) {
+        return Err(McpError::Forbidden(
+            "call_service refuses spoken text because it reaches a person".to_string(),
+        ));
+    }
+
     Ok(())
 }
 
+/// Two forms pass. The service itself is a listed device and nothing else names
+/// a receiver, or `send_message` names only listed devices.
 fn authorize_owner_notify(
     service: &str,
     entity_ids: &[String],
     service_data: &serde_json::Map<String, serde_json::Value>,
     owner_devices: &[String],
 ) -> Result<(), McpError> {
-    if owner_devices.is_empty() {
-        return Err(McpError::Forbidden(
-            "notify is refused because HOME_ASSISTANT_OWNER_DEVICES is empty".to_string(),
-        ));
+    let names_receiver = |field: &&str| service_data.contains_key(*field);
+    let listed = |id: &String| owner_devices.contains(id);
+    let allowed = if ["target", "area_id", "device_id", "label_id", "floor_id"]
+        .iter()
+        .any(names_receiver)
+    {
+        false
+    } else if service == "send_message" {
+        !entity_ids.is_empty() && entity_ids.iter().all(listed)
+    } else {
+        entity_ids.is_empty() && listed(&format!("notify.{service}"))
+    };
+    if allowed {
+        return Ok(());
     }
-
-    let targets = collect_notify_targets(service, entity_ids, service_data)?;
-    if targets.is_empty() {
-        return Err(McpError::Forbidden(
-            "notify requires a target that is listed in HOME_ASSISTANT_OWNER_DEVICES".to_string(),
-        ));
-    }
-
-    for target in &targets {
-        if entity_domain(target) != "notify" {
-            return Err(McpError::Forbidden(format!(
-                "notify target '{target}' must be a notify entity"
-            )));
-        }
-        if !owner_devices.iter().any(|allowed| allowed == target) {
-            return Err(McpError::Forbidden(format!(
-                "notify target '{target}' is not listed in HOME_ASSISTANT_OWNER_DEVICES"
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Indirect write tools whose recipients cannot be known in advance.
-pub fn refuse_indirect_write(tool: &str) -> McpError {
-    McpError::Forbidden(format!(
-        "{tool} is refused because the actions it starts can reach a person and the recipients cannot be known"
+    Err(McpError::Forbidden(
+        "notify reaches only devices that are listed in HOME_ASSISTANT_OWNER_DEVICES".to_string(),
     ))
 }
 

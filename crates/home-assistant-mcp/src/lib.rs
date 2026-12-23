@@ -25,9 +25,9 @@ mod tests {
     use crate::config::{HomeAssistantConfig, SERVICE_NAME, SERVICE_VERSION};
     use crate::tools::{register_tools, TOOL_COUNT};
     use crate::validate::{
-        authorize_call_service, is_allowed_call_service_domain, parse_owner_devices,
-        sanitize_log_line, validate_domain, validate_entity_id, validate_event_type,
-        ALLOWED_CALL_SERVICE_DOMAINS,
+        authorize_call_service, is_allowed_call_service_domain, parse_allowed_actions,
+        parse_owner_devices, sanitize_log_line, validate_domain, validate_entity_id,
+        validate_event_type, ALLOWED_CALL_SERVICE_DOMAINS,
     };
 
     const MOCK_HA_TOKEN: &str = "example-ha-long-lived-token-12345";
@@ -273,12 +273,23 @@ mod tests {
         audit: AuditLogger,
         owner_devices: Vec<String>,
     ) -> (ToolRegistry, HomeAssistantClient) {
+        build_test_registry_with_lists(base_url, token, audit, owner_devices, Vec::new())
+    }
+
+    fn build_test_registry_with_lists(
+        base_url: String,
+        token: &str,
+        audit: AuditLogger,
+        owner_devices: Vec<String>,
+        allowed_actions: Vec<String>,
+    ) -> (ToolRegistry, HomeAssistantClient) {
         let cfg = HomeAssistantConfig {
             base_url,
             token: token.to_string(),
             tls_fingerprint: None,
             timeout_secs: 5,
             owner_devices,
+            allowed_actions,
         };
         let client = HomeAssistantClient::new(cfg).unwrap();
         let mut reg = ToolRegistry::new();
@@ -319,6 +330,15 @@ mod tests {
             ]
         );
         assert!(parse_owner_devices("light.kitchen").is_err());
+        assert!(parse_allowed_actions("").unwrap().is_empty());
+        assert_eq!(
+            parse_allowed_actions("script.movie_mode, automation.evening_lights").unwrap(),
+            vec![
+                "script.movie_mode".to_string(),
+                "automation.evening_lights".to_string()
+            ]
+        );
+        assert!(parse_allowed_actions("light.kitchen").is_err());
 
         let empty_owner: Vec<String> = Vec::new();
         assert!(authorize_call_service(
@@ -326,7 +346,8 @@ mod tests {
             "turn_on",
             Some("light.living_room"),
             &serde_json::Map::new(),
-            &empty_owner
+            &empty_owner,
+            false,
         )
         .is_ok());
         assert!(authorize_call_service(
@@ -334,7 +355,8 @@ mod tests {
             "send_message",
             Some("notify.owner_phone"),
             &serde_json::Map::new(),
-            &empty_owner
+            &empty_owner,
+            false,
         )
         .is_err());
         assert!(authorize_call_service(
@@ -342,7 +364,8 @@ mod tests {
             "turn_on",
             Some("script.movie_mode"),
             &serde_json::Map::new(),
-            &empty_owner
+            &empty_owner,
+            false,
         )
         .is_err());
 
@@ -353,7 +376,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registry_has_16_tools_with_correct_annotations() {
+    async fn registry_has_default_tools_with_correct_annotations() {
         let (base_url, _) = spawn_mock_ha().await;
         let (reg, _) = build_test_registry(base_url, MOCK_HA_TOKEN, AuditLogger::new(SERVICE_NAME));
         assert_eq!(reg.len(), TOOL_COUNT);
@@ -367,7 +390,10 @@ mod tests {
             .filter(|d| !d.annotations.read_only_hint && d.annotations.destructive_hint)
             .count();
         assert_eq!(ro_count, 11);
-        assert_eq!(write_count, 5);
+        assert_eq!(write_count, 2);
+        assert!(reg.get("fire_event").is_none());
+        assert!(reg.get("run_script").is_none());
+        assert!(reg.get("trigger_automation").is_none());
     }
 
     #[tokio::test]
@@ -511,7 +537,8 @@ mod tests {
             .call(json!({
                 "domain": "lock",
                 "service": "lock",
-                "entity_id": "lock.front_door"
+                "entity_id": "lock.front_door",
+                "confirm_sensitive": true
             }))
             .await
             .unwrap();
@@ -527,27 +554,9 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(matches!(
-            reg.get("fire_event")
-                .unwrap()
-                .call(json!({ "event_type": "scene_updated", "event_data": { "source": "mcp" } }))
-                .await,
-            Err(McpError::Forbidden(_))
-        ));
-        assert!(matches!(
-            reg.get("trigger_automation")
-                .unwrap()
-                .call(json!({ "entity_id": "automation.evening_lights" }))
-                .await,
-            Err(McpError::Forbidden(_))
-        ));
-        assert!(matches!(
-            reg.get("run_script")
-                .unwrap()
-                .call(json!({ "entity_id": "script.movie_mode" }))
-                .await,
-            Err(McpError::Forbidden(_))
-        ));
+        assert!(reg.get("fire_event").is_none());
+        assert!(reg.get("trigger_automation").is_none());
+        assert!(reg.get("run_script").is_none());
 
         reg.get("set_input_helper")
             .unwrap()
@@ -583,7 +592,7 @@ mod tests {
 
         let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
         let audit_lines: Vec<&str> = audit_contents.lines().collect();
-        assert_eq!(audit_lines.len(), 10);
+        assert_eq!(audit_lines.len(), 7);
         let refused = audit_lines
             .iter()
             .filter(|line| serde_json::from_str::<Value>(line).unwrap()["outcome"] == "refused")
@@ -592,7 +601,7 @@ mod tests {
             .iter()
             .filter(|line| serde_json::from_str::<Value>(line).unwrap()["outcome"] == "ok")
             .count();
-        assert_eq!(refused, 4);
+        assert_eq!(refused, 1);
         assert_eq!(ok, 6);
         for line in audit_lines {
             let parsed: Value = serde_json::from_str(line).unwrap();
@@ -716,6 +725,114 @@ mod tests {
         assert_eq!(mock.calls.lock().unwrap().len(), 1);
     }
 
+    /// Runs `call_service` with one owner device and tells whether the call reached
+    /// Home Assistant.
+    async fn call_service_passes(args: Value) -> bool {
+        let (base_url, mock) = spawn_mock_ha().await;
+        let (reg, _) = build_test_registry_with_owner_devices(
+            base_url,
+            MOCK_HA_TOKEN,
+            AuditLogger::new(SERVICE_NAME),
+            vec!["notify.owner_phone".to_string()],
+        );
+        let result = reg.get("call_service").unwrap().call(args).await;
+        let reached = !mock.calls.lock().unwrap().is_empty();
+        assert!(reached || matches!(result, Err(McpError::Forbidden(_))));
+        reached
+    }
+
+    #[tokio::test]
+    async fn notify_reaches_only_the_listed_device() {
+        for args in [
+            json!({ "service": "owner_phone", "service_data": { "message": "x" } }),
+            json!({ "service": "send_message", "entity_id": "notify.owner_phone", "service_data": { "message": "x" } }),
+        ] {
+            let mut call = args.clone();
+            call["domain"] = json!("notify");
+            assert!(call_service_passes(call).await, "should pass: {args}");
+        }
+        for args in [
+            json!({ "service": "someone_else", "service_data": { "message": "x" } }),
+            json!({ "service": "someone_else", "service_data": { "message": "x", "target": "notify.owner_phone" } }),
+            json!({ "service": "someone_else", "service_data": { "message": "x", "target": ["owner_phone"] } }),
+            json!({ "service": "someone_else", "entity_id": "notify.owner_phone", "service_data": { "message": "x" } }),
+            json!({ "service": "owner_phone", "service_data": { "message": "x", "target": "someone_else" } }),
+            json!({ "service": "notify", "service_data": { "message": "x", "target": "notify.owner_phone" } }),
+            json!({ "service": "send_message", "service_data": { "message": "x", "entity_id": ["notify.owner_phone", "notify.someone_else"] } }),
+            json!({ "service": "send_message", "entity_id": "notify.owner_phone", "service_data": { "message": "x", "area_id": "kitchen" } }),
+        ] {
+            let mut call = args.clone();
+            call["domain"] = json!("notify");
+            assert!(
+                !call_service_passes(call).await,
+                "should be refused: {args}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn locks_alarms_and_covers_need_the_confirm_and_the_exact_entity() {
+        for (domain, service) in [
+            ("lock", "unlock"),
+            ("alarm_control_panel", "alarm_disarm"),
+            ("cover", "open_cover"),
+            ("valve", "open_valve"),
+        ] {
+            let entity = format!("{domain}.front");
+            let call = json!({ "domain": domain, "service": service, "entity_id": entity });
+            assert!(
+                !call_service_passes(call.clone()).await,
+                "{domain} without the confirm"
+            );
+
+            let mut confirmed = call.clone();
+            confirmed["confirm_sensitive"] = json!(true);
+            assert!(
+                call_service_passes(confirmed.clone()).await,
+                "{domain} with the confirm"
+            );
+
+            confirmed["service_data"] = json!({ "area_id": "hall" });
+            assert!(
+                !call_service_passes(confirmed).await,
+                "{domain} for a whole area"
+            );
+
+            let nameless =
+                json!({ "domain": domain, "service": service, "confirm_sensitive": true });
+            assert!(
+                !call_service_passes(nameless).await,
+                "{domain} without an entity"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn everyday_calls_keep_working() {
+        let area = json!({ "domain": "light", "service": "turn_off", "service_data": { "area_id": "kitchen" } });
+        assert!(call_service_passes(area).await, "lights of one room");
+        let scene = json!({ "domain": "scene", "service": "turn_on", "entity_id": "scene.dinner", "confirm_sensitive": true });
+        assert!(call_service_passes(scene).await, "a scene");
+        let apply = json!({ "domain": "scene", "service": "apply", "entity_id": "scene.dinner", "confirm_sensitive": true,
+            "service_data": { "entities": { "lock.front": "unlocked" } } });
+        assert!(
+            !call_service_passes(apply).await,
+            "a scene made up on the spot"
+        );
+    }
+
+    #[tokio::test]
+    async fn spoken_text_is_refused() {
+        let id = "media-source://tts/tts.home?message=hello";
+        for data in [
+            json!({ "media_content_id": id, "media_content_type": "music" }),
+            json!({ "media": { "media_content_id": id, "media_content_type": "music" } }),
+        ] {
+            let call = json!({ "domain": "media_player", "service": "play_media", "entity_id": "media_player.kitchen", "service_data": data });
+            assert!(!call_service_passes(call).await);
+        }
+    }
+
     #[tokio::test]
     async fn mcp_endpoint_enforces_auth_and_dispatches_tools_list() {
         let (base_url, _) = spawn_mock_ha().await;
@@ -827,17 +944,6 @@ mod tests {
                 }),
                 true,
             ),
-            ("fire_event", json!({ "event_type": "custom_event" }), true),
-            (
-                "trigger_automation",
-                json!({ "entity_id": "automation.evening_lights" }),
-                true,
-            ),
-            (
-                "run_script",
-                json!({ "entity_id": "script.movie_mode" }),
-                true,
-            ),
             (
                 "set_input_helper",
                 json!({ "entity_id": "input_boolean.guest_mode", "value": true }),
@@ -913,6 +1019,79 @@ mod tests {
                 }))
                 .await;
             assert!(matches!(result, Err(McpError::Forbidden(_))));
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), before);
+        }
+
+        assert!(refuse_reg.get("fire_event").is_none());
+        assert!(refuse_reg.get("run_script").is_none());
+        assert!(refuse_reg.get("trigger_automation").is_none());
+    }
+
+    #[tokio::test]
+    async fn allowed_actions_table_covers_empty_listed_and_unlisted_ids() {
+        let (empty_base, _port, empty_hits) =
+            mcp_core::test_support::spawn_counting_tcp_upstream().await;
+        let (empty_reg, _) =
+            build_test_registry(empty_base, MOCK_HA_TOKEN, AuditLogger::new(SERVICE_NAME));
+        assert!(empty_reg.get("run_script").is_none());
+        assert!(empty_reg.get("trigger_automation").is_none());
+        assert_eq!(empty_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let (listed_base, mock) = spawn_mock_ha().await;
+        let (listed_reg, _) = build_test_registry_with_lists(
+            listed_base,
+            MOCK_HA_TOKEN,
+            AuditLogger::new(SERVICE_NAME),
+            Vec::new(),
+            vec![
+                "script.movie_mode".to_string(),
+                "automation.evening_lights".to_string(),
+            ],
+        );
+        listed_reg
+            .get("run_script")
+            .unwrap()
+            .call(json!({ "entity_id": "script.movie_mode" }))
+            .await
+            .unwrap();
+        listed_reg
+            .get("trigger_automation")
+            .unwrap()
+            .call(json!({ "entity_id": "automation.evening_lights" }))
+            .await
+            .unwrap();
+        let listed_calls = mock.calls.lock().unwrap().clone();
+        assert_eq!(listed_calls.len(), 2);
+        assert!(listed_calls
+            .iter()
+            .any(|call| call.contains("skip_condition") && call.contains("false")));
+
+        let (refuse_base, _port, hits) =
+            mcp_core::test_support::spawn_counting_tcp_upstream().await;
+        let (refuse_reg, _) = build_test_registry_with_lists(
+            refuse_base,
+            MOCK_HA_TOKEN,
+            AuditLogger::new(SERVICE_NAME),
+            Vec::new(),
+            vec![
+                "script.movie_mode".to_string(),
+                "automation.evening_lights".to_string(),
+            ],
+        );
+        for (tool, entity_id) in [
+            ("run_script", "script.other_script"),
+            ("trigger_automation", "automation.other_rule"),
+        ] {
+            let before = hits.load(std::sync::atomic::Ordering::SeqCst);
+            let result = refuse_reg
+                .get(tool)
+                .unwrap()
+                .call(json!({ "entity_id": entity_id }))
+                .await;
+            assert!(
+                matches!(result, Err(McpError::Forbidden(_))),
+                "{tool} must refuse an ID that is not listed"
+            );
             assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), before);
         }
     }

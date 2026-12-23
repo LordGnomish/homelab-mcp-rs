@@ -8,15 +8,18 @@ use urlencoding::encode;
 
 use crate::client::HomeAssistantClient;
 use crate::validate::{
-    authorize_call_service, refuse_indirect_write, sanitize_log_line, validate_domain,
-    validate_entity_id, validate_entity_with_domain, validate_event_type, validate_iso_timestamp,
-    validate_prefix, validate_service, validate_template, ALLOWED_CALL_SERVICE_DOMAINS,
-    INPUT_HELPER_DOMAINS,
+    allowed_actions_for_domain, authorize_call_service, sanitize_log_line, validate_domain,
+    validate_entity_id, validate_entity_with_domain, validate_iso_timestamp, validate_prefix,
+    validate_service, validate_template, ALLOWED_CALL_SERVICE_DOMAINS, INPUT_HELPER_DOMAINS,
+    SENSITIVE_DOMAINS,
 };
 
-pub const TOOL_COUNT: usize = 16;
+/// Default tool count when `HOME_ASSISTANT_ALLOWED_ACTIONS` is empty:
+/// 11 read-only tools plus `call_service` and `set_input_helper`.
+pub const TOOL_COUNT: usize = 13;
 
-/// Register all 16 Home Assistant MCP tools (11 read-only + 5 validated, audited write tools).
+/// Register Home Assistant MCP tools. `run_script` and `trigger_automation` are
+/// listed only when `HOME_ASSISTANT_ALLOWED_ACTIONS` names at least one matching ID.
 pub fn register_tools(
     registry: &mut ToolRegistry,
     client: HomeAssistantClient,
@@ -57,21 +60,27 @@ pub fn register_tools(
         client: client.clone(),
     });
 
-    // Validated & audited write tools (5)
+    // Validated & audited write tools
     registry.register(CallServiceTool {
         client: client.clone(),
         audit: audit.clone(),
         owner_devices: client.owner_devices().to_vec(),
     });
-    registry.register(FireEventTool {
-        audit: audit.clone(),
-    });
-    registry.register(TriggerAutomationTool {
-        audit: audit.clone(),
-    });
-    registry.register(RunScriptTool {
-        audit: audit.clone(),
-    });
+    let allowed_actions = client.allowed_actions().to_vec();
+    if !allowed_actions_for_domain(&allowed_actions, "automation").is_empty() {
+        registry.register(TriggerAutomationTool {
+            client: client.clone(),
+            audit: audit.clone(),
+            allowed_actions: allowed_actions.clone(),
+        });
+    }
+    if !allowed_actions_for_domain(&allowed_actions, "script").is_empty() {
+        registry.register(RunScriptTool {
+            client: client.clone(),
+            audit: audit.clone(),
+            allowed_actions,
+        });
+    }
     registry.register(SetInputHelperTool { client, audit });
 }
 
@@ -681,8 +690,9 @@ impl ToolHandler for CallServiceTool {
         ToolDefinition {
             name: "call_service".to_string(),
             description: format!(
-                "Call a Home Assistant service (/api/services/<domain>/<service>) on an allow-listed domain ({}). Notify is allowed only for entity IDs listed in HOME_ASSISTANT_OWNER_DEVICES, which is empty by default.",
-                ALLOWED_CALL_SERVICE_DOMAINS.join(", ")
+                "Call a Home Assistant service (/api/services/<domain>/<service>) on an allow-listed domain ({}). Sensitive domains ({}) require confirm_sensitive=true and the exact entity_id. Notify is allowed only for entity IDs listed in HOME_ASSISTANT_OWNER_DEVICES, which is empty by default.",
+                ALLOWED_CALL_SERVICE_DOMAINS.join(", "),
+                SENSITIVE_DOMAINS.join(", ")
             ),
             input_schema: json!({
                 "type": "object",
@@ -690,7 +700,8 @@ impl ToolHandler for CallServiceTool {
                     "domain": { "type": "string" },
                     "service": { "type": "string" },
                     "entity_id": { "type": "string" },
-                    "service_data": { "type": "object" }
+                    "service_data": { "type": "object" },
+                    "confirm_sensitive": { "type": "boolean", "default": false }
                 },
                 "required": ["domain", "service"],
                 "additionalProperties": false
@@ -706,6 +717,7 @@ impl ToolHandler for CallServiceTool {
             .map(validate_entity_id)
             .transpose()?;
         let mut service_data = optional_object(&args, "service_data")?;
+        let confirm_sensitive = optional_bool(&args, "confirm_sensitive")?.unwrap_or(false);
 
         if let Err(err) = authorize_call_service(
             &domain,
@@ -713,6 +725,7 @@ impl ToolHandler for CallServiceTool {
             entity_id.as_deref(),
             &service_data,
             &self.owner_devices,
+            confirm_sensitive,
         ) {
             let target = entity_id
                 .clone()
@@ -745,6 +758,7 @@ impl ToolHandler for CallServiceTool {
             "domain": domain,
             "service": service,
             "entity_id": entity_id,
+            "confirm_sensitive": confirm_sensitive,
             "service_data": Value::Object(service_data),
         });
 
@@ -761,48 +775,10 @@ impl ToolHandler for CallServiceTool {
     }
 }
 
-struct FireEventTool {
-    audit: AuditLogger,
-}
-
-#[async_trait]
-impl ToolHandler for FireEventTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "fire_event".to_string(),
-            description:
-                "Fire a validated custom Home Assistant event via /api/events/<event_type>. Refused because event listeners can reach a person and the recipients cannot be known."
-                    .to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "event_type": { "type": "string" },
-                    "event_data": { "type": "object" }
-                },
-                "required": ["event_type"],
-                "additionalProperties": false
-            }),
-            annotations: ToolAnnotations::destructive(),
-        }
-    }
-
-    async fn call(&self, args: Value) -> Result<Value, McpError> {
-        let event_type = validate_event_type(require_str(&args, "event_type")?)?;
-        let _event_data = optional_object(&args, "event_data")?;
-        let err = refuse_indirect_write("fire_event");
-        self.audit.log(
-            "fire_event",
-            &event_type,
-            "refuse_indirect_write",
-            "refused",
-            &json!({ "event_type": event_type, "error": err.to_string() }),
-        );
-        Err(err)
-    }
-}
-
 struct TriggerAutomationTool {
+    client: HomeAssistantClient,
     audit: AuditLogger,
+    allowed_actions: Vec<String>,
 }
 
 #[async_trait]
@@ -810,12 +786,12 @@ impl ToolHandler for TriggerAutomationTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "trigger_automation".to_string(),
-            description: "Trigger a Home Assistant automation entity (automation.*). Refused because the automation can reach a person and the recipients cannot be known.".to_string(),
+            description: "Trigger a listed Home Assistant automation entity (automation.*). Conditions are respected unless skip_condition=true.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "entity_id": { "type": "string", "description": "Automation entity ID (automation.*)" },
-                    "skip_condition": { "type": "boolean", "default": true }
+                    "skip_condition": { "type": "boolean", "default": false }
                 },
                 "required": ["entity_id"],
                 "additionalProperties": false
@@ -827,21 +803,42 @@ impl ToolHandler for TriggerAutomationTool {
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let entity_id =
             validate_entity_with_domain(require_str(&args, "entity_id")?, "automation")?;
-        let _skip_condition = optional_bool(&args, "skip_condition")?;
-        let err = refuse_indirect_write("trigger_automation");
-        self.audit.log(
+        if !self.allowed_actions.iter().any(|id| id == &entity_id) {
+            let err = McpError::Forbidden(format!(
+                "automation '{entity_id}' is not listed in HOME_ASSISTANT_ALLOWED_ACTIONS"
+            ));
+            self.audit.log(
+                "trigger_automation",
+                &entity_id,
+                "allowed_actions",
+                "refused",
+                &json!({ "entity_id": entity_id, "error": err.to_string() }),
+            );
+            return Err(err);
+        }
+        let skip_condition = optional_bool(&args, "skip_condition")?.unwrap_or(false);
+        let payload = json!({
+            "entity_id": entity_id,
+            "skip_condition": skip_condition,
+        });
+
+        audited_write(
+            &self.client,
+            &self.audit,
             "trigger_automation",
             &entity_id,
-            "refuse_indirect_write",
-            "refused",
-            &json!({ "entity_id": entity_id, "error": err.to_string() }),
-        );
-        Err(err)
+            "/api/services/automation/trigger",
+            &payload,
+            payload.clone(),
+        )
+        .await
     }
 }
 
 struct RunScriptTool {
+    client: HomeAssistantClient,
     audit: AuditLogger,
+    allowed_actions: Vec<String>,
 }
 
 #[async_trait]
@@ -850,7 +847,7 @@ impl ToolHandler for RunScriptTool {
         ToolDefinition {
             name: "run_script".to_string(),
             description:
-                "Execute a Home Assistant script entity (script.*). Refused because the script can reach a person and the recipients cannot be known."
+                "Execute a listed Home Assistant script entity (script.*) with optional variables."
                     .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -867,16 +864,37 @@ impl ToolHandler for RunScriptTool {
 
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let entity_id = validate_entity_with_domain(require_str(&args, "entity_id")?, "script")?;
-        let _variables = optional_object(&args, "variables")?;
-        let err = refuse_indirect_write("run_script");
-        self.audit.log(
+        if !self.allowed_actions.iter().any(|id| id == &entity_id) {
+            let err = McpError::Forbidden(format!(
+                "script '{entity_id}' is not listed in HOME_ASSISTANT_ALLOWED_ACTIONS"
+            ));
+            self.audit.log(
+                "run_script",
+                &entity_id,
+                "allowed_actions",
+                "refused",
+                &json!({ "entity_id": entity_id, "error": err.to_string() }),
+            );
+            return Err(err);
+        }
+        let variables = optional_object(&args, "variables")?;
+        let mut payload = Map::new();
+        payload.insert("entity_id".to_string(), Value::String(entity_id.clone()));
+        if !variables.is_empty() {
+            payload.insert("variables".to_string(), Value::Object(variables));
+        }
+        let payload_val = Value::Object(payload);
+
+        audited_write(
+            &self.client,
+            &self.audit,
             "run_script",
             &entity_id,
-            "refuse_indirect_write",
-            "refused",
-            &json!({ "entity_id": entity_id, "error": err.to_string() }),
-        );
-        Err(err)
+            "/api/services/script/turn_on",
+            &payload_val,
+            payload_val.clone(),
+        )
+        .await
     }
 }
 

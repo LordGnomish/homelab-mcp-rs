@@ -1,6 +1,6 @@
 use mcp_core::error::McpError;
 
-use crate::validate::parse_owner_devices;
+use crate::validate::{parse_allowed_actions, parse_owner_devices};
 
 pub const SERVICE_NAME: &str = "home-assistant-mcp";
 pub const SERVICE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -16,6 +16,8 @@ pub struct HomeAssistantConfig {
     pub timeout_secs: u64,
     /// Notify entity IDs that belong to the owner. Empty by default.
     pub owner_devices: Vec<String>,
+    /// Script and automation entity IDs the owner allows. Empty by default.
+    pub allowed_actions: Vec<String>,
 }
 
 impl HomeAssistantConfig {
@@ -49,6 +51,9 @@ impl HomeAssistantConfig {
         let owner_devices = parse_owner_devices(
             &std::env::var("HOME_ASSISTANT_OWNER_DEVICES").unwrap_or_default(),
         )?;
+        let allowed_actions = parse_allowed_actions(
+            &std::env::var("HOME_ASSISTANT_ALLOWED_ACTIONS").unwrap_or_default(),
+        )?;
 
         Ok(Self {
             base_url,
@@ -56,6 +61,7 @@ impl HomeAssistantConfig {
             tls_fingerprint,
             timeout_secs,
             owner_devices,
+            allowed_actions,
         })
     }
 }
