@@ -147,16 +147,19 @@ The owner's rule of 23 December 2026. This item comes before all other open item
 
 ### R23. Send after the owner's approval
 
-The owner's decision of 23 December 2026: sending is fine, but always with the owner's approval.
+The owner's decision of 23 December 2026: sending is fine, but always with the owner's approval. W13 in `whatsapp-mcp` follows the same rules.
 
-- **Where:** `crates/mcp-core` for the queue, `crates/proton-mcp` as the first server that uses it.
+- **Where:** `crates/mcp-core` for the queue and the page, `crates/proton-mcp` as the first server that uses them.
+- **How it feels:** the assistant prepares a mail and gives the owner a link. The owner opens a small page, sees who gets what, and presses send. Nothing else can send.
 - **Must:**
-  - A tool that wants to reach a person stores the message in the server and answers "waiting for the owner". It sends nothing. Receivers, subject and text cannot be changed afterwards. An entry expires, and the number of waiting entries is limited.
-  - Approving is not an MCP tool. It is a separate address with its own token. That token differs from the MCP token, otherwise the server does not start. Without the token nothing can be approved or sent.
-  - An approval names the entry and a checksum of what the owner saw. The server sends exactly the stored message, once. Two approvals at the same time send one message.
+  - A tool that wants to reach a person stores the message in the server and answers with an id and the address of the page. It sends nothing. Receivers, subject, text and attachments cannot be changed afterwards. An entry expires, and the number of waiting entries is limited.
+  - The page belongs to the server that sends and has its own address. It shows all receivers, the subject and the full text as plain text, and the buttons send and reject.
+  - Only the owner gets in. The server checks the Cloudflare Access token itself: signature, audience, issuer, time, and the owner's e-mail address from the settings. A service token carries no e-mail address and is refused. The MCP token does not work there. Without these settings nothing can be approved.
+  - A button works only with a one-time value from the page. The page cannot be shown inside another page.
+  - Send means exactly the stored message, once. Two clicks at the same time send one message.
   - "The owner said yes" in a tool call is not an approval, because the server cannot know who said it.
   - Every step is in the audit log, without the text.
-- **Done when:** tests show that nothing goes out without an approval, with a wrong token, with the MCP token, with a changed text and after the time limit. An approved message goes out once.
+- **Done when:** tests show that nothing goes out without the page, with a service token, with the MCP token, with another e-mail address, with a bad signature, without the one-time value and after the time limit. An approved message goes out once.
 
 ## Later
 
