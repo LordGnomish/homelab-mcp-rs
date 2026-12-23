@@ -22,7 +22,8 @@ The owner's rule of 23 December 2026. This item comes before all other open item
 - **Must:**
   - No tool sends a mail, a message, an invitation or a share notice to a person. The server prepares it, the owner sends it.
   - A `confirm_*` field is not an approval, because the model fills it in.
-  - Home Assistant: `call_service` works from a list of allowed domains, not from a list of sensitive ones. Services that send text to people are not on it. A setting may name the owner's own devices, it is empty by default. Indirect ways count too, see R6.
+  - Home Assistant: a list of allowed domains decides what `call_service` can call at all. The confirm for sensitive domains stays on top of it. Services that send text to people are not on the list, and text that is read out loud counts as text. A setting may name the owner's own devices, it is empty by default. Such a device never opens the way for another receiver.
+  - Scenes cannot carry a text, so `scene.turn_on` stays possible, with the confirm until R6. Scripts and automations can send, so only those that the owner names in a setting on the machine can be started. That list is empty by default, and a tool that could never succeed is not listed.
   - Nextcloud: `create_share` refuses shares that notify a person or a group. Public links follow R9.
   - Proton Mail stays draft-only. The unused SMTP setting goes away.
 - **Done when:** a table test in each of the three servers names every tool and shows that none of them can send to a person, with zero upstream calls for each refused one.
@@ -108,16 +109,14 @@ The owner's rule of 23 December 2026. This item comes before all other open item
 - **Where:** `crates/adguard-mcp/src/tools.rs:425-470` and `490-570`.
 - **Must:** adding a rule is refused when the current rule list cannot be read, so existing rules are never lost. `toggle_filtering` keeps the current interval when none is given. Switching protection off needs a confirm.
 
-### R11. Proton Mail (run, except where noted)
+### R11. Proton Mail: large mailboxes and moving many messages (run, except where noted)
 
-- **Where:** `crates/proton-mcp/src/imap.rs`, `src/validate.rs`, `src/config.rs:316`.
-- **Now and must:**
-  - A mailbox with 12,000 messages works, one with 13,000 fails, because the list of all message ids has to fit in 64 KB (`imap.rs:23`, `527`). Ask only for the newest messages.
-  - The address check accepts two addresses in one entry, because a dot in the pattern is not escaped (`validate.rs:24`). One entry must be one address.
-  - Return `uid_validity` with every message and check it before a move or a flag change, so a rebuilt mailbox cannot hit the wrong message. (read)
-  - Folder names with letters outside ASCII need the IMAP encoding in both directions. (read)
-  - Fetch only the text part. Today the whole message is loaded, up to 25 MB, in a container with 64 MB. (read)
-  - Read-only by default (R3). Say in the README that mail text is written by strangers and that this server should not share a client profile with tools that change things.
+- **Where:** `crates/proton-mcp/src/imap.rs`, `src/tools/`.
+- **Must:**
+  - Ask only for the newest messages. The list of all message ids does not have to fit into one answer.
+  - Return `uid_validity` with every message. The tools that move or flag messages require it and refuse if it has changed, so a rebuilt mailbox cannot hit the wrong message. (read)
+  - Moving many messages in one call is possible up to a fixed number. The answer and the audit line say which messages moved and which did not. The tool is marked destructive.
+- **Done when:** a mailbox with 13,000 messages can be listed. A changed `uid_validity` leads to no move and no flag change. A move that stops halfway is reported as such.
 
 ### R12. Immich 3 (read)
 
@@ -135,6 +134,16 @@ The owner's rule of 23 December 2026. This item comes before all other open item
 - **Why:** this is the reason R2, R8 and R12 were not noticed. The fake upstreams accept any body.
 - **Must:** store the published OpenAPI file, with its version, for each vendor that has one. In tests, the fake upstream checks path, query and body against it. For Postgres (teslamate-mcp) run the queries against a real database in CI.
 - **Do this together with R2,** then add the other vendors one by one.
+
+### R22. Proton Mail: addresses, folder names and size (run, except where noted)
+
+- **Where:** `crates/proton-mcp/src/validate.rs`, `src/imap.rs`, `README.md`.
+- **Must:**
+  - One entry in a list of receivers is exactly one address.
+  - Folder names with letters outside ASCII use the IMAP encoding in both directions. (read)
+  - Only the text part of a message is loaded, not the whole message with its attachments. (read)
+  - Read-only by default (R3). The README says that mail text is written by strangers and that this server should not share a client profile with tools that change things.
+- **Done when:** there is one test for each of the first three points, and the README has the note.
 
 ## Later
 
