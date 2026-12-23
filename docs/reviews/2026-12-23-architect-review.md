@@ -1,0 +1,138 @@
+# Architect review of `main`, 23 December 2026
+
+Commit reviewed: `aa37ff4`. All 13 crates were read.
+
+"Run" means the behaviour was reproduced with a local fake upstream, or checked against the vendor's published API file. "Read" means code and vendor documentation only.
+
+## Summary
+
+The base is good and can stay as it is: TLS pinning, the constant-time token check, the ID checks, and the pinned Actions and base images.
+
+The weak part is between a valid request and the real device. A tool can answer "ok" while the device got something else. The tests do not notice, because the fake upstreams accept any body.
+
+Work through the items in order. One item is one pull request. The rules are in `AGENTS.md`.
+
+## First
+
+### R1. Refuse arguments the tool does not know (run)
+
+- **Where:** `crates/mcp-core/src/protocol.rs` (`ToolRegistry`). Only evcc-mcp and home-assistant-mcp set `additionalProperties: false` today.
+- **Now:** a misspelled or unsupported argument is dropped and the call goes ahead.
+- **Must:** check arguments against the tool's own schema in one place, before the handler runs. Unknown field, missing field or wrong type gives error -32602, and nothing is sent upstream.
+- **Done when:** one test loops over every tool of every server, adds a field called `not_a_field`, and gets an error with zero upstream calls.
+
+### R2. UniFi firewall rules must match what was asked (run)
+
+- **Where:** `crates/unifi-mcp/src/tools/write.rs:20-137` (create), `139-247` (update), `249-328` (delete).
+- **Now:** `source_network_ids`, `destination_network_ids` and `source_ports` are offered (lines 35-37) but never sent, so the rule covers the whole zone. The body does not follow Ubiquiti's published schema: `portFilter` belongs inside `trafficFilter`, each address and port item needs a type, `matchOpposite` is missing, and `protocolFilter` needs a protocol object. Update sends back read-only fields.
+- **Must:**
+  - Build the body in the published format for Network 10.2 and later. Refuse older versions with a clear message.
+  - If a restriction cannot be sent, refuse the call. Never create a wider rule than asked.
+  - After a create or update, read the rule back and compare it with the request. Report a difference as an error.
+  - If a BLOCK rule covers IPv4 only, say so in the answer.
+  - Update and delete accept only policies whose origin is `USER_DEFINED`. Anything else, or no origin, is refused.
+- **Done when:** each body is checked in tests against the stored OpenAPI file (see R14), and there is one test per input field that proves the field is in the body.
+
+### R3. One write switch for all servers (run)
+
+- **Where:** `crates/mcp-core`, then every server.
+- **Now:** unifi, home-assistant, nextcloud, adguard, paperless and immich have no read-only switch. Where a switch exists, writes are on by default. The `confirm_*` fields are filled in by the model itself, so they stop slips, not wrong decisions.
+- **Must:** one switch in the core, on by default, based on `read_only_hint`. In read-only mode write tools are neither listed nor callable. A value that is not a clear yes or no stops the start. The old names keep working for one release.
+- **Done when:** one table test covers every server with: not set, `true`, `false`, and a bad value.
+
+### R4. Write the audit line before the call (run)
+
+- **Where:** `crates/mcp-core/src/audit.rs:102-115`, `crates/mcp-core/src/server.rs` (`TimeoutLayer`), every write tool.
+- **Now:** the line is written when the upstream call returns. If the request is cut off before that, the change may be made without a trace. A log file that cannot be written gives no warning.
+- **Must:**
+  - Write an `intent` line before the upstream call and a `result` line after it, with the same id.
+  - Refuse the write if the `intent` line cannot be stored.
+  - Say what changed, with old and new value, not only which object.
+  - Add `code`, `pin`, `psk` and `passphrase` to the redaction list (`audit.rs:9-20`).
+- **Done when:** a test cuts the client connection during a slow upstream call and still finds the `intent` line.
+
+### R5. Upstream secrets stay out of answers (run)
+
+- **Where:** `crates/unifi-mcp/src/tools/read.rs:515-545`, then all read tools that pass on raw upstream data.
+- **Must:** read tools return a fixed list of fields. As a second net, the core drops any key that starts with `x_` or names a password, key, token or secret.
+- **Done when:** the fake upstream puts a marker in every secret field, and no tool answer contains the marker.
+
+### R6. Home Assistant: the confirm rule covers indirect calls (run)
+
+- **Where:** `crates/home-assistant-mcp/src/validate.rs:7-17`, `src/tools.rs:682-740` and `trigger_automation`.
+- **Must:**
+  - Apply the rule to the devices that will change, not only to the domain in the service name. Scenes, scripts, automations and groups count too. If the affected devices cannot be known, ask for the confirm.
+  - `trigger_automation` respects the automation's own conditions unless the caller says otherwise.
+  - Refused calls are written to the audit log.
+  - Add an optional list of allowed entities.
+- **Done when:** there is one test per indirect way, each refused without the confirm.
+
+### R7. Taking a lock off needs the same care as the action behind it (run)
+
+- **Where:** `crates/hetzner-mcp/src/tools/write.rs:372-460` (`change_server_protection`), `15-78` (`power_action_server`).
+- **Now:** Hetzner's delete protection can be switched off without a confirm, and clients see the tool as not destructive. The list of protected servers is not checked for power actions.
+- **Must:** switching protection off needs the exact `confirm_server_name`, as `delete_server` does. Put it in a separate tool marked destructive, or leave it out. Servers in `HETZNER_PROTECTED_SERVERS` refuse shutdown, reboot and poweroff.
+- **Done when:** both cases have a test with zero upstream calls.
+
+## Next
+
+### R8. UniFi switch ports (run)
+
+- **Where:** `crates/unifi-mcp/src/tools/write.rs:330-482`.
+- **Now:** a call with only `native_vlan_id` changes nothing and answers "ok". A port number the switch does not have is accepted. If the uplink check has no data, it lets the call through.
+- **Must:** find the network for the VLAN id or refuse. Refuse unknown ports. No data in a safety check means no. Read the port back after the change.
+
+### R9. Nextcloud (run)
+
+- **Where:** `crates/nextcloud-mcp/src/client.rs`, `src/tools.rs:398-500`.
+- **Must:**
+  - Public links are read-only unless asked otherwise, and need an expiry date or a password plus a confirm. The audit line says which path was shared, with which rights.
+  - `list_files` returns decoded names that can be used in the next call. It does not count the folder itself.
+  - An OCS error inside an HTTP 200 answer is an error.
+
+### R10. AdGuard Home (run)
+
+- **Where:** `crates/adguard-mcp/src/tools.rs:425-470` and `490-570`.
+- **Must:** adding a rule is refused when the current rule list cannot be read, so existing rules are never lost. `toggle_filtering` keeps the current interval when none is given. Switching protection off needs a confirm.
+
+### R11. Proton Mail (run, except where noted)
+
+- **Where:** `crates/proton-mcp/src/imap.rs`, `src/validate.rs`, `src/config.rs:316`.
+- **Now and must:**
+  - A mailbox with 12,000 messages works, one with 13,000 fails, because the list of all message ids has to fit in 64 KB (`imap.rs:23`, `527`). Ask only for the newest messages.
+  - The address check accepts two addresses in one entry, because a dot in the pattern is not escaped (`validate.rs:24`). One entry must be one address.
+  - Return `uid_validity` with every message and check it before a move or a flag change, so a rebuilt mailbox cannot hit the wrong message. (read)
+  - Folder names with letters outside ASCII need the IMAP encoding in both directions. (read)
+  - Fetch only the text part. Today the whole message is loaded, up to 25 MB, in a container with 64 MB. (read)
+  - Read-only by default (R3). Say in the README that mail text is written by strangers and that this server should not share a client profile with tools that change things.
+
+### R12. Immich 3 (read)
+
+- **Where:** `crates/immich-mcp/src/tools.rs:127-180`, `201-265`.
+- **Must:** follow the version 3 API: `shared` is now `isShared`, albums no longer contain `assets`, and some timeline parameters are gone. State the supported versions in the README and check the version at start.
+
+### R13. Limit what is read from an upstream (run)
+
+- **Where:** the HTTP clients of all servers.
+- **Now:** answers are read into memory without a limit. One Home Assistant list call over a 38 MB answer took the process from 16 to 144 MB. The example gives each container 64 MB.
+- **Must:** one shared limit in the core, with a clear error. Tools that need a small part of a large answer must not keep the rest.
+
+### R14. Test against the vendor's API file (read)
+
+- **Why:** this is the reason R2, R8 and R12 were not noticed. The fake upstreams accept any body.
+- **Must:** store the published OpenAPI file, with its version, for each vendor that has one. In tests, the fake upstream checks path, query and body against it. For Postgres (teslamate-mcp) run the queries against a real database in CI.
+- **Do this together with R2,** then add the other vendors one by one.
+
+## Later
+
+- **R15. metrics-mcp** (run): the 1000-point limit is skipped when dates are given as text (`src/tools.rs:134-150`). Monitor names with letters outside ASCII are garbled. Two monitors with the same name are merged.
+- **R16. teslamate-mcp** (read): `get_vampire_drain` returns hours per state but no battery loss. Values that cannot be decoded become `null` without a hint (`src/client.rs`).
+- **R17. evcc-mcp** (read): in `set_battery_grid_charge_limit` and `set_loadpoint_vehicle` a missing argument means "delete". Ask for an explicit `clear: true`.
+- **R18. unifi-mcp** (run): `get_isp_metrics` calls a path that no longer exists, the current one is `/v1/isp-metrics/...` (`read.rs:460`). `console_id` is offered by many tools and never used. The published maximum for `limit` is 200, not 500 (`tools/mod.rs:17`).
+- **R19. Protocol** (run): `notifications/cancelled` must be answered with 202 and no body (`protocol.rs:187`).
+- **R20. Builds and documents** (read): build with `--locked`. Pin the scanner images in `ci.yml` and `security.yml`, they use `latest`. `SECURITY.md` names a different base image than the Dockerfile.
+
+## Not checked
+
+- How a real UniFi gateway reacts to the body sent today: it may refuse it or ignore parts of it.
+- Whether TeslaMate knows the state `suspended` used in `teslamate-mcp/src/tools.rs:553`.
