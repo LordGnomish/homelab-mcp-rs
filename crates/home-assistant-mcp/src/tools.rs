@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use mcp_core::audit::AuditLogger;
 use mcp_core::error::McpError;
+use mcp_core::project::{drop_secret_keys, project, project_each};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use reqwest::Method;
 use serde_json::{json, Map, Value};
@@ -13,6 +14,50 @@ use crate::validate::{
     validate_service, validate_template, ALLOWED_CALL_SERVICE_DOMAINS, INPUT_HELPER_DOMAINS,
     SENSITIVE_DOMAINS,
 };
+
+fn project_ha_state(value: &Value) -> Value {
+    let mut item = project(
+        value,
+        &[
+            "entity_id",
+            "state",
+            "last_changed",
+            "last_updated",
+            "last_reported",
+            "attributes",
+            "context",
+        ],
+    );
+    if let Some(obj) = item.as_object_mut() {
+        if let Some(attrs) = obj.get("attributes") {
+            obj.insert("attributes".to_string(), drop_secret_keys(attrs));
+        }
+        if let Some(ctx) = obj.get("context") {
+            obj.insert(
+                "context".to_string(),
+                project(ctx, &["id", "parent_id", "user_id"]),
+            );
+        }
+    }
+    item
+}
+
+fn project_ha_history(value: &Value) -> Value {
+    match value {
+        Value::Array(series) => Value::Array(
+            series
+                .iter()
+                .map(|entry| match entry {
+                    Value::Array(points) => {
+                        Value::Array(points.iter().map(project_ha_state).collect())
+                    }
+                    other => project_ha_state(other),
+                })
+                .collect(),
+        ),
+        other => project_ha_state(other),
+    }
+}
 
 /// Tool count with writes on when `HOME_ASSISTANT_ALLOWED_ACTIONS` is empty:
 /// 11 read-only tools plus `call_service` and `set_input_helper`.
@@ -186,9 +231,32 @@ impl ToolHandler for GetConfigTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        self.client
+        let raw = self
+            .client
             .request_json(Method::GET, "/api/config", &[], None)
-            .await
+            .await?;
+        Ok(project(
+            &raw,
+            &[
+                "location_name",
+                "version",
+                "time_zone",
+                "latitude",
+                "longitude",
+                "elevation",
+                "unit_system",
+                "language",
+                "country",
+                "currency",
+                "state",
+                "safe_mode",
+                "recovery_mode",
+                "components",
+                "whitelist_external_dirs",
+                "config_dir",
+                "config_source",
+            ],
+        ))
     }
 }
 
@@ -261,7 +329,11 @@ impl ToolHandler for ListStatesTool {
             .collect();
 
         let total = filtered.len();
-        let states: Vec<Value> = filtered.into_iter().take(limit).collect();
+        let states: Vec<Value> = filtered
+            .into_iter()
+            .take(limit)
+            .map(|item| project_ha_state(&item))
+            .collect();
 
         Ok(json!({
             "total": total,
@@ -297,9 +369,11 @@ impl ToolHandler for GetStateTool {
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let entity_id = validate_entity_id(require_str(&args, "entity_id")?)?;
         let path = format!("/api/states/{}", encode(&entity_id));
-        self.client
+        let raw = self
+            .client
             .request_json(Method::GET, &path, &[], None)
-            .await
+            .await?;
+        Ok(project_ha_state(&raw))
     }
 }
 
@@ -344,9 +418,13 @@ impl ToolHandler for ListServicesTool {
             None => all,
         };
 
+        let services: Vec<Value> = filtered
+            .iter()
+            .map(|item| project(item, &["domain", "services"]))
+            .collect();
         Ok(json!({
-            "count": filtered.len(),
-            "services": filtered,
+            "count": services.len(),
+            "services": services,
         }))
     }
 }
@@ -405,9 +483,11 @@ impl ToolHandler for GetHistoryTool {
             query.push(("significant_changes_only", "1".to_string()));
         }
 
-        self.client
+        let raw = self
+            .client
             .request_json(Method::GET, &path, &query, None)
-            .await
+            .await?;
+        Ok(project_ha_history(&raw))
     }
 }
 
@@ -460,9 +540,23 @@ impl ToolHandler for GetLogbookTool {
             query.push(("entity", eid));
         }
 
-        self.client
+        let raw = self
+            .client
             .request_json(Method::GET, &path, &query, None)
-            .await
+            .await?;
+        Ok(project_each(
+            &raw,
+            &[
+                "entity_id",
+                "state",
+                "when",
+                "name",
+                "message",
+                "domain",
+                "context_id",
+                "context_user_id",
+            ],
+        ))
     }
 }
 
@@ -490,9 +584,9 @@ impl ToolHandler for ListCalendarsTool {
             .client
             .request_json(Method::GET, "/api/calendars", &[], None)
             .await?;
-        let calendars = raw.as_array().cloned().unwrap_or_default();
+        let calendars = project_each(&raw, &["entity_id", "name"]);
         Ok(json!({
-            "count": calendars.len(),
+            "count": calendars.as_array().map(|a| a.len()).unwrap_or(0),
             "calendars": calendars,
         }))
     }
@@ -533,10 +627,23 @@ impl ToolHandler for GetCalendarEventsTool {
             .client
             .request_json(Method::GET, &path, &query, None)
             .await?;
-        let events = raw.as_array().cloned().unwrap_or_default();
+        let events = project_each(
+            &raw,
+            &[
+                "summary",
+                "description",
+                "start",
+                "end",
+                "location",
+                "uid",
+                "recurrence_id",
+                "rrule",
+                "calendar",
+            ],
+        );
         Ok(json!({
             "entity_id": entity_id,
-            "count": events.len(),
+            "count": events.as_array().map(|a| a.len()).unwrap_or(0),
             "events": events,
         }))
     }
@@ -598,9 +705,11 @@ impl ToolHandler for CheckConfigTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        self.client
+        let raw = self
+            .client
             .request_json(Method::POST, "/api/config/core/check_config", &[], None)
-            .await
+            .await?;
+        Ok(project(&raw, &["result", "errors", "warnings"]))
     }
 }
 

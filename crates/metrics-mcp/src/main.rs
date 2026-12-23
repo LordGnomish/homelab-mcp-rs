@@ -177,4 +177,62 @@ monitor_cert_is_valid{monitor_name="web-edge",monitor_type="http",monitor_url="h
         mcp_core::test_support::assert_all_tools_enforce_schema(crate::SERVICE_NAME, &reg, &hits)
             .await;
     }
+
+    async fn spawn_secret_mock_metrics() -> String {
+        let app = Router::new()
+            .route("/metrics", get(|| async { SAMPLE_KUMA_METRICS }))
+            .fallback(get(|uri: axum::http::Uri| async move {
+                let mut body = if uri.path().contains("/label/") {
+                    json!({ "status": "success", "data": ["node_cpu_seconds_total", "up"] })
+                } else if uri.path().contains("/alerts") {
+                    json!({ "status": "success", "data": { "alerts": [] } })
+                } else if uri.path().contains("/rules") {
+                    json!({ "status": "success", "data": { "groups": [] } })
+                } else if uri.path().contains("/targets") {
+                    json!({ "status": "success", "data": { "activeTargets": [], "droppedTargets": [] } })
+                } else {
+                    json!({ "status": "success", "data": { "resultType": "vector", "result": [{ "metric": { "job": "node" }, "value": [1700000000, "0.42"] }] } })
+                };
+                mcp_core::test_support::inject_r5_secret_fields(&mut body);
+                Json(body)
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn read_tools_keep_upstream_secrets_out_of_answers() {
+        let base = spawn_secret_mock_metrics().await;
+        let client = Arc::new(MetricsClient::new_for_test(
+            Some(base.clone()),
+            Some(format!("{base}/metrics")),
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        mcp_core::test_support::assert_read_tools_hide_secret_marker(
+            &reg,
+            &[
+                ("promql_instant_query", json!({ "query": "up" })),
+                (
+                    "promql_range_query",
+                    json!({
+                        "query": "up",
+                        "start": "1700000000",
+                        "end": "1700000060",
+                        "step": "60s"
+                    }),
+                ),
+                ("list_active_alerts", json!({})),
+                ("list_alert_rules", json!({})),
+                ("list_targets", json!({})),
+                ("list_metric_names", json!({})),
+                ("get_uptime_kuma_status", json!({})),
+            ],
+        )
+        .await;
+    }
 }

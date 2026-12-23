@@ -3,6 +3,7 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use mcp_core::args::{opt_bool, opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
+use mcp_core::project::{project, project_each, project_page};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::validate_no_control_chars;
 use regex::Regex;
@@ -64,9 +65,11 @@ impl ToolHandler for PingTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/api/server/ping", &[], None)
-            .await
+            .await?;
+        Ok(project(&raw, &["res"]))
     }
 }
 
@@ -87,9 +90,34 @@ impl ToolHandler for GetServerInfoTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/api/server/about", &[], None)
-            .await
+            .await?;
+        Ok(project(
+            &raw,
+            &[
+                "version",
+                "versionUrl",
+                "build",
+                "buildUrl",
+                "buildImage",
+                "buildImageUrl",
+                "nodejs",
+                "ffmpeg",
+                "imagemagick",
+                "libvips",
+                "exiftool",
+                "repository",
+                "repositoryUrl",
+                "sourceRef",
+                "sourceCommit",
+                "sourceUrl",
+                "thirdPartySourceUrl",
+                "thirdPartyBugFeatureUrl",
+                "licensed",
+            ],
+        ))
     }
 }
 
@@ -110,9 +138,14 @@ impl ToolHandler for GetStorageStatsTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/api/server/statistics", &[], None)
-            .await
+            .await?;
+        Ok(project(
+            &raw,
+            &["photos", "videos", "usage", "usageByUser", "usageRaw"],
+        ))
     }
 }
 
@@ -140,9 +173,32 @@ impl ToolHandler for ListAlbumsTool {
         if let Some(shared) = opt_bool(&args, "shared")? {
             query.push(("shared".to_string(), shared.to_string()));
         }
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/api/albums", &query, None)
-            .await
+            .await?;
+        Ok(project_each(
+            &raw,
+            &[
+                "id",
+                "albumName",
+                "description",
+                "albumThumbnailAssetId",
+                "shared",
+                "isShared",
+                "assetCount",
+                "ownerId",
+                "owner",
+                "createdAt",
+                "updatedAt",
+                "startDate",
+                "endDate",
+                "lastModifiedAssetTimestamp",
+                "hasSharedLink",
+                "isActivityEnabled",
+                "order",
+            ],
+        ))
     }
 }
 
@@ -174,7 +230,54 @@ impl ToolHandler for GetAlbumTool {
             query.push(("withoutAssets".to_string(), wa.to_string()));
         }
         let path = format!("/api/albums/{id}");
-        self.0.request(Method::GET, &path, &query, None).await
+        let raw = self.0.request(Method::GET, &path, &query, None).await?;
+        let mut album = project(
+            &raw,
+            &[
+                "id",
+                "albumName",
+                "description",
+                "albumThumbnailAssetId",
+                "shared",
+                "isShared",
+                "assetCount",
+                "ownerId",
+                "owner",
+                "createdAt",
+                "updatedAt",
+                "startDate",
+                "endDate",
+                "assets",
+                "sharedUsers",
+            ],
+        );
+        if let Some(assets) = raw.get("assets") {
+            if let Some(obj) = album.as_object_mut() {
+                obj.insert(
+                    "assets".to_string(),
+                    project_each(
+                        assets,
+                        &[
+                            "id",
+                            "type",
+                            "originalFileName",
+                            "fileCreatedAt",
+                            "fileModifiedAt",
+                            "updatedAt",
+                            "isFavorite",
+                            "isArchived",
+                            "duration",
+                            "exifInfo",
+                            "thumbhash",
+                            "localDateTime",
+                            "width",
+                            "height",
+                        ],
+                    ),
+                );
+            }
+        }
+        Ok(album)
     }
 }
 
@@ -270,9 +373,39 @@ impl ToolHandler for SearchAssetsTool {
             "/api/search/metadata"
         };
         let payload = Value::Object(body);
-        self.0
+        let raw = self
+            .0
             .request(Method::POST, endpoint, &[], Some(&payload))
-            .await
+            .await?;
+        let mut out = project(&raw, &["albums"]);
+        if let Some(assets) = raw.get("assets") {
+            if let Some(obj) = out.as_object_mut() {
+                let mut assets_out = project(assets, &["total", "count", "nextPage", "facets"]);
+                if let Some(items) = assets.get("items") {
+                    if let Some(aobj) = assets_out.as_object_mut() {
+                        aobj.insert(
+                            "items".to_string(),
+                            project_each(
+                                items,
+                                &[
+                                    "id",
+                                    "type",
+                                    "originalFileName",
+                                    "fileCreatedAt",
+                                    "isFavorite",
+                                    "isArchived",
+                                    "duration",
+                                    "exifInfo",
+                                    "localDateTime",
+                                ],
+                            ),
+                        );
+                    }
+                }
+                obj.insert("assets".to_string(), assets_out);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -314,9 +447,45 @@ impl ToolHandler for ListPeopleTool {
             }
             query.push(("size".to_string(), size.to_string()));
         }
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/api/people", &query, None)
-            .await
+            .await?;
+        let mut out = project(&raw, &["total", "hidden", "hasNextPage"]);
+        if let Some(people) = raw.get("people") {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "people".to_string(),
+                    project_each(
+                        people,
+                        &[
+                            "id",
+                            "name",
+                            "birthDate",
+                            "thumbnailPath",
+                            "isHidden",
+                            "isFavorite",
+                            "updatedAt",
+                            "color",
+                        ],
+                    ),
+                );
+            }
+        } else if raw.as_array().is_some() {
+            return Ok(project_each(
+                &raw,
+                &[
+                    "id",
+                    "name",
+                    "birthDate",
+                    "thumbnailPath",
+                    "isHidden",
+                    "isFavorite",
+                    "updatedAt",
+                ],
+            ));
+        }
+        Ok(out)
     }
 }
 
@@ -351,9 +520,11 @@ impl ToolHandler for GetTimelineBucketsTool {
         if let Some(arch) = opt_bool(&args, "is_archived")? {
             query.push(("isArchived".to_string(), arch.to_string()));
         }
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/api/timeline/buckets", &query, None)
-            .await
+            .await?;
+        Ok(project_page(&raw, &["timeBucket", "count"]))
     }
 }
 

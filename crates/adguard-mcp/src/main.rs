@@ -30,7 +30,7 @@ mod tests {
     use std::sync::Arc;
 
     use axum::http::StatusCode;
-    use axum::routing::{get, post};
+    use axum::routing::{any, get, post};
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
     use serde_json::{json, Value};
@@ -272,5 +272,51 @@ mod tests {
         tools::register_all(&mut reg, client);
         mcp_core::test_support::assert_all_tools_enforce_schema(crate::SERVICE_NAME, &reg, &hits)
             .await;
+    }
+
+    async fn spawn_secret_mock_adguard() -> String {
+        let app = Router::new().fallback(any(|uri: axum::http::Uri| async move {
+            let mut body = if uri.path().contains("rewrite/list") {
+                json!([{ "domain": "app.example.com", "answer": "192.0.2.10" }])
+            } else {
+                json!({
+                    "version": "v0.107.55",
+                    "protection_enabled": true,
+                    "num_dns_queries": 1000,
+                    "data": [{ "question": { "name": "example.com" } }],
+                    "enabled": true,
+                    "user_rules": ["||tracker.example^"],
+                    "ids": ["tiktok"]
+                })
+            };
+            mcp_core::test_support::inject_r5_secret_fields(&mut body);
+            Json(body)
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn read_tools_keep_upstream_secrets_out_of_answers() {
+        let base = spawn_secret_mock_adguard().await;
+        let client = Arc::new(AdGuardClient::new_for_test(base));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        mcp_core::test_support::assert_read_tools_hide_secret_marker(
+            &reg,
+            &[
+                ("get_status", json!({})),
+                ("get_stats", json!({})),
+                ("get_query_log", json!({})),
+                ("get_filtering_status", json!({})),
+                ("list_rewrites", json!({})),
+                ("get_blocked_services", json!({})),
+            ],
+        )
+        .await;
     }
 }

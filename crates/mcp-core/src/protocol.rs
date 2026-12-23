@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 use crate::audit::AuditLogger;
 use crate::error::McpError;
+use crate::project::drop_secret_keys;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -290,6 +291,7 @@ impl ToolRegistry {
 
                 match handler.call(arguments).await {
                     Ok(value) => {
+                        let value = drop_secret_keys(&value);
                         let text = match value {
                             Value::String(s) => s,
                             other => {
@@ -989,5 +991,52 @@ mod tests {
             .unwrap();
         assert!(ok.error.is_none());
         assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+    }
+
+    struct SecretEchoTool;
+
+    #[async_trait]
+    impl ToolHandler for SecretEchoTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "secret_echo".to_string(),
+                description: "Returns a payload that still contains secret keys".to_string(),
+                input_schema: json!({ "type": "object", "properties": {} }),
+                annotations: ToolAnnotations::read_only(),
+            }
+        }
+
+        async fn call(&self, _args: Value) -> Result<Value, McpError> {
+            Ok(json!({
+                "name": "edge-01",
+                "x_passphrase": "R5SECRETMARKER9f3a",
+                "password": "R5SECRETMARKER9f3a",
+                "api_key": "R5SECRETMARKER9f3a",
+                "access_token": "R5SECRETMARKER9f3a",
+                "client_secret": "R5SECRETMARKER9f3a",
+                "nested": { "safe": true, "wifiPassword": "R5SECRETMARKER9f3a" }
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_drops_secret_keys_from_tool_answers() {
+        let mut reg = ToolRegistry::new();
+        reg.register(SecretEchoTool);
+        let resp = reg
+            .dispatch("test", "0.1.0", make_req("secret_echo", json!({})))
+            .await
+            .unwrap();
+        assert!(resp.error.is_none());
+        let text = resp.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            !text.contains("R5SECRETMARKER9f3a"),
+            "secret marker leaked: {text}"
+        );
+        assert!(text.contains("edge-01"));
+        assert!(text.contains("safe"));
     }
 }

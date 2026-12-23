@@ -677,4 +677,71 @@ mod tests {
         mcp_core::test_support::assert_all_tools_enforce_schema(crate::SERVICE_NAME, &reg, &hits)
             .await;
     }
+
+    async fn spawn_secret_mock_hetzner() -> String {
+        let app = Router::new().fallback(get(|| async {
+            let mut body = json!({
+                "servers": [{ "id": 101, "name": "edge-01", "status": "running" }],
+                "server": { "id": 101, "name": "edge-01", "status": "running" },
+                "metrics": { "start": "2026-12-21T00:00:00Z", "end": "2026-12-21T01:00:00Z", "step": 60, "time_series": {} },
+                "firewalls": [{ "id": 1, "name": "edge-fw" }],
+                "firewall": { "id": 1, "name": "edge-fw" },
+                "networks": [{ "id": 2, "name": "lab-net" }],
+                "volumes": [{ "id": 3, "name": "data" }],
+                "floating_ips": [{ "id": 4, "name": "edge-ip", "ip": "192.0.2.10" }],
+                "primary_ips": [{ "id": 5, "name": "edge-primary", "ip": "192.0.2.11" }],
+                "images": [{ "id": 6, "name": "ubuntu", "type": "system" }],
+                "ssh_keys": [{ "id": 7, "name": "laptop", "fingerprint": "aa:bb" }],
+                "actions": [{ "id": 8, "command": "start_server", "status": "success" }],
+                "locations": [{ "id": 9, "name": "fsn1", "city": "Falkenstein" }],
+                "pricing": { "currency": "EUR" },
+                "meta": { "pagination": { "page": 1 } }
+            });
+            mcp_core::test_support::inject_r5_secret_fields(&mut body);
+            Json(body)
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn read_tools_keep_upstream_secrets_out_of_answers() {
+        let base = spawn_secret_mock_hetzner().await;
+        let client = Arc::new(HetznerClient::new_for_test(
+            base,
+            "example-ro-token",
+            false,
+            &[],
+            AuditLogger::new(SERVICE_NAME),
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        mcp_core::test_support::assert_read_tools_hide_secret_marker(
+            &reg,
+            &[
+                ("list_servers", json!({})),
+                ("get_server", json!({ "server_id": 101 })),
+                (
+                    "get_server_metrics",
+                    json!({ "server_id": 101, "metric_type": "cpu" }),
+                ),
+                ("list_firewalls", json!({})),
+                ("get_firewall", json!({ "firewall_id": 1 })),
+                ("list_networks", json!({})),
+                ("list_volumes", json!({})),
+                ("list_floating_ips", json!({})),
+                ("list_primary_ips", json!({})),
+                ("list_images", json!({})),
+                ("list_ssh_keys", json!({})),
+                ("list_actions", json!({})),
+                ("list_locations", json!({})),
+                ("get_pricing", json!({})),
+            ],
+        )
+        .await;
+    }
 }

@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use mcp_core::args::opt_i64;
 use mcp_core::error::McpError;
+use mcp_core::project::{drop_secret_keys, project, project_each};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use serde_json::{json, Map, Value};
 
@@ -49,7 +50,8 @@ impl ToolHandler for GetStateTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "get_state".to_string(),
-            description: "Get the full raw evcc state JSON from /api/state.".to_string(),
+            description: "Get a fixed set of evcc site, battery, PV, grid, and loadpoint fields."
+                .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -60,11 +62,43 @@ impl ToolHandler for GetStateTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        Ok(self
+        let state = self
             .client
             .request(Method::GET, "/api/state", &[], false)
             .await?
-            .unwrap_or_else(|| json!({})))
+            .unwrap_or_else(|| json!({}));
+        Ok(project(
+            &state,
+            &[
+                "siteTitle",
+                "version",
+                "currency",
+                "pvPower",
+                "gridPower",
+                "homePower",
+                "greenShareHome",
+                "greenShareLoadpoints",
+                "battery",
+                "batterySoc",
+                "batteryPower",
+                "batteryCapacity",
+                "batteryMode",
+                "prioritySoc",
+                "bufferSoc",
+                "bufferStartSoc",
+                "batteryDischargeControl",
+                "batteryGridChargeActive",
+                "batteryGridChargeLimit",
+                "residualPower",
+                "smartCostType",
+                "smartCostAvailable",
+                "tariffGrid",
+                "tariffFeedIn",
+                "tariffCo2",
+                "loadpoints",
+                "vehicles",
+            ],
+        ))
     }
 }
 
@@ -138,7 +172,7 @@ impl ToolHandler for GetEnergySummaryTool {
             })
             .unwrap_or_default();
 
-        Ok(json!({
+        Ok(drop_secret_keys(&json!({
             "site_title": state.get("siteTitle").cloned().unwrap_or(Value::Null),
             "evcc_version": state.get("version").cloned().unwrap_or(Value::Null),
             "currency": state.get("currency").cloned().unwrap_or(Value::Null),
@@ -154,7 +188,7 @@ impl ToolHandler for GetEnergySummaryTool {
             "tariff_feedin": state.get("tariffFeedIn").cloned().unwrap_or(Value::Null),
             "tariff_co2": state.get("tariffCo2").cloned().unwrap_or(Value::Null),
             "loadpoints": loadpoints,
-        }))
+        })))
     }
 }
 
@@ -192,9 +226,37 @@ impl ToolHandler for ListLoadpointsTool {
                 arr.iter()
                     .enumerate()
                     .map(|(idx, lp)| {
-                        let mut map = lp.as_object().cloned().unwrap_or_default();
-                        map.insert("id".to_string(), json!(idx + 1));
-                        Value::Object(map)
+                        let mut item = project(
+                            lp,
+                            &[
+                                "title",
+                                "mode",
+                                "chargePower",
+                                "connected",
+                                "charging",
+                                "enabled",
+                                "vehicleName",
+                                "vehicleSoc",
+                                "vehicleRange",
+                                "limitSoc",
+                                "effectiveLimitSoc",
+                                "limitEnergy",
+                                "chargedEnergy",
+                                "minCurrent",
+                                "maxCurrent",
+                                "phasesConfigured",
+                                "phasesActive",
+                                "planActive",
+                                "planTime",
+                                "planSoc",
+                                "smartCostActive",
+                                "smartCostLimit",
+                            ],
+                        );
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert("id".to_string(), json!(idx + 1));
+                        }
+                        item
                     })
                     .collect()
             })
@@ -240,10 +302,29 @@ impl ToolHandler for ListVehiclesTool {
             .and_then(|v| v.as_object())
             .map(|obj| {
                 obj.iter()
+                    .filter(|(_, cfg)| cfg.is_object())
                     .map(|(name, cfg)| {
-                        let mut map = cfg.as_object().cloned().unwrap_or_default();
-                        map.insert("name".to_string(), Value::String(name.clone()));
-                        Value::Object(map)
+                        let mut item = project(
+                            cfg,
+                            &[
+                                "title",
+                                "capacity",
+                                "soc",
+                                "range",
+                                "limitSoc",
+                                "minSoc",
+                                "targetSoc",
+                                "phases",
+                                "mode",
+                                "priority",
+                                "repeatingPlans",
+                                "plan",
+                            ],
+                        );
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert("name".to_string(), Value::String(name.clone()));
+                        }
+                        item
                     })
                     .collect()
             })
@@ -309,11 +390,28 @@ impl ToolHandler for ListSessionsTool {
         let sessions: Vec<Value> = raw.and_then(|v| v.as_array().cloned()).unwrap_or_default();
         let total = sessions.len();
         let slice: Vec<Value> = sessions.into_iter().take(limit).collect();
+        let projected = project_each(
+            &Value::Array(slice),
+            &[
+                "id",
+                "created",
+                "finished",
+                "chargedEnergy",
+                "chargeDuration",
+                "vehicle",
+                "odometer",
+                "price",
+                "pricePerKWh",
+                "co2",
+                "solarPercentage",
+                "loadpoint",
+            ],
+        );
 
         Ok(json!({
             "total": total,
-            "returned": slice.len(),
-            "sessions": slice,
+            "returned": projected.as_array().map(|a| a.len()).unwrap_or(0),
+            "sessions": projected,
         }))
     }
 }
@@ -364,11 +462,17 @@ impl ToolHandler for GetTariffsTool {
                     results.insert(t.to_string(), json!({ "available": false }));
                 }
                 Some(data) => {
-                    results.insert(t.to_string(), json!({ "available": true, "data": data }));
+                    results.insert(
+                        t.to_string(),
+                        json!({
+                            "available": true,
+                            "data": project(&data, &["rates", "type", "price", "unit", "currency"])
+                        }),
+                    );
                 }
             }
         }
-        Ok(Value::Object(results))
+        Ok(drop_secret_keys(&Value::Object(results)))
     }
 }
 
@@ -418,6 +522,6 @@ impl ToolHandler for GetBatterySettingsTool {
                 .cloned()
                 .unwrap_or(Value::Null),
         );
-        Ok(Value::Object(settings))
+        Ok(drop_secret_keys(&Value::Object(settings)))
     }
 }

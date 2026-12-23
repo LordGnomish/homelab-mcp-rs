@@ -259,4 +259,46 @@ mod tests {
         mcp_core::test_support::assert_all_tools_enforce_schema(crate::SERVICE_NAME, &reg, &hits)
             .await;
     }
+
+    async fn spawn_secret_mock_paperless() -> String {
+        let app = Router::new().fallback(get(|uri: axum::http::Uri| async move {
+            let mut body = if uri.path().contains("/documents/42") {
+                json!({ "id": 42, "title": "Invoice 2026", "tags": [1, 2], "content": "paid" })
+            } else if uri.path().contains("/statistics") {
+                json!({ "documents_total": 120, "documents_inbox": 3 })
+            } else {
+                json!({ "count": 1, "results": [{ "id": 42, "title": "Invoice 2026", "name": "tax" }] })
+            };
+            mcp_core::test_support::inject_r5_secret_fields(&mut body);
+            Json(body)
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn read_tools_keep_upstream_secrets_out_of_answers() {
+        let base = spawn_secret_mock_paperless().await;
+        let client = Arc::new(PaperlessClient::new_for_test(base, "example-token"));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        mcp_core::test_support::assert_read_tools_hide_secret_marker(
+            &reg,
+            &[
+                ("search_documents", json!({})),
+                ("get_document", json!({ "document_id": 42 })),
+                ("list_tags", json!({})),
+                ("list_correspondents", json!({})),
+                ("list_document_types", json!({})),
+                ("list_storage_paths", json!({})),
+                ("list_saved_views", json!({})),
+                ("get_statistics", json!({})),
+            ],
+        )
+        .await;
+    }
 }

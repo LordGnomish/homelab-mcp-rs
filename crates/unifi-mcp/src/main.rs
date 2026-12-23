@@ -788,6 +788,107 @@ mod tests {
             .await;
     }
 
+    fn secret_unifi_payload() -> Value {
+        let mut payload = json!({
+            "applicationVersion": "11.1.65",
+            "id": "dev-001",
+            "name": "example-switch",
+            "model": "USW",
+            "mac": "00:11:22:33:44:55",
+            "macAddress": "aa:bb:cc:dd:ee:ff",
+            "ipAddress": "192.0.2.10",
+            "state": "ONLINE",
+            "internalReference": "default",
+            "metadata": { "origin": "USER_DEFINED" },
+            "enabled": true,
+            "action": { "type": "ALLOW" },
+            "source": { "zoneId": ZONE_A },
+            "destination": { "zoneId": ZONE_B },
+            "ipProtocolScope": { "ipVersion": "IPV4" },
+            "use_fixedip": true,
+            "fixed_ip": "192.0.2.20",
+            "port_table": [{ "port_idx": 1, "name": "uplink", "is_uplink": true, "up": true }],
+            "port_overrides": [{ "port_idx": 1, "name": "uplink" }],
+            "offset": 0,
+            "limit": 100,
+            "count": 1,
+            "totalCount": 1,
+            "data": [{
+                "id": SITE,
+                "name": "example-switch",
+                "internalReference": "default",
+                "_id": "dev-001",
+                "mac": "00:11:22:33:44:55",
+                "macAddress": "aa:bb:cc:dd:ee:ff",
+                "model": "USW",
+                "state": "ONLINE",
+                "use_fixedip": true,
+                "fixed_ip": "192.0.2.20",
+                "metadata": { "origin": "USER_DEFINED" },
+                "port_table": [{ "port_idx": 1, "is_uplink": true }],
+                "port_overrides": []
+            }]
+        });
+        mcp_core::test_support::inject_r5_secret_fields(&mut payload);
+        payload
+    }
+
+    async fn spawn_secret_mock_unifi() -> String {
+        let app = Router::new().fallback(any(|| async { Json(secret_unifi_payload()) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn read_tools_keep_upstream_secrets_out_of_answers() {
+        let base = spawn_secret_mock_unifi().await;
+        let reg = registry_for(base);
+        mcp_core::test_support::assert_read_tools_hide_secret_marker(
+            &reg,
+            &[
+                ("list_consoles", json!({})),
+                ("list_sites", json!({})),
+                ("list_devices", json!({})),
+                ("get_device_details", json!({ "device_id": "dev-001" })),
+                ("get_device_stats", json!({ "device_id": "dev-001" })),
+                ("list_clients", json!({})),
+                ("get_client_details", json!({ "client_id": "cli-001" })),
+                ("list_networks", json!({})),
+                ("list_wifi_broadcasts", json!({})),
+                ("list_firewall_zones", json!({})),
+                ("list_firewall_policies", json!({})),
+                (
+                    "list_firewall_policies",
+                    json!({ "user_defined_only": true }),
+                ),
+                ("get_firewall_policy", json!({ "policy_id": "user-1" })),
+                ("list_acl_rules", json!({})),
+                ("list_dns_policies", json!({})),
+                ("list_traffic_matching_lists", json!({})),
+                ("list_vpn_and_wans", json!({})),
+                (
+                    "list_switch_ports",
+                    json!({ "device_name_or_mac": "example-switch" }),
+                ),
+                ("list_port_profiles", json!({})),
+                ("list_known_clients", json!({})),
+            ],
+        )
+        .await;
+        let cloud_err = reg
+            .get("get_isp_metrics")
+            .unwrap()
+            .call(json!({}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!cloud_err.contains(mcp_core::test_support::R5_SECRET_MARKER));
+    }
+
     #[tokio::test]
     async fn no_firewall_write_on_an_old_or_unreadable_version() {
         for (version, words) in [

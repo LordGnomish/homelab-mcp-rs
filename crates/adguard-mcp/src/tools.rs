@@ -4,6 +4,7 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use mcp_core::args::{opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
+use mcp_core::project::{project, project_each, project_page};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::validate_no_control_chars;
 use regex::Regex;
@@ -76,9 +77,24 @@ impl ToolHandler for GetStatusTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/control/status", &[], None)
-            .await
+            .await?;
+        Ok(project(
+            &raw,
+            &[
+                "version",
+                "language",
+                "dns_addresses",
+                "dns_port",
+                "http_port",
+                "protection_enabled",
+                "protection_disabled_until",
+                "dhcp_available",
+                "running",
+            ],
+        ))
     }
 }
 
@@ -98,9 +114,29 @@ impl ToolHandler for GetStatsTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/control/stats", &[], None)
-            .await
+            .await?;
+        Ok(project(
+            &raw,
+            &[
+                "time_units",
+                "num_dns_queries",
+                "num_blocked_filtering",
+                "num_replaced_safebrowsing",
+                "num_replaced_safesearch",
+                "num_replaced_parental",
+                "avg_processing_time",
+                "top_queried_domains",
+                "top_clients",
+                "top_blocked_domains",
+                "dns_queries",
+                "blocked_filtering",
+                "replaced_safebrowsing",
+                "replaced_parental",
+            ],
+        ))
     }
 }
 
@@ -167,9 +203,27 @@ impl ToolHandler for GetQueryLogTool {
         query.push(("limit".to_string(), limit.to_string()));
         query.push(("offset".to_string(), offset.to_string()));
 
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/control/querylog", &query, None)
-            .await
+            .await?;
+        Ok(project_page(
+            &raw,
+            &[
+                "answer",
+                "client",
+                "client_id",
+                "client_proto",
+                "elapsedMs",
+                "question",
+                "reason",
+                "rules",
+                "status",
+                "time",
+                "cached",
+                "upstream",
+            ],
+        ))
     }
 }
 
@@ -190,9 +244,20 @@ impl ToolHandler for GetFilteringStatusTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/control/filtering/status", &[], None)
-            .await
+            .await?;
+        Ok(project(
+            &raw,
+            &[
+                "enabled",
+                "interval",
+                "filters",
+                "whitelist_filters",
+                "user_rules",
+            ],
+        ))
     }
 }
 
@@ -211,9 +276,11 @@ impl ToolHandler for ListRewritesTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/control/rewrite/list", &[], None)
-            .await
+            .await?;
+        Ok(project_each(&raw, &["domain", "answer", "enabled"]))
     }
 }
 
@@ -233,9 +300,11 @@ impl ToolHandler for GetBlockedServicesTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/control/blocked_services/get", &[], None)
-            .await
+            .await?;
+        Ok(project(&raw, &["ids", "schedule"]))
     }
 }
 

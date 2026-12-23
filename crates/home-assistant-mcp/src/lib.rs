@@ -11,7 +11,7 @@ mod tests {
     use axum::body::Body;
     use axum::extract::{Path, Query, State};
     use axum::http::{header, HeaderMap, Request, StatusCode};
-    use axum::routing::{get, post};
+    use axum::routing::{any, get, post};
     use axum::{Json, Router};
     use http_body_util::BodyExt;
     use mcp_core::audit::AuditLogger;
@@ -1094,5 +1094,96 @@ mod tests {
             );
             assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), before);
         }
+    }
+
+    async fn spawn_secret_mock_ha() -> String {
+        let app = Router::new()
+            .route(
+                "/api/template",
+                post(|headers: HeaderMap| async move {
+                    if verify_bearer(&headers).is_err() {
+                        return (StatusCode::UNAUTHORIZED, "Unauthorized".to_string());
+                    }
+                    (StatusCode::OK, "2".to_string())
+                }),
+            )
+            .route(
+                "/api/error_log",
+                get(|headers: HeaderMap| async move {
+                    if verify_bearer(&headers).is_err() {
+                        return (StatusCode::UNAUTHORIZED, "Unauthorized".to_string());
+                    }
+                    (
+                        StatusCode::OK,
+                        "2026-12-21 10:00:00 WARNING (MainThread) [test] slow sensor".to_string(),
+                    )
+                }),
+            )
+            .fallback(any(|headers: HeaderMap, uri: axum::http::Uri| async move {
+            if verify_bearer(&headers).is_err() {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "message": "Unauthorized" })),
+                );
+            }
+            let path = uri.path();
+            let mut body = if path == "/api/states" {
+                json!([{ "entity_id": "light.living_room", "state": "on", "attributes": { "friendly_name": "Living" } }])
+            } else if path.starts_with("/api/states/") {
+                json!({ "entity_id": "light.living_room", "state": "on", "attributes": { "friendly_name": "Living" } })
+            } else if path == "/api/services" {
+                json!([{ "domain": "light", "services": { "turn_on": {} } }])
+            } else if path.starts_with("/api/history/") {
+                json!([[{ "entity_id": "light.living_room", "state": "on" }]])
+            } else if path.starts_with("/api/logbook") {
+                json!([{ "entity_id": "light.living_room", "state": "on", "message": "turned on" }])
+            } else if path == "/api/calendars" {
+                json!([{ "entity_id": "calendar.family", "name": "Family" }])
+            } else if path.starts_with("/api/calendars/") {
+                json!([{ "summary": "Maintenance", "start": "2026-12-21T00:00:00Z" }])
+            } else if path.contains("check_config") {
+                json!({ "result": "valid", "errors": null })
+            } else {
+                json!({ "location_name": "Example Home", "version": "2026.12.0", "time_zone": "UTC" })
+            };
+            mcp_core::test_support::inject_r5_secret_fields(&mut body);
+            (StatusCode::OK, Json(body))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn read_tools_keep_upstream_secrets_out_of_answers() {
+        let base = spawn_secret_mock_ha().await;
+        let (reg, _) = build_test_registry(base, MOCK_HA_TOKEN, AuditLogger::new(SERVICE_NAME));
+        mcp_core::test_support::assert_read_tools_hide_secret_marker(
+            &reg,
+            &[
+                ("get_config", json!({})),
+                ("list_states", json!({})),
+                ("get_state", json!({ "entity_id": "light.living_room" })),
+                ("list_services", json!({})),
+                ("get_history", json!({ "entity_id": "light.living_room" })),
+                ("get_logbook", json!({})),
+                ("list_calendars", json!({})),
+                (
+                    "get_calendar_events",
+                    json!({
+                        "entity_id": "calendar.family",
+                        "start": "2026-12-21T00:00:00Z",
+                        "end": "2026-12-22T00:00:00Z"
+                    }),
+                ),
+                ("check_config", json!({})),
+                ("render_template", json!({ "template": "{{ 1 + 1 }}" })),
+                ("list_error_log_summary", json!({})),
+            ],
+        )
+        .await;
     }
 }

@@ -11,6 +11,66 @@ use tokio::net::TcpListener;
 use crate::protocol::{JsonRpcRequest, ToolRegistry};
 use crate::read_only::{legacy_env_name, ENV_NAME};
 
+/// Unique marker planted in fake-upstream secret fields for R5 tests.
+pub const R5_SECRET_MARKER: &str = "R5SECRETMARKER9f3a";
+
+/// Recursively plant a unique marker in every secret-looking JSON key.
+pub fn inject_r5_secret_fields(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.insert("x_passphrase".to_string(), json!(R5_SECRET_MARKER));
+            map.insert("x_api_extra".to_string(), json!(R5_SECRET_MARKER));
+            map.insert("password".to_string(), json!(R5_SECRET_MARKER));
+            map.insert("wifiPassword".to_string(), json!(R5_SECRET_MARKER));
+            map.insert("api_key".to_string(), json!(R5_SECRET_MARKER));
+            map.insert("public_key".to_string(), json!(R5_SECRET_MARKER));
+            map.insert("access_token".to_string(), json!(R5_SECRET_MARKER));
+            map.insert("Token".to_string(), json!(R5_SECRET_MARKER));
+            map.insert("client_secret".to_string(), json!(R5_SECRET_MARKER));
+            map.insert("SecretValue".to_string(), json!(R5_SECRET_MARKER));
+            for nested in map.values_mut() {
+                inject_r5_secret_fields(nested);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                inject_r5_secret_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Call each read tool and assert the unique secret marker never appears in the answer.
+pub async fn assert_read_tools_hide_secret_marker(reg: &ToolRegistry, calls: &[(&str, Value)]) {
+    for (name, args) in calls {
+        let handler = reg
+            .get(name)
+            .unwrap_or_else(|| panic!("missing read tool {name}"));
+        assert!(
+            handler.definition().annotations.read_only_hint,
+            "{name} must be a read tool"
+        );
+        match handler.call(args.clone()).await {
+            Ok(answer) => {
+                let text = answer.to_string();
+                assert!(
+                    !text.contains(R5_SECRET_MARKER),
+                    "{name} leaked the secret marker: {text}"
+                );
+            }
+            Err(err) => {
+                let text = err.to_string();
+                assert!(
+                    !text.contains(R5_SECRET_MARKER),
+                    "{name} error leaked the secret marker: {text}"
+                );
+                panic!("{name} failed against the secret-bearing fake upstream: {err}");
+            }
+        }
+    }
+}
+
 /// Spawn a local TCP listener that counts every incoming connection attempt.
 ///
 /// Useful for proving that invalid tool calls are rejected before any HTTP,

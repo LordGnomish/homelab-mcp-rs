@@ -1128,4 +1128,43 @@ mod tests {
         let (reg, _client) = build_test_registry(base, None, AuditLogger::new(SERVICE_NAME));
         mcp_core::test_support::assert_all_tools_enforce_schema(SERVICE_NAME, &reg, &hits).await;
     }
+
+    async fn spawn_secret_mock_evcc() -> String {
+        let app = Router::new().fallback(get(|uri: axum::http::Uri| async move {
+            let mut body = if uri.path().contains("/sessions") {
+                json!([{ "id": 1, "chargedEnergy": 12.4, "vehicle": "vehicle_1" }])
+            } else if uri.path().contains("/tariff/") {
+                json!({ "rates": [{ "value": 0.25 }] })
+            } else {
+                sample_evcc_state()
+            };
+            mcp_core::test_support::inject_r5_secret_fields(&mut body);
+            Json(body)
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn read_tools_keep_upstream_secrets_out_of_answers() {
+        let base = spawn_secret_mock_evcc().await;
+        let (reg, _) = build_test_registry(base, None, AuditLogger::new(SERVICE_NAME));
+        mcp_core::test_support::assert_read_tools_hide_secret_marker(
+            &reg,
+            &[
+                ("get_state", json!({})),
+                ("get_energy_summary", json!({})),
+                ("list_loadpoints", json!({})),
+                ("list_vehicles", json!({})),
+                ("list_sessions", json!({})),
+                ("get_tariffs", json!({ "tariff_type": "all" })),
+                ("get_battery_settings", json!({})),
+            ],
+        )
+        .await;
+    }
 }

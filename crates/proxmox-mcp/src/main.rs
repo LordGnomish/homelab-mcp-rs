@@ -548,4 +548,118 @@ mod tests {
         mcp_core::test_support::assert_all_tools_enforce_schema(crate::SERVICE_NAME, &reg, &hits)
             .await;
     }
+
+    async fn spawn_secret_mock_pve() -> String {
+        let app = Router::new().fallback(get(|uri: axum::http::Uri| async move {
+            let path = uri.path();
+            let list = path.ends_with("/nodes")
+                || path.ends_with("/qemu")
+                || path.ends_with("/lxc")
+                || path.ends_with("/storage")
+                || path.ends_with("/zfs")
+                || path.ends_with("/list")
+                || path.ends_with("/snapshot")
+                || path.ends_with("/tasks")
+                || path.ends_with("/log")
+                || path.ends_with("/cluster/status");
+            let mut body = if list {
+                json!({ "data": [{
+                    "node": "pve01",
+                    "name": "pve01",
+                    "status": "online",
+                    "vmid": 100,
+                    "type": "node",
+                    "storage": "local-zfs",
+                    "n": 1,
+                    "t": "TASK OK",
+                    "upid": "UPID:pve01:00001234:00005678:65F00000:qmstart:100:root@pam:"
+                }] })
+            } else {
+                json!({ "data": {
+                    "version": "9.3-1",
+                    "release": "9.3",
+                    "cores": 4,
+                    "memory": 4096,
+                    "hostname": "mcp-hub",
+                    "unprivileged": 1,
+                    "status": "stopped",
+                    "exitstatus": "OK",
+                    "health": "PASSED",
+                    "name": "local-zfs"
+                } })
+            };
+            mcp_core::test_support::inject_r5_secret_fields(&mut body);
+            Json(body)
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn read_tools_keep_upstream_secrets_out_of_answers() {
+        let base = spawn_secret_mock_pve().await;
+        let client = Arc::new(ProxmoxClient::new_for_test(
+            base,
+            "mcp@pve!test",
+            "00000000-0000-0000-0000-000000000000",
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        let upid = "UPID:pve01:00001234:00005678:65F00000:qmstart:100:root@pam:";
+        mcp_core::test_support::assert_read_tools_hide_secret_marker(
+            &reg,
+            &[
+                ("proxmox_get_cluster_status", json!({})),
+                ("proxmox_list_nodes", json!({})),
+                ("proxmox_get_node_status", json!({ "node": "pve01" })),
+                ("proxmox_list_vms", json!({ "node": "pve01" })),
+                (
+                    "proxmox_get_vm_status",
+                    json!({ "node": "pve01", "vmid": 100 }),
+                ),
+                (
+                    "proxmox_get_vm_config",
+                    json!({ "node": "pve01", "vmid": 100 }),
+                ),
+                ("proxmox_list_containers", json!({ "node": "pve01" })),
+                (
+                    "proxmox_get_container_status",
+                    json!({ "node": "pve01", "vmid": 104 }),
+                ),
+                (
+                    "proxmox_get_container_config",
+                    json!({ "node": "pve01", "vmid": 104 }),
+                ),
+                ("proxmox_list_storage", json!({ "node": "pve01" })),
+                ("proxmox_list_zfs_pools", json!({ "node": "pve01" })),
+                (
+                    "proxmox_get_zfs_pool_detail",
+                    json!({ "node": "pve01", "pool": "local-zfs" }),
+                ),
+                ("proxmox_list_disks", json!({ "node": "pve01" })),
+                (
+                    "proxmox_get_disk_smart",
+                    json!({ "node": "pve01", "disk": "/dev/sda" }),
+                ),
+                (
+                    "proxmox_list_snapshots",
+                    json!({ "node": "pve01", "guest_type": "qemu", "vmid": 100 }),
+                ),
+                ("proxmox_list_tasks", json!({ "node": "pve01" })),
+                (
+                    "proxmox_get_task_status",
+                    json!({ "node": "pve01", "upid": upid }),
+                ),
+                (
+                    "proxmox_get_task_log",
+                    json!({ "node": "pve01", "upid": upid }),
+                ),
+            ],
+        )
+        .await;
+    }
 }

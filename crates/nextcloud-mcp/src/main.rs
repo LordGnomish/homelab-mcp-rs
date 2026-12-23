@@ -211,6 +211,70 @@ mod tests {
             .is_err());
     }
 
+    async fn spawn_secret_mock_nextcloud() -> String {
+        let app = Router::new()
+            .route(
+                "/remote.php/dav/files/alice/{*path}",
+                any(|method: Method| async move {
+                    match method.as_str() {
+                        "PROPFIND" => (StatusCode::MULTI_STATUS, SAMPLE_PROPFIND.to_string()),
+                        _ => (StatusCode::METHOD_NOT_ALLOWED, String::new()),
+                    }
+                }),
+            )
+            .fallback(get(|uri: axum::http::Uri| async move {
+                let mut body = if uri.path().contains("status.php") {
+                    json!({ "installed": true, "maintenance": false, "version": "30.0.4.1" })
+                } else if uri.path().contains("/shares") {
+                    json!({ "ocs": { "meta": { "statuscode": 200 }, "data": [{ "id": 7, "path": "/Documents", "token": "sharetok" }] } })
+                } else if uri.path().contains("/search/") {
+                    json!({ "ocs": { "data": { "entries": [{ "title": "report.pdf" }] } } })
+                } else if uri.path().contains("/apps") {
+                    json!({ "ocs": { "data": { "apps": ["files"] } } })
+                } else if uri.path().contains("/users/alice") {
+                    json!({ "ocs": { "data": { "id": "alice", "quota": { "used": 1024 } } } })
+                } else if uri.path().contains("/users") {
+                    json!({ "ocs": { "data": { "users": ["alice"] } } })
+                } else {
+                    json!({ "ocs": { "data": { "nextcloud": { "system": { "version": "30.0.4" } } } } })
+                };
+                mcp_core::test_support::inject_r5_secret_fields(&mut body);
+                Json(body)
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn read_tools_keep_upstream_secrets_out_of_answers() {
+        let base = spawn_secret_mock_nextcloud().await;
+        let client = Arc::new(NextcloudClient::new_for_test(base, "alice"));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        mcp_core::test_support::assert_read_tools_hide_secret_marker(
+            &reg,
+            &[
+                ("status", json!({})),
+                ("server_info", json!({})),
+                ("list_files", json!({ "path": "/Documents" })),
+                ("search_files", json!({ "term": "report" })),
+                (
+                    "get_file_metadata",
+                    json!({ "path": "/Documents/report.pdf" }),
+                ),
+                ("list_shares", json!({})),
+                ("list_apps", json!({})),
+                ("list_users", json!({})),
+                ("get_quota", json!({ "user_id": "alice" })),
+            ],
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn all_tools_reject_unknown_field_with_zero_upstream_calls() {
         let (base, _port, hits) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
