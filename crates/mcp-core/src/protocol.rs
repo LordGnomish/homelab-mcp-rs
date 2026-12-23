@@ -148,7 +148,14 @@ impl ToolRegistry {
     }
 
     pub fn list(&self) -> Vec<ToolDefinition> {
-        self.tools.values().map(|h| h.definition()).collect()
+        self.tools
+            .values()
+            .map(|h| {
+                let mut def = h.definition();
+                def.input_schema = normalize_input_schema(def.input_schema);
+                def
+            })
+            .collect()
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn ToolHandler>> {
@@ -228,6 +235,11 @@ impl ToolRegistry {
                     ));
                 };
 
+                let def = handler.definition();
+                if let Err(msg) = validate_tool_arguments(&def.input_schema, &arguments) {
+                    return Some(JsonRpcResponse::err(req.id, -32602, msg));
+                }
+
                 match handler.call(arguments).await {
                     Ok(value) => {
                         let text = match value {
@@ -306,4 +318,529 @@ pub fn register_tool<C: Send + Sync + 'static>(
         },
         handler,
     });
+}
+
+fn normalize_input_schema(mut schema: Value) -> Value {
+    if let Value::Object(ref mut map) = schema {
+        if !map.contains_key("additionalProperties") {
+            map.insert("additionalProperties".to_string(), Value::Bool(false));
+        }
+    }
+    schema
+}
+
+/// Validate incoming `tools/call` arguments against the tool's declared JSON Schema.
+///
+/// Enforces strict unknown-argument rejection at the top level (unless the schema
+/// explicitly sets `"additionalProperties": true` or a schema object), required
+/// fields, JSON types (including union type arrays such as `["string", "null"]`),
+/// enums, numeric bounds, string length/pattern constraints, array items, and
+/// nested objects.
+pub fn validate_tool_arguments(schema: &Value, args: &Value) -> Result<(), String> {
+    validate_value(schema, args, "", true)
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                "integer"
+            } else {
+                "number"
+            }
+        }
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn matches_json_type(value: &Value, expected: &str) -> bool {
+    match expected {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "integer" => matches!(value, Value::Number(n) if n.is_i64() || n.is_u64()),
+        "number" => value.is_number(),
+        "string" => value.is_string(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        _ => true,
+    }
+}
+
+fn json_enum_matches(variant: &Value, value: &Value) -> bool {
+    if variant == value {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (variant.as_f64(), value.as_f64()) {
+        return a == b;
+    }
+    false
+}
+
+fn display_path(path: &str) -> &str {
+    if path.is_empty() {
+        "arguments"
+    } else {
+        path
+    }
+}
+
+fn validate_value(schema: &Value, value: &Value, path: &str, is_root: bool) -> Result<(), String> {
+    let Some(schema_map) = schema.as_object() else {
+        if is_root {
+            if let Some(obj) = value.as_object() {
+                if !obj.is_empty() {
+                    let mut unknown: Vec<&str> = obj.keys().map(String::as_str).collect();
+                    unknown.sort_unstable();
+                    return Err(format!("Unknown argument(s): {}", unknown.join(", ")));
+                }
+            } else {
+                return Err("tools/call 'arguments' must be a JSON object".to_string());
+            }
+        }
+        return Ok(());
+    };
+
+    // 1. Type check
+    if let Some(type_val) = schema_map.get("type") {
+        match type_val {
+            Value::String(expected) => {
+                if !matches_json_type(value, expected) {
+                    return Err(format!(
+                        "Invalid type for '{}': expected {}, got {}",
+                        display_path(path),
+                        expected,
+                        json_type_name(value)
+                    ));
+                }
+            }
+            Value::Array(expected_types) => {
+                let allowed: Vec<&str> = expected_types.iter().filter_map(Value::as_str).collect();
+                if !allowed.is_empty() && !allowed.iter().any(|t| matches_json_type(value, t)) {
+                    return Err(format!(
+                        "Invalid type for '{}': expected one of [{}], got {}",
+                        display_path(path),
+                        allowed.join(", "),
+                        json_type_name(value)
+                    ));
+                }
+            }
+            _ => {}
+        }
+    } else if is_root && !value.is_object() {
+        return Err("tools/call 'arguments' must be a JSON object".to_string());
+    }
+
+    // 2. Enum check
+    if let Some(Value::Array(variants)) = schema_map.get("enum") {
+        if !variants.iter().any(|v| json_enum_matches(v, value)) {
+            let allowed: Vec<String> = variants.iter().map(Value::to_string).collect();
+            return Err(format!(
+                "Invalid value for '{}': must be one of [{}]",
+                display_path(path),
+                allowed.join(", ")
+            ));
+        }
+    }
+
+    // 3. Object checks
+    if let Value::Object(obj) = value {
+        let props = schema_map.get("properties").and_then(Value::as_object);
+        let add_props = schema_map.get("additionalProperties");
+
+        // Unknown properties check
+        match add_props {
+            Some(Value::Bool(true)) => {}
+            Some(Value::Object(_)) => {
+                if let Some(extra_schema) = add_props {
+                    for (k, v) in obj {
+                        let known = props.is_some_and(|p| p.contains_key(k));
+                        if !known {
+                            let child_path = if path.is_empty() {
+                                k.clone()
+                            } else {
+                                format!("{path}.{k}")
+                            };
+                            validate_value(extra_schema, v, &child_path, false)?;
+                        }
+                    }
+                }
+            }
+            Some(Value::Bool(false)) | None => {
+                let reject_unknown =
+                    matches!(add_props, Some(Value::Bool(false))) || is_root || props.is_some();
+                if reject_unknown {
+                    let mut unknown: Vec<&str> = obj
+                        .keys()
+                        .filter(|k| !props.is_some_and(|p| p.contains_key(k.as_str())))
+                        .map(String::as_str)
+                        .collect();
+                    if !unknown.is_empty() {
+                        unknown.sort_unstable();
+                        if path.is_empty() {
+                            return Err(format!("Unknown argument(s): {}", unknown.join(", ")));
+                        }
+                        return Err(format!(
+                            "Unknown field(s) in '{path}': {}",
+                            unknown.join(", ")
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // Required properties check
+        if let Some(Value::Array(required)) = schema_map.get("required") {
+            for req_key in required.iter().filter_map(Value::as_str) {
+                if !obj.contains_key(req_key) {
+                    if path.is_empty() {
+                        return Err(format!("Missing required argument: '{req_key}'"));
+                    }
+                    return Err(format!("Missing required field: '{path}.{req_key}'"));
+                }
+            }
+        }
+
+        // Recurse into declared properties
+        if let Some(props_map) = props {
+            for (k, v) in obj {
+                if let Some(prop_schema) = props_map.get(k) {
+                    let child_path = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    validate_value(prop_schema, v, &child_path, false)?;
+                }
+            }
+        }
+    }
+
+    // 4. Array checks
+    if let Value::Array(arr) = value {
+        if let Some(min_items) = schema_map.get("minItems").and_then(Value::as_u64) {
+            if (arr.len() as u64) < min_items {
+                return Err(format!(
+                    "Invalid array length for '{}': minimum is {}, got {}",
+                    display_path(path),
+                    min_items,
+                    arr.len()
+                ));
+            }
+        }
+        if let Some(max_items) = schema_map.get("maxItems").and_then(Value::as_u64) {
+            if (arr.len() as u64) > max_items {
+                return Err(format!(
+                    "Invalid array length for '{}': maximum is {}, got {}",
+                    display_path(path),
+                    max_items,
+                    arr.len()
+                ));
+            }
+        }
+        if let Some(item_schema) = schema_map.get("items") {
+            if item_schema.is_object() {
+                for (idx, item) in arr.iter().enumerate() {
+                    let item_path = format!("{}[{idx}]", display_path(path));
+                    validate_value(item_schema, item, &item_path, false)?;
+                }
+            }
+        }
+    }
+
+    // 5. Numeric bounds
+    if let Value::Number(n) = value {
+        if let Some(val) = n.as_f64() {
+            if let Some(min) = schema_map.get("minimum").and_then(Value::as_f64) {
+                if val < min {
+                    return Err(format!(
+                        "Invalid value for '{}': {} is less than minimum {}",
+                        display_path(path),
+                        val,
+                        min
+                    ));
+                }
+            }
+            if let Some(max) = schema_map.get("maximum").and_then(Value::as_f64) {
+                if val > max {
+                    return Err(format!(
+                        "Invalid value for '{}': {} exceeds maximum {}",
+                        display_path(path),
+                        val,
+                        max
+                    ));
+                }
+            }
+        }
+    }
+
+    // 6. String constraints
+    if let Value::String(s) = value {
+        let len = s.chars().count() as u64;
+        if let Some(min_len) = schema_map.get("minLength").and_then(Value::as_u64) {
+            if len < min_len {
+                return Err(format!(
+                    "Invalid length for '{}': minimum is {}, got {}",
+                    display_path(path),
+                    min_len,
+                    len
+                ));
+            }
+        }
+        if let Some(max_len) = schema_map.get("maxLength").and_then(Value::as_u64) {
+            if len > max_len {
+                return Err(format!(
+                    "Invalid length for '{}': maximum is {}, got {}",
+                    display_path(path),
+                    max_len,
+                    len
+                ));
+            }
+        }
+        if let Some(Value::String(pat)) = schema_map.get("pattern") {
+            if let Ok(re) = regex::Regex::new(pat) {
+                if !re.is_match(s) {
+                    return Err(format!(
+                        "Invalid format for '{}': does not match pattern '{pat}'",
+                        display_path(path)
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use serde_json::{json, Value};
+
+    use super::*;
+
+    struct CountingTool {
+        def: ToolDefinition,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ToolHandler for CountingTool {
+        fn definition(&self) -> ToolDefinition {
+            self.def.clone()
+        }
+
+        async fn call(&self, _args: Value) -> Result<Value, McpError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    fn make_req(name: &str, args: Value) -> JsonRpcRequest {
+        JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(json!({ "name": name, "arguments": args })),
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_argument_before_handler_runs() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut reg = ToolRegistry::new();
+        reg.register(CountingTool {
+            def: ToolDefinition {
+                name: "sample".to_string(),
+                description: "Sample tool".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" }
+                    },
+                    "required": ["name"]
+                }),
+                annotations: ToolAnnotations::read_only(),
+            },
+            calls: Arc::clone(&calls),
+        });
+
+        let resp = reg
+            .dispatch(
+                "test",
+                "0.1.0",
+                make_req("sample", json!({ "name": "ok", "not_a_field": true })),
+            )
+            .await
+            .unwrap();
+        let err = resp.error.expect("must return JSON-RPC error");
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("not_a_field"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Valid call succeeds
+        let ok = reg
+            .dispatch("test", "0.1.0", make_req("sample", json!({ "name": "ok" })))
+            .await
+            .unwrap();
+        assert!(ok.error.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn rejects_extra_field_on_empty_or_omitted_properties_tool() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut reg = ToolRegistry::new();
+        reg.register(CountingTool {
+            def: ToolDefinition {
+                name: "empty_props".to_string(),
+                description: "No-arg tool with empty properties".to_string(),
+                input_schema: json!({ "type": "object", "properties": {} }),
+                annotations: ToolAnnotations::read_only(),
+            },
+            calls: Arc::clone(&calls),
+        });
+        reg.register(CountingTool {
+            def: ToolDefinition {
+                name: "omitted_props".to_string(),
+                description: "No-arg tool with omitted properties".to_string(),
+                input_schema: json!({ "type": "object" }),
+                annotations: ToolAnnotations::read_only(),
+            },
+            calls: Arc::clone(&calls),
+        });
+
+        for name in ["empty_props", "omitted_props"] {
+            let resp = reg
+                .dispatch(
+                    "test",
+                    "0.1.0",
+                    make_req(name, json!({ "not_a_field": true })),
+                )
+                .await
+                .unwrap();
+            let err = resp.error.expect("must reject unknown arg");
+            assert_eq!(err.code, -32602);
+            assert!(err.message.contains("not_a_field"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Empty args succeed
+        for name in ["empty_props", "omitted_props"] {
+            let ok = reg
+                .dispatch("test", "0.1.0", make_req(name, json!({})))
+                .await
+                .unwrap();
+            assert!(ok.error.is_none());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn validates_types_unions_enums_bounds_and_nested_objects() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "integer", "minimum": 1, "maximum": 100 },
+                "cost": { "type": ["number", "null"], "minimum": -10.0, "maximum": 10.0 },
+                "mode": { "type": "string", "enum": ["off", "pv"] },
+                "slug": { "type": "string", "minLength": 2, "maxLength": 8, "pattern": "^[a-z0-9-]+$" },
+                "tags": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
+                "service_data": { "type": "object" },
+                "plans": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "soc": { "type": "integer", "minimum": 10, "maximum": 100 }
+                        },
+                        "required": ["soc"]
+                    }
+                }
+            },
+            "required": ["id", "mode"]
+        });
+
+        // Valid including open nested object and nullable union
+        assert!(validate_tool_arguments(
+            &schema,
+            &json!({
+                "id": 5,
+                "cost": null,
+                "mode": "pv",
+                "slug": "ab-1",
+                "tags": [1, 2],
+                "service_data": { "brightness": 200, "any_nested": "ok" },
+                "plans": [{ "soc": 80 }]
+            })
+        )
+        .is_ok());
+
+        // Missing required
+        assert!(validate_tool_arguments(&schema, &json!({ "id": 5 }))
+            .unwrap_err()
+            .contains("mode"));
+
+        // Float passed for integer
+        assert!(validate_tool_arguments(&schema, &json!({ "id": 5.5, "mode": "pv" })).is_err());
+
+        // Out of range
+        assert!(validate_tool_arguments(&schema, &json!({ "id": 0, "mode": "pv" })).is_err());
+        assert!(validate_tool_arguments(&schema, &json!({ "id": 101, "mode": "pv" })).is_err());
+
+        // Bad enum
+        assert!(validate_tool_arguments(&schema, &json!({ "id": 5, "mode": "fast" })).is_err());
+
+        // Bad pattern / length
+        assert!(
+            validate_tool_arguments(&schema, &json!({ "id": 5, "mode": "pv", "slug": "A" }))
+                .is_err()
+        );
+        assert!(validate_tool_arguments(
+            &schema,
+            &json!({ "id": 5, "mode": "pv", "slug": "BAD!" })
+        )
+        .is_err());
+
+        // Bad array item type
+        assert!(
+            validate_tool_arguments(&schema, &json!({ "id": 5, "mode": "pv", "tags": ["x"] }))
+                .is_err()
+        );
+
+        // Unknown field inside structured nested object
+        assert!(validate_tool_arguments(
+            &schema,
+            &json!({ "id": 5, "mode": "pv", "plans": [{ "soc": 80, "not_a_field": true }] })
+        )
+        .unwrap_err()
+        .contains("not_a_field"));
+    }
+
+    #[test]
+    fn list_normalizes_additional_properties_false() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut reg = ToolRegistry::new();
+        reg.register(CountingTool {
+            def: ToolDefinition {
+                name: "no_flag".to_string(),
+                description: "Omits additionalProperties".to_string(),
+                input_schema: json!({ "type": "object", "properties": {} }),
+                annotations: ToolAnnotations::read_only(),
+            },
+            calls,
+        });
+        let defs = reg.list();
+        assert_eq!(
+            defs[0].input_schema.get("additionalProperties"),
+            Some(&Value::Bool(false))
+        );
+    }
 }

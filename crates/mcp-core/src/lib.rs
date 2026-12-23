@@ -7,6 +7,9 @@ pub mod server;
 pub mod tls;
 pub mod validate;
 
+#[doc(hidden)]
+pub mod test_support;
+
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
