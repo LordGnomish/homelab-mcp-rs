@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::audit::AuditLogger;
 use crate::error::McpError;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -266,13 +267,21 @@ impl ToolRegistry {
 
                 let def = handler.definition();
                 if self.read_only && !def.annotations.read_only_hint {
+                    AuditLogger::new(service_name).log(
+                        tool_name,
+                        service_name,
+                        "tools/call",
+                        "denied",
+                        &json!({ "reason": "read-only" }),
+                    );
+                    let err = McpError::Forbidden(format!(
+                        "{tool_name} is a write tool and this server is read-only ({}). Only the owner can change that.",
+                        crate::read_only::ENV_NAME
+                    ));
                     return Some(JsonRpcResponse::err(
                         req.id,
-                        McpError::Forbidden(
-                            "Write tools are disabled while the server is read-only".to_string(),
-                        )
-                        .rpc_code(),
-                        "Write tools are disabled while the server is read-only",
+                        err.rpc_code(),
+                        err.to_string(),
                     ));
                 }
                 if let Err(msg) = validate_tool_arguments(&def.input_schema, &arguments) {

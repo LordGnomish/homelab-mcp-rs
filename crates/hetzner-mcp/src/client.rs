@@ -82,10 +82,6 @@ impl HetznerClient {
         !self.api_token.is_empty()
     }
 
-    pub fn is_read_only(&self) -> bool {
-        self.read_only
-    }
-
     pub fn is_server_protected(&self, server_id: u64, server_name: &str) -> bool {
         if self.protected_servers.is_empty() {
             return false;

@@ -113,10 +113,6 @@ impl ProxmoxClient {
         !self.auth_header.is_empty()
     }
 
-    pub fn is_read_only(&self) -> bool {
-        self.read_only
-    }
-
     pub fn audit(&self) -> &AuditLogger {
         &self.audit
     }
@@ -128,6 +124,11 @@ impl ProxmoxClient {
         query: Option<&[(String, String)]>,
         form_data: Option<&[(String, String)]>,
     ) -> Result<Value, McpError> {
+        if method != Method::GET && self.read_only {
+            return Err(McpError::Forbidden(
+                "Write operations are disabled while the server is read-only".to_string(),
+            ));
+        }
         if self.auth_header.is_empty() {
             return Err(McpError::Config(
                 "PROXMOX_API_TOKEN_ID and PROXMOX_API_TOKEN_SECRET must be configured".to_string(),

@@ -47,10 +47,6 @@ impl ProtonClient {
         })
     }
 
-    pub fn is_read_only(&self) -> bool {
-        self.config.read_only
-    }
-
     pub fn default_from(&self) -> Option<&str> {
         self.config.default_from.as_deref()
     }

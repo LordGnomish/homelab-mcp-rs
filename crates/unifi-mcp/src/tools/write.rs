@@ -1,20 +1,56 @@
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
-use mcp_core::args::{opt_bool, opt_bool_or, opt_i64, opt_str, opt_str_list, req_str};
+use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
-use mcp_core::validate::{
-    validate_id, validate_ipv4, validate_ipv4_or_cidr, validate_mac, validate_no_control_chars,
-    validate_port_spec,
-};
+use mcp_core::validate::{validate_id, validate_ipv4, validate_mac, validate_no_control_chars};
 use reqwest::Method;
 use serde_json::{json, Map, Value};
+use tokio::time::{timeout, timeout_at, Instant};
 use urlencoding::encode;
 
-use super::{
-    find_device, site_ref_param, validate_action_type, validate_ip_protocol, validate_ip_version,
-};
+use super::{find_device, site_ref_param};
 use crate::client::UniFiClient;
+use crate::firewall;
+
+/// Each firewall write reads, compares and replaces a whole policy, so they run one after the other.
+static FIREWALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Before the server cuts a request off with an empty answer, after 30 seconds by default.
+const ANSWER_WITHIN: Duration = Duration::from_secs(27);
+
+/// Runs a firewall write to its end, with its audit line, also if the request behind it is cut off.
+/// The request itself waits for the turn, so a write whose caller is gone never starts.
+async fn to_the_end<F>(write: F) -> Result<Value, McpError>
+where
+    F: Future<Output = Result<Value, McpError>> + Send + 'static,
+{
+    let late = |message: &str| McpError::Upstream {
+        status: 504,
+        message: message.to_string(),
+    };
+    let end = Instant::now() + ANSWER_WITHIN;
+    let Ok(turn) = timeout_at(end, FIREWALL.lock()).await else {
+        return Err(late(
+            "other firewall writes are still running. Nothing was sent, repeat the call later.",
+        ));
+    };
+    let work = tokio::spawn(async move {
+        let _turn = turn;
+        write.await
+    });
+    match timeout_at(end, work).await {
+        Ok(done) => done.map_err(|e| McpError::Internal(format!("firewall write stopped: {e}")))?,
+        Err(_) => Err(late("the gateway is slow. The write goes on, its result will be in the audit log. Look at the policy before you repeat the call.")),
+    }
+}
+
+/// Lets a running firewall write end, with its audit line, before the server stops.
+pub async fn finish_writes() {
+    let _ = timeout(Duration::from_secs(8), FIREWALL.lock()).await;
+}
 
 pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
     // 21. create_firewall_policy (v2 audited write)
@@ -22,7 +58,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
         reg,
         client,
         "create_firewall_policy",
-        "Create a validated, audited USER_DEFINED firewall policy on the local UniFi gateway.",
+        "Create a firewall policy. It is stored switched off, compared with the request, and only then switched on. The name must be new for these two zones. Ports need ip_protocol TCP, UDP or TCP_UDP.",
         json!({
             "type": "object",
             "properties": {
@@ -34,104 +70,24 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 "destination_ips": { "type": "array", "items": { "type": "string" } },
                 "source_network_ids": { "type": "array", "items": { "type": "string" } },
                 "destination_network_ids": { "type": "array", "items": { "type": "string" } },
-                "source_ports": { "type": "array" },
-                "destination_ports": { "type": "array" },
+                "source_ports": { "type": "array", "items": { "type": ["string", "integer"] } },
+                "destination_ports": { "type": "array", "items": { "type": ["string", "integer"] } },
                 "ip_protocol": { "type": "string", "enum": ["ALL", "TCP", "UDP", "TCP_UDP", "ICMP"], "default": "ALL" },
                 "ip_version": { "type": "string", "enum": ["IPV4", "IPV6", "IPV4_AND_IPV6"], "default": "IPV4" },
                 "allow_return_traffic": { "type": "boolean", "default": true },
                 "enabled": { "type": "boolean", "default": true },
                 "logging_enabled": { "type": "boolean", "default": true },
                 "description": { "type": "string", "default": "" },
-                "index": { "type": "integer" },
                 "site_id": { "type": "string" },
                 "reason": { "type": "string", "default": "" }
             },
             "required": ["name", "action_type", "source_zone_id", "destination_zone_id"]
         }),
-        ToolAnnotations::control(),
+        ToolAnnotations::destructive(),
         |c, args| {
             Box::pin(async move {
                 c.require_local("create_firewall_policy")?;
-                let name = validate_no_control_chars(req_str(&args, "name")?, "name", 128)?;
-                if name.is_empty() {
-                    return Err(McpError::Validation("name must not be empty".to_string()));
-                }
-                let action_type = validate_action_type(req_str(&args, "action_type")?)?;
-                let src_zone = validate_id(req_str(&args, "source_zone_id")?, "source_zone_id")?;
-                let dst_zone = validate_id(
-                    req_str(&args, "destination_zone_id")?,
-                    "destination_zone_id",
-                )?;
-                let ip_proto =
-                    validate_ip_protocol(opt_str(&args, "ip_protocol")?.unwrap_or("ALL"))?;
-                let ip_ver = validate_ip_version(opt_str(&args, "ip_version")?.unwrap_or("IPV4"))?;
-                let allow_return = opt_bool_or(&args, "allow_return_traffic", true)?;
-                let enabled = opt_bool_or(&args, "enabled", true)?;
-                let logging = opt_bool_or(&args, "logging_enabled", true)?;
-                let desc = validate_no_control_chars(
-                    opt_str(&args, "description")?.unwrap_or(""),
-                    "description",
-                    512,
-                )?;
-                let reason = validate_no_control_chars(
-                    opt_str(&args, "reason")?.unwrap_or(""),
-                    "reason",
-                    256,
-                )?;
-
-                let mut src_obj = json!({ "zoneId": src_zone });
-                if let Some(ips) = opt_str_list(&args, "source_ips")? {
-                    let validated: Result<Vec<String>, McpError> = ips
-                        .iter()
-                        .map(|i| validate_ipv4_or_cidr(i, "source_ips"))
-                        .collect();
-                    src_obj["trafficFilter"] = json!({ "type": "IP_ADDRESS", "ipAddressFilter": { "type": "IP_ADDRESSES", "items": validated? } });
-                }
-                let mut dst_obj = json!({ "zoneId": dst_zone });
-                if let Some(ips) = opt_str_list(&args, "destination_ips")? {
-                    let validated: Result<Vec<String>, McpError> = ips
-                        .iter()
-                        .map(|i| validate_ipv4_or_cidr(i, "destination_ips"))
-                        .collect();
-                    dst_obj["trafficFilter"] = json!({ "type": "IP_ADDRESS", "ipAddressFilter": { "type": "IP_ADDRESSES", "items": validated? } });
-                }
-                if let Some(ports) = opt_str_list(&args, "destination_ports")? {
-                    let validated: Result<Vec<String>, McpError> =
-                        ports.iter().map(|p| validate_port_spec(p)).collect();
-                    dst_obj["portFilter"] = json!({ "items": validated? });
-                }
-
-                let mut payload = json!({
-                    "name": name,
-                    "enabled": enabled,
-                    "description": desc,
-                    "loggingEnabled": logging,
-                    "action": { "type": action_type, "allowReturnTraffic": allow_return },
-                    "source": src_obj,
-                    "destination": dst_obj,
-                    "ipProtocolScope": { "ipVersion": ip_ver, "protocolFilter": { "type": ip_proto } }
-                });
-                if let Some(idx) = opt_i64(&args, "index")? {
-                    payload["index"] = json!(idx);
-                }
-
-                let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
-                let path = format!(
-                    "/proxy/network/integration/v1/sites/{}/firewall/policies",
-                    encode(&sid)
-                );
-                let res = c
-                    .local_request(Method::POST, &path, None, Some(&payload))
-                    .await;
-                let outcome = if res.is_ok() { "ok" } else { "error" };
-                c.audit().log(
-                    "create_firewall_policy",
-                    &name,
-                    "create",
-                    outcome,
-                    &json!({ "site_id": sid, "action_type": action_type, "reason": reason }),
-                );
-                res
+                to_the_end(firewall::create(c, args)).await
             })
         },
     );
@@ -141,7 +97,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
         reg,
         client,
         "update_firewall_policy",
-        "Update or toggle an existing USER_DEFINED firewall policy (audited, blocks SYSTEM_DEFINED and protects core policies).",
+        "Change or switch a USER_DEFINED firewall policy. The gateway replaces the whole policy, so a change that somebody else makes at the same moment is lost. allow_return_traffic is required when a policy becomes ALLOW.",
         json!({
             "type": "object",
             "properties": {
@@ -152,96 +108,17 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 "logging_enabled": { "type": "boolean" },
                 "action_type": { "type": "string", "enum": ["ALLOW", "BLOCK", "REJECT"] },
                 "allow_return_traffic": { "type": "boolean" },
-                "index": { "type": "integer" },
                 "site_id": { "type": "string" },
                 "confirm_protected": { "type": "boolean", "default": false },
                 "reason": { "type": "string", "default": "" }
             },
             "required": ["policy_id"]
         }),
-        ToolAnnotations::write_idempotent(),
+        ToolAnnotations::destructive(),
         |c, args| {
             Box::pin(async move {
                 c.require_local("update_firewall_policy")?;
-                let pid = validate_id(req_str(&args, "policy_id")?, "policy_id")?;
-                let confirm_protected = opt_bool_or(&args, "confirm_protected", false)?;
-                let reason = validate_no_control_chars(opt_str(&args, "reason")?.unwrap_or(""), "reason", 256)?;
-                let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
-                let path = format!(
-                    "/proxy/network/integration/v1/sites/{}/firewall/policies/{}",
-                    encode(&sid),
-                    encode(&pid)
-                );
-
-                let mut current = c.local_request(Method::GET, &path, None, None).await?;
-                let origin = current
-                    .get("metadata")
-                    .and_then(|m| m.get("origin"))
-                    .and_then(|o| o.as_str())
-                    .unwrap_or("");
-                if origin == "SYSTEM_DEFINED" {
-                    c.audit().log(
-                        "update_firewall_policy",
-                        &pid,
-                        "update",
-                        "blocked",
-                        &json!({ "reason": "SYSTEM_DEFINED policy cannot be modified" }),
-                    );
-                    return Err(McpError::Forbidden(
-                        "Refused to modify SYSTEM_DEFINED firewall policy".to_string(),
-                    ));
-                }
-
-                let cur_name = current
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if c.is_protected_policy_name(&cur_name) && !confirm_protected {
-                    c.audit().log(
-                        "update_firewall_policy",
-                        &pid,
-                        "update",
-                        "blocked",
-                        &json!({ "policy_name": cur_name, "reason": "confirm_protected=true required" }),
-                    );
-                    return Err(McpError::Forbidden(format!(
-                        "Protected core policy '{cur_name}' requires confirm_protected=true"
-                    )));
-                }
-
-                if let Some(en) = opt_bool(&args, "enabled")? {
-                    current["enabled"] = json!(en);
-                }
-                if let Some(n) = opt_str(&args, "name")? {
-                    current["name"] = json!(validate_no_control_chars(n, "name", 128)?);
-                }
-                if let Some(d) = opt_str(&args, "description")? {
-                    current["description"] = json!(validate_no_control_chars(d, "description", 512)?);
-                }
-                if let Some(log_en) = opt_bool(&args, "logging_enabled")? {
-                    current["loggingEnabled"] = json!(log_en);
-                }
-                if let Some(at) = opt_str(&args, "action_type")? {
-                    current["action"]["type"] = json!(validate_action_type(at)?);
-                }
-                if let Some(ret) = opt_bool(&args, "allow_return_traffic")? {
-                    current["action"]["allowReturnTraffic"] = json!(ret);
-                }
-                if let Some(idx) = opt_i64(&args, "index")? {
-                    current["index"] = json!(idx);
-                }
-
-                let res = c.local_request(Method::PUT, &path, None, Some(&current)).await;
-                let outcome = if res.is_ok() { "ok" } else { "error" };
-                c.audit().log(
-                    "update_firewall_policy",
-                    &pid,
-                    "update",
-                    outcome,
-                    &json!({ "policy_name": cur_name, "confirm_protected": confirm_protected, "reason": reason }),
-                );
-                res
+                to_the_end(firewall::update(c, args)).await
             })
         },
     );
@@ -266,63 +143,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
         |c, args| {
             Box::pin(async move {
                 c.require_local("delete_firewall_policy")?;
-                let pid = validate_id(req_str(&args, "policy_id")?, "policy_id")?;
-                let confirm_protected = opt_bool_or(&args, "confirm_protected", false)?;
-                let reason = validate_no_control_chars(opt_str(&args, "reason")?.unwrap_or(""), "reason", 256)?;
-                let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
-                let path = format!(
-                    "/proxy/network/integration/v1/sites/{}/firewall/policies/{}",
-                    encode(&sid),
-                    encode(&pid)
-                );
-
-                let current = c.local_request(Method::GET, &path, None, None).await?;
-                let origin = current
-                    .get("metadata")
-                    .and_then(|m| m.get("origin"))
-                    .and_then(|o| o.as_str())
-                    .unwrap_or("");
-                if origin == "SYSTEM_DEFINED" {
-                    c.audit().log(
-                        "delete_firewall_policy",
-                        &pid,
-                        "delete",
-                        "blocked",
-                        &json!({ "reason": "SYSTEM_DEFINED policy cannot be deleted" }),
-                    );
-                    return Err(McpError::Forbidden(
-                        "Refused to delete SYSTEM_DEFINED firewall policy".to_string(),
-                    ));
-                }
-
-                let cur_name = current
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if c.is_protected_policy_name(&cur_name) && !confirm_protected {
-                    c.audit().log(
-                        "delete_firewall_policy",
-                        &pid,
-                        "delete",
-                        "blocked",
-                        &json!({ "policy_name": cur_name, "reason": "confirm_protected=true required" }),
-                    );
-                    return Err(McpError::Forbidden(format!(
-                        "Protected core policy '{cur_name}' requires confirm_protected=true"
-                    )));
-                }
-
-                let res = c.local_request(Method::DELETE, &path, None, None).await;
-                let outcome = if res.is_ok() { "ok" } else { "error" };
-                c.audit().log(
-                    "delete_firewall_policy",
-                    &pid,
-                    "delete",
-                    outcome,
-                    &json!({ "policy_name": cur_name, "confirm_protected": confirm_protected, "reason": reason }),
-                );
-                res
+                to_the_end(firewall::delete(c, args)).await
             })
         },
     );

@@ -408,16 +408,34 @@ async fn read_only_switch_table_covers_every_server() {
                             resp.result
                         )
                     });
-                    assert!(
-                        err.code == -32003 || err.code == -32601,
-                        "{} / {}: expected write tool to be refused, got {} ({})",
+                    assert_eq!(
+                        err.code,
+                        -32003,
+                        "{} / {}: {}",
                         server.name,
                         switch.label(),
-                        err.code,
                         err.message
                     );
                 }
             }
         }
+    }
+}
+
+/// The Quick Start leaves writes off. The compose example gives every server the switch and
+/// does not hide an old name from the program.
+#[test]
+fn the_examples_keep_the_switch_on_and_hand_over_the_old_names() {
+    let readme = include_str!("../../../README.md");
+    assert!(!readme.contains("\nexport MCP_READ_ONLY=\"false\""));
+
+    let compose = include_str!("../../../docker-compose.example.yml");
+    let servers = compose.matches("\n      MCP_READ_ONLY:").count();
+    assert_eq!(servers, SERVERS.len());
+    for old_name in ["HETZNER_READ_ONLY", "PROXMOX_READ_ONLY"] {
+        assert!(
+            compose.contains(&format!("\n      MCP_READ_ONLY:\n      {old_name}:")),
+            "{old_name} and MCP_READ_ONLY must both reach the program, without a default"
+        );
     }
 }

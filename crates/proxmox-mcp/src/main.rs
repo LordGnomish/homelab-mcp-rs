@@ -185,7 +185,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_only_mode_registers_only_read_tools() {
+    async fn read_only_mode_lists_only_read_tools() {
         let base = spawn_mock_pve().await;
         let client = Arc::new(ProxmoxClient::new_for_test_read_only(
             base,
@@ -194,12 +194,21 @@ mod tests {
             true,
         ));
         let mut reg = ToolRegistry::new();
-        tools::register_all(&mut reg, client);
+        tools::register_all(&mut reg, Arc::clone(&client));
+        reg.set_read_only(true);
 
         assert_eq!(reg.len(), 18);
         assert!(reg.list().iter().all(|d| d.annotations.read_only_hint));
         assert!(reg.get("proxmox_vm_power").is_none());
         assert!(reg.get("proxmox_delete_snapshot").is_none());
+
+        // Second check: the client refuses the write even if it is called directly
+        let path = "/nodes/pve01/qemu/100/status/start";
+        let direct = client.audited_post("t", "t", "t", path, None, json!({}));
+        assert!(matches!(
+            direct.await,
+            Err(mcp_core::error::McpError::Forbidden(_))
+        ));
     }
 
     #[tokio::test]

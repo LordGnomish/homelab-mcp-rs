@@ -34,9 +34,10 @@ pub fn parse_clear_bool(var_name: &str, raw: &str) -> Result<bool, McpError> {
 }
 
 fn read_optional_bool(var_name: &str) -> Result<Option<bool>, McpError> {
-    match std::env::var(var_name) {
-        Err(_) => Ok(None),
-        Ok(raw) => parse_clear_bool(var_name, &raw).map(Some),
+    // `var_os`, because `var` reports a value that is not valid text like one that is not set.
+    match std::env::var_os(var_name) {
+        None => Ok(None),
+        Some(raw) => parse_clear_bool(var_name, &raw.to_string_lossy()).map(Some),
     }
 }
 
@@ -103,6 +104,39 @@ mod tests {
         assert!(parse_clear_bool(ENV_NAME, "maybe").is_err());
         assert!(parse_clear_bool(ENV_NAME, "on").is_err());
         assert!(parse_clear_bool(ENV_NAME, "2").is_err());
+    }
+
+    #[test]
+    fn every_old_name_works_and_must_agree_with_the_new_one() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        for (service, old) in [
+            ("proxmox-mcp", "PROXMOX_READ_ONLY"),
+            ("hetzner-mcp", "HETZNER_READ_ONLY"),
+            ("evcc-mcp", "EVCC_READ_ONLY"),
+            ("proton-mcp", "PROTON_READ_ONLY"),
+        ] {
+            let _guard = EnvGuard::clear(&[ENV_NAME, old]);
+            std::env::set_var(old, "false");
+            assert!(!enabled_for_service(service).unwrap(), "{old}");
+            std::env::set_var(ENV_NAME, "true");
+            assert!(enabled_for_service(service).is_err(), "{old}");
+            std::env::set_var(old, "true");
+            std::env::set_var(ENV_NAME, "false");
+            assert!(enabled_for_service(service).is_err(), "{old}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_value_that_is_not_valid_text_stops_the_start() {
+        use std::os::unix::ffi::OsStrExt;
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvGuard::clear(&[ENV_NAME, "PROXMOX_READ_ONLY"]);
+
+        std::env::set_var(ENV_NAME, std::ffi::OsStr::from_bytes(b"true\xff"));
+        assert!(enabled_for_service("unifi-mcp").is_err());
+        std::env::set_var("PROXMOX_READ_ONLY", "false");
+        assert!(enabled_for_service("proxmox-mcp").is_err());
     }
 
     #[test]

@@ -355,16 +355,17 @@ pub async fn serve(
     let addr = config.bind_addr;
     let service = config.service_name.clone();
     let tool_count = registry.len();
+    let read_only = registry.is_read_only();
     let app = build_router(config, registry, health_probe);
 
+    let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(
         service = %service,
-        bind = %addr,
+        bind = %listener.local_addr()?,
         tools = tool_count,
+        read_only,
         "starting MCP Streamable HTTP server"
     );
-
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
@@ -399,6 +400,24 @@ where
         }
     };
 
+    let read_only = match crate::read_only::enabled_for_service(service_name) {
+        Ok(read_only) => read_only,
+        Err(err) => {
+            tracing::error!(service = service_name, error = %err, "write switch error");
+            eprintln!("{service_name}: {err}");
+            std::process::exit(1);
+        }
+    };
+    if let Some(old_name) = crate::read_only::legacy_env_name(service_name)
+        .filter(|name| std::env::var_os(name).is_some())
+    {
+        tracing::warn!(
+            service = service_name,
+            "{old_name} is an old name and will be removed, use {} instead",
+            crate::read_only::ENV_NAME
+        );
+    }
+
     let (mut registry, health_probe) = match build() {
         Ok(parts) => parts,
         Err(err) => {
@@ -408,17 +427,11 @@ where
         }
     };
 
-    match crate::read_only::enabled_for_service(service_name) {
-        Ok(read_only) => registry.set_read_only(read_only),
-        Err(err) => {
-            tracing::error!(service = service_name, error = %err, "configuration error");
-            eprintln!("Configuration error: {err}");
-            std::process::exit(1);
-        }
-    };
+    registry.set_read_only(read_only);
 
+    let bind = config.bind_addr;
     if let Err(err) = serve(config, registry, health_probe).await {
-        tracing::error!(service = service_name, error = %err, "server exited with error");
+        tracing::error!(service = service_name, %bind, error = %err, "server exited with error");
         eprintln!("Server error: {err}");
         std::process::exit(1);
     }

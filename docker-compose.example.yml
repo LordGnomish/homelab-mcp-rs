@@ -1,3 +1,6 @@
+# MCP_READ_ONLY in .env is one switch for all twelve servers. To let a single server change
+# things, leave it out of .env and write MCP_READ_ONLY: "false" into the block of that server.
+# Images from before this switch do not know it. Update with: docker compose up -d --build
 services:
   unifi-mcp:
     build:
@@ -45,7 +48,9 @@ services:
       MCP_BIND_HOST: "0.0.0.0"
       MCP_PORT: "8766"
       MCP_BEARER_TOKEN: "${HETZNER_MCP_BEARER_TOKEN}"
-      MCP_READ_ONLY: "${MCP_READ_ONLY:-true}"
+      # Both names without a default: the program is read-only without them and stops if they disagree.
+      MCP_READ_ONLY:
+      HETZNER_READ_ONLY: # older name, for one release
       MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,hetzner-mcp.example.com"
       HETZNER_API_TOKEN: "${HETZNER_API_TOKEN}"
       HETZNER_PROTECTED_SERVERS: "${HETZNER_PROTECTED_SERVERS:-}"
@@ -71,7 +76,9 @@ services:
       MCP_BIND_HOST: "0.0.0.0"
       MCP_PORT: "8769"
       MCP_BEARER_TOKEN: "${PROXMOX_MCP_BEARER_TOKEN}"
-      MCP_READ_ONLY: "${MCP_READ_ONLY:-true}"
+      # Both names without a default: the program is read-only without them and stops if they disagree.
+      MCP_READ_ONLY:
+      PROXMOX_READ_ONLY: # older name, for one release
       MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,proxmox-mcp.example.com"
       PROXMOX_BASE_URL: "https://192.0.2.10:8006"
       PROXMOX_API_TOKEN_ID: "${PROXMOX_API_TOKEN_ID}"

@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registers_18_tools_by_default_and_14_in_read_only_mode() {
+    async fn lists_19_tools_with_writes_on_and_14_in_read_only_mode() {
         let (base, _) = spawn_mock_hetzner().await;
 
         // Writes enabled (read_only = false): 14 RO + 5 write = 19 tools
@@ -222,6 +222,7 @@ mod tests {
         ));
         let mut reg_ro = ToolRegistry::new();
         tools::register_all(&mut reg_ro, Arc::clone(&client_ro));
+        reg_ro.set_read_only(true);
         assert_eq!(reg_ro.len(), 14);
         for def in reg_ro.list() {
             assert!(def.annotations.read_only_hint);
@@ -650,6 +651,7 @@ mod tests {
         ));
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, Arc::clone(&client));
+        reg.set_read_only(true);
         assert!(reg.get("change_server_protection").is_none());
         // Defense-in-depth: client rejects the POST even if called directly
         let body = json!({ "delete": true, "rebuild": true });

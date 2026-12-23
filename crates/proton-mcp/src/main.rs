@@ -858,12 +858,13 @@ mod tests {
             .iter()
             .any(|d| { d.name == "proton_move_messages" && d.annotations.destructive_hint }));
 
-        // Read-only mode registers only the 4 read-only tools
+        // Read-only mode lists only the 4 read-only tools
         let ro_cfg = make_test_config(1143, Some([0x11; 32]), None, true);
         let ro_client =
             Arc::new(ProtonClient::from_config(ro_cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
         let mut ro_reg = ToolRegistry::new();
         tools::register_all(&mut ro_reg, ro_client);
+        ro_reg.set_read_only(true);
         assert_eq!(ro_reg.len(), 4);
         assert!(ro_reg.list().iter().all(|d| d.annotations.read_only_hint));
     }
