@@ -369,4 +369,112 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
             })
         },
     );
+    // 19. change_server_protection
+    register_tool(
+        reg,
+        client,
+        "change_server_protection",
+        "Enable or disable Hetzner Cloud delete/rebuild protection on a server. Hetzner requires 'delete' and 'rebuild' to have the same value. Disabling protection is refused for servers listed in HETZNER_PROTECTED_SERVERS; enabling is always allowed.",
+        json!({
+            "type": "object",
+            "properties": {
+                "server_id": { "type": "integer", "minimum": 1 },
+                "delete": { "type": "boolean", "description": "Prevent the server from being deleted." },
+                "rebuild": { "type": "boolean", "description": "Prevent the server from being rebuilt. Must equal 'delete'." }
+            },
+            "required": ["server_id", "delete", "rebuild"]
+        }),
+        ToolAnnotations::write_idempotent(),
+        |c, args| {
+            Box::pin(async move {
+                let sid = req_positive_u64(&args, "server_id")?;
+                let delete = req_bool(&args, "delete")?;
+                let rebuild = req_bool(&args, "rebuild")?;
+                validate_protection_flags(delete, rebuild)?;
+
+                let target = format!("server:{sid}");
+                let server_resp = c.get(&format!("/servers/{sid}"), None).await?;
+                let real_name = server_resp
+                    .pointer("/server/name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| McpError::Upstream {
+                        status: 502,
+                        message: format!(
+                            "Hetzner Cloud API did not return a valid server name for server {sid}"
+                        ),
+                    })?
+                    .to_string();
+
+                let enabling = delete && rebuild;
+                if !enabling && c.is_server_protected(sid, &real_name) {
+                    c.audit().log(
+                        "change_server_protection",
+                        &target,
+                        "change_protection",
+                        "blocked",
+                        &json!({
+                            "server_id": sid,
+                            "server_name": real_name,
+                            "delete": delete,
+                            "rebuild": rebuild,
+                            "reason": "disabling protection on a server listed in HETZNER_PROTECTED_SERVERS",
+                        }),
+                    );
+                    return Err(McpError::Forbidden(format!(
+                        "Refusing to disable protection on protected server '{real_name}' (id={sid}): matched HETZNER_PROTECTED_SERVERS"
+                    )));
+                }
+
+                let body = json!({ "delete": delete, "rebuild": rebuild });
+                let path = format!("/servers/{sid}/actions/change_protection");
+                match c.post_json(&path, Some(&body)).await {
+                    Ok(resp) => {
+                        c.audit().log(
+                            "change_server_protection",
+                            &target,
+                            "change_protection",
+                            "ok",
+                            &json!({
+                                "server_id": sid,
+                                "server_name": real_name,
+                                "delete": delete,
+                                "rebuild": rebuild,
+                                "action_id": resp.pointer("/action/id"),
+                                "action_status": resp.pointer("/action/status"),
+                            }),
+                        );
+                        Ok(resp)
+                    }
+                    Err(err) => {
+                        c.audit().log(
+                            "change_server_protection",
+                            &target,
+                            "change_protection",
+                            "error",
+                            &json!({
+                                "server_id": sid,
+                                "server_name": real_name,
+                                "delete": delete,
+                                "rebuild": rebuild,
+                                "error": err.to_string(),
+                            }),
+                        );
+                        Err(err)
+                    }
+                }
+            })
+        },
+    );
+}
+
+/// Hetzner Cloud currently requires `delete` and `rebuild` protection to share
+/// the same value (`delete: true` without `rebuild: true` is rejected upstream).
+pub(super) fn validate_protection_flags(delete: bool, rebuild: bool) -> Result<(), McpError> {
+    if delete != rebuild {
+        return Err(McpError::Validation(
+            "'delete' and 'rebuild' must have the same value (Hetzner Cloud requires delete protection and rebuild protection to be set together)".to_string(),
+        ));
+    }
+    Ok(())
 }

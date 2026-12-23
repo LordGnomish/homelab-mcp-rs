@@ -49,6 +49,7 @@ mod tests {
         power_calls: Mutex<Vec<(u64, String)>>,
         change_type_calls: Mutex<Vec<(u64, Value)>>,
         snapshot_calls: Mutex<Vec<(u64, Value)>>,
+        protection_calls: Mutex<Vec<(u64, Value)>>,
     }
 
     async fn spawn_mock_hetzner() -> (String, Arc<MockState>) {
@@ -90,6 +91,17 @@ mod tests {
                         st.change_type_calls.lock().await.push((id, body));
                         Json(json!({
                             "action": { "id": 9002, "command": "change_server_type", "status": "running" }
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/servers/{id}/actions/change_protection",
+                post(
+                    |State(st): State<Arc<MockState>>, Path(id): Path<u64>, Json(body): Json<Value>| async move {
+                        st.protection_calls.lock().await.push((id, body));
+                        Json(json!({
+                            "action": { "id": 9004, "command": "change_protection", "status": "running" }
                         }))
                     },
                 ),
@@ -163,7 +175,7 @@ mod tests {
         ));
         let mut reg_rw = ToolRegistry::new();
         tools::register_all(&mut reg_rw, client_rw);
-        assert_eq!(reg_rw.len(), 18);
+        assert_eq!(reg_rw.len(), 19);
 
         let ro_count = reg_rw
             .list()
@@ -176,7 +188,12 @@ mod tests {
             .filter(|d| !d.annotations.read_only_hint)
             .count();
         assert_eq!(ro_count, 14);
-        assert_eq!(write_count, 4);
+        assert_eq!(write_count, 5);
+
+        let prot_def = reg_rw.get("change_server_protection").unwrap().definition();
+        assert!(!prot_def.annotations.read_only_hint);
+        assert!(!prot_def.annotations.destructive_hint);
+        assert!(prot_def.annotations.idempotent_hint);
 
         let del_def = reg_rw.get("delete_server").unwrap().definition();
         assert!(!del_def.annotations.read_only_hint);
@@ -537,5 +554,109 @@ mod tests {
         assert!(set.contains("12345"));
         assert!(set.contains("edge-prod"));
         assert_eq!(set.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn change_server_protection_validates_guards_and_audits() {
+        let (base, mock) = spawn_mock_hetzner().await;
+        let audit_path = test_audit_path("protection");
+        let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
+        let client = Arc::new(HetznerClient::new_for_test(
+            base,
+            "example-rw-token",
+            false,
+            &["hel1"],
+            audit,
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        let tool = reg.get("change_server_protection").unwrap();
+
+        // Input validation: server_id, missing/non-bool flags
+        for bad in [
+            json!({ "server_id": 0, "delete": true, "rebuild": true }),
+            json!({ "server_id": -5, "delete": true, "rebuild": true }),
+            json!({ "server_id": "101", "delete": true, "rebuild": true }),
+            json!({ "delete": true, "rebuild": true }),
+            json!({ "server_id": 101, "rebuild": true }),
+            json!({ "server_id": 101, "delete": true }),
+            json!({ "server_id": 101, "delete": "true", "rebuild": true }),
+            json!({ "server_id": 101, "delete": true, "rebuild": 1 }),
+        ] {
+            assert!(tool.call(bad).await.is_err());
+        }
+
+        // Mismatched flags rejected (Hetzner requires delete == rebuild)
+        assert!(tool
+            .call(json!({ "server_id": 101, "delete": true, "rebuild": false }))
+            .await
+            .is_err());
+        assert!(tool
+            .call(json!({ "server_id": 101, "delete": false, "rebuild": true }))
+            .await
+            .is_err());
+        assert!(mock.protection_calls.lock().await.is_empty());
+
+        // Protected server: disabling refused, enabling allowed
+        let err = tool
+            .call(json!({ "server_id": 202, "delete": false, "rebuild": false }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("HETZNER_PROTECTED_SERVERS"));
+        assert!(mock.protection_calls.lock().await.is_empty());
+
+        let resp = tool
+            .call(json!({ "server_id": 202, "delete": true, "rebuild": true }))
+            .await
+            .unwrap();
+        assert_eq!(resp["action"]["id"], 9004);
+
+        // Unprotected server: disabling allowed
+        tool.call(json!({ "server_id": 101, "delete": false, "rebuild": false }))
+            .await
+            .unwrap();
+
+        {
+            let calls = mock.protection_calls.lock().await;
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].0, 202);
+            assert_eq!(calls[0].1, json!({ "delete": true, "rebuild": true }));
+            assert_eq!(calls[1].0, 101);
+            assert_eq!(calls[1].1, json!({ "delete": false, "rebuild": false }));
+        }
+
+        let events = read_audit_events(&audit_path);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["tool"], "change_server_protection");
+        assert_eq!(events[0]["outcome"], "blocked");
+        assert_eq!(events[1]["outcome"], "ok");
+        assert_eq!(events[1]["details"]["server_name"], "hel1");
+        assert_eq!(events[1]["details"]["delete"], true);
+        assert_eq!(events[2]["outcome"], "ok");
+        assert_eq!(events[2]["details"]["rebuild"], false);
+
+        let _ = std::fs::remove_file(&audit_path);
+    }
+
+    #[tokio::test]
+    async fn change_server_protection_absent_in_read_only_mode() {
+        let (base, mock) = spawn_mock_hetzner().await;
+        let client = Arc::new(HetznerClient::new_for_test(
+            base,
+            "example-ro-token",
+            true,
+            &[],
+            AuditLogger::new(SERVICE_NAME),
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, Arc::clone(&client));
+        assert!(reg.get("change_server_protection").is_none());
+        // Defense-in-depth: client rejects the POST even if called directly
+        let body = json!({ "delete": true, "rebuild": true });
+        assert!(client
+            .post_json("/servers/202/actions/change_protection", Some(&body))
+            .await
+            .is_err());
+        assert!(mock.protection_calls.lock().await.is_empty());
     }
 }
