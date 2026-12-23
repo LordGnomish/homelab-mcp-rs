@@ -507,8 +507,14 @@ fn validate_value(schema: &Value, value: &Value, path: &str, is_root: bool) -> R
 
         // Recurse into declared properties
         if let Some(props_map) = props {
+            let required = schema_map.get("required").and_then(Value::as_array);
             for (k, v) in obj {
                 if let Some(prop_schema) = props_map.get(k) {
+                    // null for an optional field means "not given", as in args::opt_*.
+                    let is_required = required.is_some_and(|r| r.iter().any(|x| x == k));
+                    if v.is_null() && !is_required {
+                        continue;
+                    }
                     let child_path = if path.is_empty() {
                         k.clone()
                     } else {
@@ -841,6 +847,52 @@ mod tests {
         assert_eq!(
             defs[0].input_schema.get("additionalProperties"),
             Some(&Value::Bool(false))
+        );
+    }
+
+    #[test]
+    fn null_is_not_given_for_optional_but_refused_for_required_and_unknown() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "integer" },
+                "label": { "type": "string" },
+                "nested": {
+                    "type": "object",
+                    "properties": {
+                        "must": { "type": "string" },
+                        "maybe": { "type": "integer" }
+                    },
+                    "required": ["must"],
+                    "additionalProperties": false
+                }
+            },
+            "required": ["id"],
+            "additionalProperties": false
+        });
+        // Optional field set to null: accepted (same as omitted).
+        assert!(validate_tool_arguments(&schema, &json!({ "id": 1, "label": null })).is_ok());
+        assert!(validate_tool_arguments(&schema, &json!({ "id": 1, "nested": null })).is_ok());
+        // Optional field inside a nested object set to null: accepted.
+        assert!(validate_tool_arguments(
+            &schema,
+            &json!({ "id": 1, "nested": { "must": "x", "maybe": null } })
+        )
+        .is_ok());
+        // Required field set to null: refused.
+        assert!(validate_tool_arguments(&schema, &json!({ "id": null }))
+            .unwrap_err()
+            .contains("id"));
+        assert!(
+            validate_tool_arguments(&schema, &json!({ "id": 1, "nested": { "must": null } }))
+                .unwrap_err()
+                .contains("must")
+        );
+        // Unknown field set to null: refused.
+        assert!(
+            validate_tool_arguments(&schema, &json!({ "id": 1, "not_a_field": null }))
+                .unwrap_err()
+                .contains("not_a_field")
         );
     }
 }

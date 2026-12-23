@@ -303,6 +303,9 @@ pub async fn assert_all_tools_enforce_schema(
             }
         }
 
+        // 4. null for every optional field (also nested) is accepted as "not given"
+        assert_optional_nulls_accepted(service_name, &def.name, &def.input_schema);
+
         assert_eq!(
             upstream_hits.load(Ordering::SeqCst),
             0,
@@ -310,4 +313,64 @@ pub async fn assert_all_tools_enforce_schema(
             def.name
         );
     }
+}
+
+/// Checks that `null` for every optional field is accepted by the argument
+/// validator, at the top level and inside nested object properties, while the
+/// required fields keep valid values. Uses the validator directly so that no
+/// handler (and no upstream) runs.
+fn assert_optional_nulls_accepted(service_name: &str, tool: &str, schema: &Value) {
+    fn walk(service_name: &str, tool: &str, schema: &Value, path: &mut Vec<String>, root: &Value) {
+        let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+            return;
+        };
+        let required: Vec<&str> = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|r| r.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        for (name, prop_schema) in props {
+            if !required.contains(&name.as_str()) {
+                let mut args = Value::Object(minimal_required_args(root));
+                set_path(&mut args, root, path, name, Value::Null);
+                if let Err(e) = crate::protocol::validate_tool_arguments(root, &args) {
+                    let full = path
+                        .iter()
+                        .cloned()
+                        .chain(std::iter::once(name.clone()))
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    panic!("{service_name}/{tool}: null for optional '{full}' must be accepted, got: {e}");
+                }
+            }
+            if prop_schema.get("properties").is_some() {
+                path.push(name.clone());
+                walk(service_name, tool, prop_schema, path, root);
+                path.pop();
+            }
+        }
+    }
+
+    /// Insert `value` at `path.name`, creating valid parent objects on the way.
+    fn set_path(args: &mut Value, root: &Value, path: &[String], name: &str, value: Value) {
+        let mut cur = args;
+        let mut cur_schema = root;
+        for seg in path {
+            let child_schema = &cur_schema["properties"][seg];
+            let obj = cur.as_object_mut().expect("parent must be an object");
+            let entry = obj
+                .entry(seg.clone())
+                .or_insert_with(|| Value::Object(minimal_required_args(child_schema)));
+            if !entry.is_object() {
+                *entry = Value::Object(minimal_required_args(child_schema));
+            }
+            cur = entry;
+            cur_schema = child_schema;
+        }
+        cur.as_object_mut()
+            .expect("target must be an object")
+            .insert(name.to_string(), value);
+    }
+
+    walk(service_name, tool, schema, &mut Vec::new(), schema);
 }
