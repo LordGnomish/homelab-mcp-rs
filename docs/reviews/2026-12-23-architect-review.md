@@ -64,13 +64,27 @@ The owner's rule of 23 December 2026. This item comes before all other open item
   - Refuse the write if the `intent` line cannot be stored.
   - Say what changed, with old and new value, not only which object.
   - Add `code`, `pin`, `psk` and `passphrase` to the redaction list (`audit.rs:9-20`).
-- **Done when:** a test cuts the client connection during a slow upstream call and still finds the `intent` line.
+- **Done when:** a test cuts the client connection during a slow upstream call and still finds the `intent` line. One shared test runs over every write tool of every server: the `intent` line comes first, and nothing is sent upstream if it cannot be stored. The core holds no helper that no server calls.
 
 ### R5. Upstream secrets stay out of answers (run)
 
 - **Where:** `crates/unifi-mcp/src/tools/read.rs:515-545`, then all read tools that pass on raw upstream data.
-- **Must:** read tools return a fixed list of fields. As a second net, the core drops any key that starts with `x_` or names a password, key, token or secret.
-- **Done when:** the fake upstream puts a marker in every secret field, and no tool answer contains the marker.
+- **Must:** read tools return a fixed list of fields. As a second net, the core drops any key that starts with `x_` or names a password, key, token or secret. The audit log and the answers take the names of secret fields from one list in the core.
+- **Done when:** the fake upstream puts a marker in every secret field, and no tool answer contains the marker. One table checks both: names that must be hidden, such as `psk`, `passphrase`, `authorization` and `ssh_key`, and names that must stay in an answer, such as `status_code`, `country_code` and `keyboard`.
+
+### R13. One place that reads the answers of the upstreams (run)
+
+This item moved up on 23 December 2026, because the next items build on true answers.
+
+- **Where:** a new file in `crates/mcp-core/src/`, `client.rs` of the ten HTTP servers, a new `clippy.toml`.
+- **Now:** every server sends the request, reads the answer and checks the status by itself, in 17 places. Answers are read into memory without a limit. One Home Assistant list call over a 38 MB answer took the process from 16 to 144 MB. The example gives each container 64 MB.
+- **Must:**
+  - One function in the core sends, reads and checks. A server keeps only its address, its login header and what an answer means. CI refuses code that reads an answer anywhere else (`disallowed-methods` of clippy).
+  - One shared limit for the size, with a clear error. It fits the memory of the example. Tools that need a small part of a large answer must not keep the rest.
+  - An answer that is cut off, too large or in the wrong format is an error, also with status 200. For a read, an empty answer is an error too. After a write the error says that the change may have been made. A tool that reads a list and writes it back sends nothing if the list is missing or cut off.
+  - After a write or for a health check, each server keeps what counts as a good answer today, also an empty or plain text one. An error keeps the status of the upstream. Its text is short and holds no address and no secret.
+- **Done when:** the first commit only moves the code, and every test passes unchanged. The second commit changes the rules. A shared test gives every tool an answer that is cut off: each tool that reads it says error, and no write follows. The pull request shows for all tools that the old and the new program send the same request and give the same result when the answer is good.
+- **Comes after:** R4 and R5. It comes before R6, because R6, R7, R9, R10, R12 and R14 build on these answers.
 
 ### R6. Home Assistant: the confirm rule covers indirect calls (run)
 
@@ -101,7 +115,7 @@ The owner's rule of 23 December 2026. This item comes before all other open item
 
 - **Where:** `crates/nextcloud-mcp/src/client.rs`, `src/tools.rs:398-500`.
 - **Must:**
-  - Public links are read-only unless asked otherwise, and need an expiry date or a password plus a confirm. The audit line says which path was shared, with which rights.
+  - Public links are read-only unless asked otherwise, and need an expiry date or a password plus a confirm. The audit line names each field by itself: path, rights, expiry date and whether a password is set, never the password.
   - `list_files` returns decoded names that can be used in the next call. It does not count the folder itself.
   - An OCS error inside an HTTP 200 answer is an error.
 
@@ -124,16 +138,10 @@ The owner's rule of 23 December 2026. This item comes before all other open item
 - **Where:** `crates/immich-mcp/src/tools.rs:127-180`, `201-265`.
 - **Must:** follow the version 3 API: `shared` is now `isShared`, albums no longer contain `assets`, and some timeline parameters are gone. State the supported versions in the README and check the version at start.
 
-### R13. Limit what is read from an upstream (run)
-
-- **Where:** the HTTP clients of all servers.
-- **Now:** answers are read into memory without a limit. One Home Assistant list call over a 38 MB answer took the process from 16 to 144 MB. The example gives each container 64 MB.
-- **Must:** one shared limit in the core, with a clear error. Tools that need a small part of a large answer must not keep the rest.
-
 ### R14. Test against the vendor's API file (read)
 
 - **Why:** this is the reason R2, R8 and R12 were not noticed. The fake upstreams accept any body.
-- **Must:** keep an extract of the published OpenAPI file for each vendor that has one: paths, field names, types and limits, made by a script from the file with a pinned SHA-256. Store the vendor's own file or its texts only if its licence allows it. In tests, the fake upstream checks path, query and body against the extract. `crates/unifi-mcp/openapi/` is the example. For Postgres (teslamate-mcp) run the queries against a real database in CI.
+- **Must:** keep an extract of the published OpenAPI file for each vendor that has one: paths, field names, types and limits, made by a script from the file with a pinned SHA-256. Store the vendor's own file or its texts only if its licence allows it. In tests, the fake upstream checks path, query and body against the extract. `crates/unifi-mcp/openapi/` is the example. The checker and the script exist only once. The next pull request for this item starts with a commit that only moves them: `openapi_check.rs` into the test helpers of `mcp-core`, `extract.py` into `scripts/`. The UniFi tests pass unchanged. For Postgres (teslamate-mcp) run the queries against a real database in CI.
 - **Do this together with R2,** then add the other vendors one by one.
 
 ### R22. Proton Mail: addresses, folder names and size (run, except where noted)
@@ -176,7 +184,7 @@ The owner's decision of 23 December 2026: sending is fine, but always with the o
 - **R18. unifi-mcp** (run): `get_isp_metrics` calls a path that no longer exists, the current one is `/v1/isp-metrics/...` (`read.rs:460`). `console_id` is offered by many tools and never used. The published maximum for `limit` is 200, not 500 (`tools/mod.rs:17`).
 - **R24. unifi-mcp** (read): an input `connection_states` for firewall policies. Without it a BLOCK or REJECT policy covers every state and can also stop replies.
 - **R19. Protocol** (run): `notifications/cancelled` must be answered with 202 and no body (`protocol.rs:187`).
-- **R20. Builds and documents** (read): build with `--locked`. Pin the scanner images in `ci.yml` and `security.yml`, they use `latest`. `SECURITY.md` names a different base image than the Dockerfile.
+- **R20. Builds and documents** (read): build with `--locked`. Pin the scanner images in `ci.yml` and `security.yml`, they use `latest`. `SECURITY.md` names a different base image than the Dockerfile. Remove what nothing uses: the crate `r3-read-only-table` (the twelve `tests/write_switch.rs` check the same with the real programs, its test of README and compose example moves to `mcp-core`), `validate_storage_name`, `validate_ipv4_or_cidr`, `validate_event_type`, and the dependency lines (`serde`, `tracing`, `tracing-subscriber`, `axum`) that their crates do not use.
 
 ## Not checked
 
