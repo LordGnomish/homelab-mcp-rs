@@ -12,6 +12,8 @@ pub const MAX_DRAFT_BODY_BYTES: usize = 512 * 1024;
 pub const MAX_RECIPIENTS: usize = 50;
 pub const MAX_LIST_LIMIT: usize = 50;
 pub const DEFAULT_LIST_LIMIT: usize = 20;
+pub const MAX_LIST_OFFSET: usize = 1_000_000;
+pub const MAX_MOVE_UIDS: usize = 500;
 
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -69,6 +71,13 @@ pub fn validate_uid(uid: i64) -> Result<u32, McpError> {
     Ok(uid as u32)
 }
 
+/// The UIDVALIDITY that came with a listed message, 1..=u32::MAX.
+pub fn validate_uid_validity(value: i64) -> Result<u32, McpError> {
+    validate_uid(value).map_err(|_| {
+        McpError::Validation(format!("uid_validity must be between 1 and {}", u32::MAX))
+    })
+}
+
 /// Validate bounded pagination limit (1..=max).
 pub fn validate_limit(limit: Option<i64>, default: usize, max: usize) -> Result<usize, McpError> {
     match limit {
@@ -78,6 +87,40 @@ pub fn validate_limit(limit: Option<i64>, default: usize, max: usize) -> Result<
             "limit must be between 1 and {max}"
         ))),
     }
+}
+
+/// Validate bounded pagination offset (0..=MAX_LIST_OFFSET).
+pub fn validate_offset(offset: Option<i64>) -> Result<usize, McpError> {
+    match offset {
+        None => Ok(0),
+        Some(n) if n >= 0 && (n as usize) <= MAX_LIST_OFFSET => Ok(n as usize),
+        Some(_) => Err(McpError::Validation(format!(
+            "offset must be between 0 and {MAX_LIST_OFFSET}"
+        ))),
+    }
+}
+
+/// Validate a batch of IMAP UIDs: non-empty, at most `MAX_MOVE_UIDS`, each a
+/// valid nz-number. Duplicates are removed while preserving first-seen order.
+pub fn validate_uid_batch(uids: &[i64]) -> Result<Vec<u32>, McpError> {
+    if uids.is_empty() {
+        return Err(McpError::Validation(
+            "uids must contain at least one UID".to_string(),
+        ));
+    }
+    if uids.len() > MAX_MOVE_UIDS {
+        return Err(McpError::Validation(format!(
+            "uids cannot exceed {MAX_MOVE_UIDS} messages per call"
+        )));
+    }
+    let mut out = Vec::with_capacity(uids.len());
+    for uid in uids {
+        let valid = validate_uid(*uid)?;
+        if !out.contains(&valid) {
+            out.push(valid);
+        }
+    }
+    Ok(out)
 }
 
 /// Validate and sanitize an IMAP search term (zero IMAP command injection).
