@@ -11,7 +11,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
 use crate::config::{ProtonConfig, TlsMode};
-use crate::validate::{format_imap_quoted, strip_html_to_text};
+use crate::validate::{format_imap_quoted, strip_html_to_text, MAX_MOVE_UIDS};
 
 fn upstream_err(message: impl Into<String>) -> McpError {
     McpError::Upstream {
@@ -21,8 +21,17 @@ fn upstream_err(message: impl Into<String>) -> McpError {
 }
 
 const MAX_LINE_BYTES: usize = 64 * 1024;
+/// SEARCH responses list matching UIDs on one line. A large mailbox can exceed
+/// `MAX_LINE_BYTES`; keep a higher bounded cap so listing/search stay usable
+/// without accepting unbounded IMAP lines.
+const MAX_SEARCH_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LITERAL_BYTES: usize = 25 * 1024 * 1024;
 const MAX_UNTAGGED_ITEMS: usize = 10_000;
+const MAX_DATES_PER_FETCH: usize = 5_000;
+/// Bridge passes one `UID MOVE` on to Proton in calls of 150 messages. With the
+/// same number per command, one answer stands for one call, so a failure leaves
+/// at most this many messages in doubt.
+const MAX_MOVE_CHUNK: usize = 150;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MailboxInfo {
@@ -37,6 +46,7 @@ pub struct MailboxInfo {
 #[derive(Debug, Clone, Serialize)]
 pub struct MessageSummary {
     pub uid: u32,
+    pub uid_validity: u32,
     pub mailbox: String,
     pub subject: String,
     pub from: Vec<String>,
@@ -59,6 +69,7 @@ pub struct AttachmentMeta {
 #[derive(Debug, Clone, Serialize)]
 pub struct FullMessage {
     pub uid: u32,
+    pub uid_validity: u32,
     pub mailbox: String,
     pub subject: String,
     pub from: Vec<String>,
@@ -98,17 +109,49 @@ pub struct DraftResult {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ListedMessages {
+    pub uid_validity: u32,
+    pub messages: Vec<MessageSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct MoveResult {
     pub source_mailbox: String,
     pub destination_mailbox: String,
     pub uid: u32,
+    pub uid_validity: u32,
+    /// True only if the message is no longer in the source mailbox.
     pub moved: bool,
+    /// What the server answered if it refused the move.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MoveManyResult {
+    pub source_mailbox: String,
+    pub destination_mailbox: String,
+    pub uid_validity: u32,
+    pub requested_uids: Vec<u32>,
+    /// No longer in the source mailbox.
+    pub moved_uids: Vec<u32>,
+    /// Still in the source mailbox, or never sent because an earlier part failed.
+    pub unmoved_uids: Vec<u32>,
+    /// Sent, but the server reported an error or did not answer. Bridge may have
+    /// moved them all the same and shows it only after its next sync.
+    pub unknown_uids: Vec<u32>,
+    pub moved_count: usize,
+    pub moved: bool,
+    /// What the server answered if the move failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FlagsResult {
     pub mailbox: String,
     pub uid: u32,
+    pub uid_validity: u32,
     pub flags: Vec<String>,
     pub seen: bool,
     pub flagged: bool,
@@ -166,23 +209,48 @@ async fn read_raw_line(stream: &mut TcpStream, timeout: Duration) -> Result<Stri
     .map_err(|_| upstream_err("Timed out waiting for IMAP server handshake".to_string()))?
 }
 
+fn line_limit_for_prefix(buf: &[u8]) -> usize {
+    if buf.starts_with(b"* SEARCH") {
+        MAX_SEARCH_LINE_BYTES
+    } else {
+        MAX_LINE_BYTES
+    }
+}
+
 async fn read_buffered_line<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     timeout: Duration,
 ) -> Result<String, McpError> {
     tokio::time::timeout(timeout, async {
         let mut buf = Vec::with_capacity(256);
-        let mut limited = reader.take((MAX_LINE_BYTES + 1) as u64);
-        let n = limited
-            .read_until(b'\n', &mut buf)
-            .await
-            .map_err(|e| upstream_err(format!("IMAP read error: {e}")))?;
-        if n == 0 {
-            return Err(upstream_err(
-                "IMAP server closed connection unexpectedly".to_string(),
-            ));
+        loop {
+            let available = reader
+                .fill_buf()
+                .await
+                .map_err(|e| upstream_err(format!("IMAP read error: {e}")))?;
+            if available.is_empty() {
+                if buf.is_empty() {
+                    return Err(upstream_err(
+                        "IMAP server closed connection unexpectedly".to_string(),
+                    ));
+                }
+                break;
+            }
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                buf.extend_from_slice(&available[..=pos]);
+                reader.consume(pos + 1);
+                break;
+            }
+            buf.extend_from_slice(available);
+            let consumed = available.len();
+            reader.consume(consumed);
+            if buf.len() > line_limit_for_prefix(&buf) {
+                return Err(upstream_err(
+                    "IMAP response line exceeded maximum allowed size".to_string(),
+                ));
+            }
         }
-        if buf.len() > MAX_LINE_BYTES {
+        if buf.len() > line_limit_for_prefix(&buf) {
             return Err(upstream_err(
                 "IMAP response line exceeded maximum allowed size".to_string(),
             ));
@@ -193,6 +261,90 @@ async fn read_buffered_line<R: AsyncRead + Unpin>(
     })
     .await
     .map_err(|_| upstream_err("Timed out reading IMAP response".to_string()))?
+}
+
+/// One page of UIDs by arrival date, newest first.
+///
+/// UIDs and sequence numbers do not tell the age: the first sync of Bridge runs
+/// from the newest message to the oldest, so old mail has the high numbers.
+fn newest_first(mut dated: Vec<(i64, u32)>, limit: usize, offset: usize) -> Vec<u32> {
+    dated.sort_unstable_by(|a, b| b.cmp(a));
+    dated.dedup();
+    let page = dated.into_iter().skip(offset).take(limit);
+    page.map(|(_, uid)| uid).collect()
+}
+
+fn parse_dated_uids(resp: &CommandResponse) -> Vec<(i64, u32)> {
+    let lines = resp.untagged.iter().map(|item| item.lines.join(" "));
+    lines
+        .filter_map(|line| {
+            let date = parse_fetch_internal_date(&line)?;
+            Some((internal_date_seconds(&date), parse_fetch_uid(&line)?))
+        })
+        .collect()
+}
+
+/// `26-Jun-2025 08:15:00 +0200` in seconds since 1970. An unreadable date counts as oldest.
+fn internal_date_seconds(date: &str) -> i64 {
+    mail_parser::DateTime::parse_rfc822(&date.trim().replacen('-', " ", 2))
+        .map_or(i64::MIN, |date| date.to_timestamp())
+}
+
+/// Format a UID set for IMAP commands, compressing consecutive runs as ranges.
+pub fn format_uid_set(uids: &[u32]) -> String {
+    if uids.is_empty() {
+        return String::new();
+    }
+    let mut sorted = uids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut parts = Vec::new();
+    let mut range_start = sorted[0];
+    let mut prev = sorted[0];
+    for &uid in &sorted[1..] {
+        if uid == prev.saturating_add(1) {
+            prev = uid;
+            continue;
+        }
+        parts.push(format_uid_range(range_start, prev));
+        range_start = uid;
+        prev = uid;
+    }
+    parts.push(format_uid_range(range_start, prev));
+    parts.join(",")
+}
+
+fn format_uid_range(start: u32, end: u32) -> String {
+    if start == end {
+        start.to_string()
+    } else {
+        format!("{start}:{end}")
+    }
+}
+
+/// Split UIDs into IMAP command chunks of at most `chunk_size`.
+pub fn chunk_uids(uids: &[u32], chunk_size: usize) -> Vec<Vec<u32>> {
+    if uids.is_empty() || chunk_size == 0 {
+        return Vec::new();
+    }
+    uids.chunks(chunk_size).map(|c| c.to_vec()).collect()
+}
+
+pub fn parse_exists_count(lines: &[String]) -> Option<u32> {
+    for line in lines {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("* ") else {
+            continue;
+        };
+        let Some(num) = rest.strip_suffix(" EXISTS") else {
+            continue;
+        };
+        if let Ok(n) = num.parse::<u32>() {
+            return Some(n);
+        }
+    }
+    None
 }
 
 fn parse_trailing_literal_len(line: &str) -> Option<usize> {
@@ -519,21 +671,48 @@ impl ImapSession {
         mailbox: &str,
         limit: usize,
         unseen_only: bool,
-    ) -> Result<Vec<MessageSummary>, McpError> {
-        self.mailbox_command("EXAMINE", mailbox).await?;
-        let search_cmd = if unseen_only {
-            "UID SEARCH UNSEEN"
+        offset: usize,
+    ) -> Result<ListedMessages, McpError> {
+        let examine = self.mailbox_command("EXAMINE", mailbox).await?;
+        let exists = parse_exists_from_response(&examine).ok_or_else(|| {
+            upstream_err("IMAP EXAMINE did not report a mailbox EXISTS count".to_string())
+        })?;
+        let uid_validity = require_uid_validity(&examine)?;
+
+        let dated = if unseen_only {
+            let search_resp = self.command("UID SEARCH UNSEEN").await?;
+            self.fetch_dates(&parse_search_uids(&search_resp)).await?
         } else {
-            "UID SEARCH ALL"
+            self.fetch_all_dates(exists).await?
         };
-        let search_resp = self.command(search_cmd).await?;
-        let mut uids = parse_search_uids(&search_resp);
-        if uids.is_empty() {
-            return Ok(Vec::new());
+        let uids = newest_first(dated, limit, offset);
+        let messages = self.fetch_summaries(mailbox, uid_validity, &uids).await?;
+        Ok(ListedMessages {
+            uid_validity,
+            messages,
+        })
+    }
+
+    /// Arrival dates of `uids`, read in blocks.
+    async fn fetch_dates(&mut self, uids: &[u32]) -> Result<Vec<(i64, u32)>, McpError> {
+        let mut dated = Vec::new();
+        for chunk in chunk_uids(uids, MAX_DATES_PER_FETCH) {
+            let set = format_uid_set(&chunk);
+            let cmd = format!("UID FETCH {set} (UID INTERNALDATE)");
+            dated.extend(parse_dated_uids(&self.command(&cmd).await?));
         }
-        uids.sort_unstable_by(|a, b| b.cmp(a));
-        uids.truncate(limit);
-        self.fetch_summaries(mailbox, &uids).await
+        Ok(dated)
+    }
+
+    /// Arrival dates of the whole mailbox, read in blocks of sequence numbers.
+    async fn fetch_all_dates(&mut self, exists: u32) -> Result<Vec<(i64, u32)>, McpError> {
+        let mut dated = Vec::new();
+        for start in (1..=exists).step_by(MAX_DATES_PER_FETCH) {
+            let end = exists.min(start.saturating_add(MAX_DATES_PER_FETCH as u32 - 1));
+            let cmd = format!("FETCH {start}:{end} (UID INTERNALDATE)");
+            dated.extend(parse_dated_uids(&self.command(&cmd).await?));
+        }
+        Ok(dated)
     }
 
     pub async fn search_messages(
@@ -541,8 +720,9 @@ impl ImapSession {
         mailbox: &str,
         criteria: &SearchCriteria,
         limit: usize,
-    ) -> Result<Vec<MessageSummary>, McpError> {
-        self.mailbox_command("EXAMINE", mailbox).await?;
+    ) -> Result<ListedMessages, McpError> {
+        let examine = self.mailbox_command("EXAMINE", mailbox).await?;
+        let uid_validity = require_uid_validity(&examine)?;
 
         let needs_utf8_literal = [
             criteria.from.as_deref(),
@@ -610,38 +790,40 @@ impl ImapSession {
             self.command(&parts.join(" ")).await?
         };
 
-        let mut uids = parse_search_uids(&search_resp);
-        if uids.is_empty() {
-            return Ok(Vec::new());
-        }
-        uids.sort_unstable_by(|a, b| b.cmp(a));
-        uids.truncate(limit);
-        self.fetch_summaries(mailbox, &uids).await
+        let dated = self.fetch_dates(&parse_search_uids(&search_resp)).await?;
+        let uids = newest_first(dated, limit, 0);
+        let messages = self.fetch_summaries(mailbox, uid_validity, &uids).await?;
+        Ok(ListedMessages {
+            uid_validity,
+            messages,
+        })
     }
 
     async fn fetch_summaries(
         &mut self,
         mailbox: &str,
+        uid_validity: u32,
         uids: &[u32],
     ) -> Result<Vec<MessageSummary>, McpError> {
-        let uid_set = uids
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let uid_set = format_uid_set(uids);
         let cmd = format!(
             "UID FETCH {uid_set} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)])"
         );
         let resp = self.command(&cmd).await?;
+        // In the order of `uids`, without lines about other messages.
         let mut summaries = Vec::new();
         for item in &resp.untagged {
-            if let Some(s) = parse_fetch_summary(mailbox, item) {
-                summaries.push(s);
+            if let Some(s) = parse_fetch_summary(mailbox, uid_validity, item) {
+                if let Some(place) = uids.iter().position(|uid| *uid == s.uid) {
+                    summaries.push((place, s));
+                }
             }
         }
-        // Sort newest UID first to match requested order.
-        summaries.sort_unstable_by_key(|a| std::cmp::Reverse(a.uid));
-        Ok(summaries)
+        summaries.sort_by_key(|(place, _)| *place);
+        Ok(summaries.into_iter().map(|(_, s)| s).collect())
     }
 
     pub async fn get_message(
@@ -650,11 +832,12 @@ impl ImapSession {
         uid: u32,
         max_body_bytes: usize,
     ) -> Result<FullMessage, McpError> {
-        self.mailbox_command("EXAMINE", mailbox).await?;
+        let examine = self.mailbox_command("EXAMINE", mailbox).await?;
+        let uid_validity = require_uid_validity(&examine)?;
         let cmd = format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])");
         let resp = self.command(&cmd).await?;
         for item in &resp.untagged {
-            if let Some(msg) = parse_fetch_full(mailbox, uid, item, max_body_bytes) {
+            if let Some(msg) = parse_fetch_full(mailbox, uid, uid_validity, item, max_body_bytes) {
                 return Ok(msg);
             }
         }
@@ -695,16 +878,48 @@ impl ImapSession {
         })
     }
 
+    /// Moves one message with the same check afterwards as the batch move.
     pub async fn move_message(
         &mut self,
         source_mailbox: &str,
         uid: u32,
+        uid_validity: u32,
         destination_mailbox: &str,
     ) -> Result<MoveResult, McpError> {
+        let result = self
+            .move_messages(source_mailbox, &[uid], uid_validity, destination_mailbox)
+            .await?;
+        Ok(MoveResult {
+            source_mailbox: result.source_mailbox,
+            destination_mailbox: result.destination_mailbox,
+            uid,
+            uid_validity,
+            moved: result.moved,
+            error: result.error,
+        })
+    }
+
+    pub async fn move_messages(
+        &mut self,
+        source_mailbox: &str,
+        uids: &[u32],
+        uid_validity: u32,
+        destination_mailbox: &str,
+    ) -> Result<MoveManyResult, McpError> {
         if source_mailbox == destination_mailbox {
             return Err(McpError::Validation(
                 "destination_mailbox must differ from source_mailbox".to_string(),
             ));
+        }
+        if uids.is_empty() {
+            return Err(McpError::Validation(
+                "uids must contain at least one UID".to_string(),
+            ));
+        }
+        if uids.len() > MAX_MOVE_UIDS {
+            return Err(McpError::Validation(format!(
+                "uids cannot exceed {MAX_MOVE_UIDS} messages per call"
+            )));
         }
         if !self.mailbox_exists(destination_mailbox).await? {
             return Err(McpError::Validation(format!(
@@ -712,42 +927,92 @@ impl ImapSession {
             )));
         }
 
-        self.mailbox_command("SELECT", source_mailbox).await?;
-        let exists = self.command(&format!("UID FETCH {uid} (UID)")).await?;
-        let found = exists
-            .untagged
-            .iter()
-            .any(|item| parse_fetch_uid(&item.lines.join(" ")) == Some(uid));
-        if !found {
+        let selected = self.mailbox_command("SELECT", source_mailbox).await?;
+        require_matching_uid_validity(&selected, uid_validity)?;
+        let uid_set = format_uid_set(uids);
+        let exists = self.command(&format!("UID FETCH {uid_set} (UID)")).await?;
+        let mut wanted = uids.to_vec();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let found = fetched_uids(&exists, &wanted);
+        if found != wanted {
+            let missing: Vec<u32> = wanted
+                .iter()
+                .copied()
+                .filter(|uid| !found.contains(uid))
+                .collect();
             return Err(McpError::Validation(format!(
-                "Message UID {uid} not found in mailbox '{source_mailbox}'"
+                "Nothing was moved. These UIDs are not in mailbox '{source_mailbox}': {}",
+                format_uid_set(&missing)
             )));
         }
 
-        // RFC 6851 atomic UID MOVE — never issues permanent EXPUNGE.
+        let mut moved_uids = Vec::new();
+        let mut unmoved_uids = Vec::new();
+        let mut unknown_uids = Vec::new();
+        let mut error = None;
+        for chunk in chunk_uids(&wanted, MAX_MOVE_CHUNK) {
+            if error.is_some() {
+                unmoved_uids.extend(chunk);
+                continue;
+            }
+            match self.move_chunk(&chunk, destination_mailbox).await {
+                Ok(left) => {
+                    moved_uids.extend(chunk.iter().filter(|uid| !left.contains(uid)));
+                    unmoved_uids.extend(left);
+                }
+                Err(e) => {
+                    error = Some(format!(
+                        "The outcome is not certain for {}. Bridge may show a move only after \
+                         its next sync, list '{source_mailbox}' again in a minute. Cause: {e}",
+                        format_uid_set(&chunk)
+                    ));
+                    unknown_uids.extend(chunk);
+                }
+            }
+        }
+
+        Ok(MoveManyResult {
+            source_mailbox: source_mailbox.to_string(),
+            destination_mailbox: destination_mailbox.to_string(),
+            uid_validity,
+            requested_uids: wanted,
+            moved_count: moved_uids.len(),
+            moved: unmoved_uids.is_empty() && unknown_uids.is_empty(),
+            moved_uids,
+            unmoved_uids,
+            unknown_uids,
+            error,
+        })
+    }
+
+    /// Sends one `UID MOVE` and returns the UIDs that are still in the source.
+    /// An error means that nobody can say yet what happened to this chunk.
+    async fn move_chunk(
+        &mut self,
+        chunk: &[u32],
+        destination_mailbox: &str,
+    ) -> Result<Vec<u32>, McpError> {
+        let uid_set = format_uid_set(chunk);
         if let Ok(dest_quoted) = Self::encode_mailbox_arg(destination_mailbox) {
-            self.command(&format!("UID MOVE {uid} {dest_quoted}"))
+            self.command(&format!("UID MOVE {uid_set} {dest_quoted}"))
                 .await?;
         } else {
             self.command_with_literals(
-                &[format!("UID MOVE {uid} "), String::new()],
+                &[format!("UID MOVE {uid_set} "), String::new()],
                 &[destination_mailbox.as_bytes()],
             )
             .await?;
         }
-
-        Ok(MoveResult {
-            source_mailbox: source_mailbox.to_string(),
-            destination_mailbox: destination_mailbox.to_string(),
-            uid,
-            moved: true,
-        })
+        let after = self.command(&format!("UID FETCH {uid_set} (UID)")).await?;
+        Ok(fetched_uids(&after, chunk))
     }
 
     pub async fn set_flags(
         &mut self,
         mailbox: &str,
         uid: u32,
+        uid_validity: u32,
         seen: Option<bool>,
         flagged: Option<bool>,
     ) -> Result<FlagsResult, McpError> {
@@ -757,7 +1022,8 @@ impl ImapSession {
             ));
         }
 
-        self.mailbox_command("SELECT", mailbox).await?;
+        let selected = self.mailbox_command("SELECT", mailbox).await?;
+        require_matching_uid_validity(&selected, uid_validity)?;
         let exists = self.command(&format!("UID FETCH {uid} (UID)")).await?;
         let found = exists
             .untagged
@@ -794,6 +1060,7 @@ impl ImapSession {
         Ok(FlagsResult {
             mailbox: mailbox.to_string(),
             uid,
+            uid_validity,
             flags,
             seen: is_seen,
             flagged: is_flagged,
@@ -893,6 +1160,73 @@ fn parse_status_counts(line: &str) -> Option<(u64, u64)> {
     Some((messages?, unseen?))
 }
 
+fn parse_exists_from_response(resp: &CommandResponse) -> Option<u32> {
+    let mut lines = Vec::new();
+    for item in &resp.untagged {
+        lines.extend(item.lines.iter().cloned());
+    }
+    parse_exists_count(&lines)
+}
+
+/// The requested UIDs that a FETCH answer names, sorted and without duplicates.
+/// A server may add lines about other messages at any time, they do not count.
+fn fetched_uids(resp: &CommandResponse, requested: &[u32]) -> Vec<u32> {
+    let mut uids: Vec<u32> = resp
+        .untagged
+        .iter()
+        .filter_map(|item| parse_fetch_uid(&item.lines.join(" ")))
+        .filter(|uid| requested.contains(uid))
+        .collect();
+    uids.sort_unstable();
+    uids.dedup();
+    uids
+}
+
+/// Reads the response code of `* OK [UIDVALIDITY n]` or `<tag> OK [UIDVALIDITY n]`.
+/// Two different numbers in one answer count as no number.
+pub fn parse_uid_validity(lines: &[String]) -> Option<u32> {
+    let mut found = None;
+    for line in lines {
+        let upper = line.to_ascii_uppercase();
+        let Some(number) = upper
+            .split_once(' ')
+            .and_then(|(_, rest)| rest.trim_start().strip_prefix("OK [UIDVALIDITY "))
+            .and_then(|rest| rest.split_once(']'))
+            .and_then(|(number, _)| number.trim().parse::<u32>().ok())
+            .filter(|number| *number > 0)
+        else {
+            continue;
+        };
+        if found.is_some_and(|earlier| earlier != number) {
+            return None;
+        }
+        found = Some(number);
+    }
+    found
+}
+
+fn require_uid_validity(resp: &CommandResponse) -> Result<u32, McpError> {
+    let mut lines: Vec<String> = resp
+        .untagged
+        .iter()
+        .filter_map(|item| item.lines.first().cloned())
+        .collect();
+    lines.push(resp.status_line.clone());
+    parse_uid_validity(&lines).ok_or_else(|| {
+        upstream_err("IMAP mailbox selection did not report one clear UIDVALIDITY".to_string())
+    })
+}
+
+fn require_matching_uid_validity(resp: &CommandResponse, expected: u32) -> Result<u32, McpError> {
+    let actual = require_uid_validity(resp)?;
+    if actual != expected {
+        return Err(McpError::Validation(
+            "uid_validity does not match the selected mailbox".to_string(),
+        ));
+    }
+    Ok(actual)
+}
+
 fn parse_search_uids(resp: &CommandResponse) -> Vec<u32> {
     let mut uids = Vec::new();
     for item in &resp.untagged {
@@ -900,7 +1234,7 @@ fn parse_search_uids(resp: &CommandResponse) -> Vec<u32> {
             if let Some(rest) = line.strip_prefix("* SEARCH") {
                 for tok in rest.split_whitespace() {
                     if let Ok(uid) = tok.parse::<u32>() {
-                        if uid > 0 && !uids.contains(&uid) {
+                        if uid > 0 {
                             uids.push(uid);
                         }
                     }
@@ -908,6 +1242,8 @@ fn parse_search_uids(resp: &CommandResponse) -> Vec<u32> {
             }
         }
     }
+    uids.sort_unstable();
+    uids.dedup();
     uids
 }
 
@@ -982,7 +1318,11 @@ fn format_addresses(addr: Option<&Address<'_>>) -> Vec<String> {
     out
 }
 
-fn parse_fetch_summary(mailbox: &str, item: &UntaggedItem) -> Option<MessageSummary> {
+fn parse_fetch_summary(
+    mailbox: &str,
+    uid_validity: u32,
+    item: &UntaggedItem,
+) -> Option<MessageSummary> {
     let meta = item.lines.join(" ");
     if !meta.to_ascii_uppercase().contains(" FETCH ") {
         return None;
@@ -1014,6 +1354,7 @@ fn parse_fetch_summary(mailbox: &str, item: &UntaggedItem) -> Option<MessageSumm
 
     Some(MessageSummary {
         uid,
+        uid_validity,
         mailbox: mailbox.to_string(),
         subject,
         from,
@@ -1041,6 +1382,7 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> (String, bool) {
 fn parse_fetch_full(
     mailbox: &str,
     requested_uid: u32,
+    uid_validity: u32,
     item: &UntaggedItem,
     max_body_bytes: usize,
 ) -> Option<FullMessage> {
@@ -1103,6 +1445,7 @@ fn parse_fetch_full(
 
     Some(FullMessage {
         uid,
+        uid_validity,
         mailbox: mailbox.to_string(),
         subject: parsed.subject().unwrap_or("(no subject)").to_string(),
         from: format_addresses(parsed.from()),
@@ -1122,4 +1465,84 @@ fn parse_fetch_full(
         body_truncated,
         attachments,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newest_first_sorts_by_date_with_time_zone() {
+        let dated: Vec<(i64, u32)> = [
+            ("26-Jun-2025 08:15:00 +0200", 1), // 06:15 UTC
+            ("26-Jun-2025 07:00:00 +0000", 2),
+            (" 1-Jan-2024 00:00:00 +0000", 9),
+            ("not a date", 10),
+        ]
+        .iter()
+        .map(|(date, uid)| (internal_date_seconds(date), *uid))
+        .collect();
+        assert_eq!(newest_first(dated.clone(), 10, 0), vec![2, 1, 9, 10]);
+        assert_eq!(newest_first(dated.clone(), 2, 1), vec![1, 9]);
+        assert!(newest_first(dated, 2, 4).is_empty());
+    }
+
+    #[test]
+    fn format_uid_set_compresses_consecutive_ranges() {
+        assert_eq!(format_uid_set(&[]), "");
+        assert_eq!(format_uid_set(&[7]), "7");
+        assert_eq!(format_uid_set(&[3, 1, 2]), "1:3");
+        assert_eq!(format_uid_set(&[1, 2, 3, 5, 8, 9, 10]), "1:3,5,8:10");
+        assert_eq!(format_uid_set(&[4, 4, 5]), "4:5");
+    }
+
+    #[test]
+    fn chunk_uids_respects_batch_bounds() {
+        assert!(chunk_uids(&[], 500).is_empty());
+        assert!(chunk_uids(&[1, 2, 3], 0).is_empty());
+        assert_eq!(chunk_uids(&[1, 2, 3], 500), vec![vec![1, 2, 3]]);
+        let many: Vec<u32> = (1..=501).collect();
+        let chunks = chunk_uids(&many, 500);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 500);
+        assert_eq!(chunks[1], vec![501]);
+    }
+
+    #[test]
+    fn parse_exists_count_reads_untagged_exists() {
+        assert_eq!(
+            parse_exists_count(&["* 40000 EXISTS".to_string(), "* 0 RECENT".to_string()]),
+            Some(40_000)
+        );
+        assert_eq!(parse_exists_count(&["* 0 EXISTS".to_string()]), Some(0));
+        assert_eq!(parse_exists_count(&["* OK ready".to_string()]), None);
+    }
+
+    #[test]
+    fn parse_uid_validity_reads_select_response() {
+        assert_eq!(
+            parse_uid_validity(&["* OK [UIDVALIDITY 7] UIDs valid".to_string()]),
+            Some(7)
+        );
+        assert_eq!(parse_uid_validity(&["* OK ready".to_string()]), None);
+        assert_eq!(
+            parse_uid_validity(&["A0003 OK [uidvalidity 8] SELECT completed".to_string()]),
+            Some(8)
+        );
+    }
+
+    #[test]
+    fn parse_uid_validity_ignores_other_lines_and_contradictions() {
+        let lines = |all: &[&str]| -> Vec<String> { all.iter().map(|l| l.to_string()).collect() };
+        for other in [
+            "* STATUS \"Archive\" (MESSAGES 0 UIDVALIDITY 7)",
+            "* OK mailbox rebuilt, old UIDVALIDITY 7 is gone",
+        ] {
+            assert_eq!(parse_uid_validity(&lines(&[other])), None);
+            let with_code = lines(&[other, "* OK [UIDVALIDITY 8] UIDs valid"]);
+            assert_eq!(parse_uid_validity(&with_code), Some(8));
+        }
+        let two = lines(&["* OK [UIDVALIDITY 7] old", "* OK [UIDVALIDITY 8] new"]);
+        assert_eq!(parse_uid_validity(&two), None);
+    }
 }

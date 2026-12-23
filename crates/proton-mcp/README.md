@@ -7,22 +7,24 @@ Production-grade Streamable HTTP MCP server for **Proton Mail Bridge** over pinn
 - **Pinned TLS only**: Requires either `PROTON_BRIDGE_CERT_PATH` (PEM CA/cert exported from Proton Mail Bridge) or `PROTON_BRIDGE_CERT_SHA256` (64-hex leaf SHA-256 fingerprint). Plaintext mode and arbitrary TLS certificate bypass are strictly refused.
 - **Strict loopback enforcement**: Rejects non-loopback `PROTON_BRIDGE_HOST` values unless `PROTON_BRIDGE_ALLOW_NON_LOOPBACK=true` is explicitly set for an isolated container bridge network.
 - **Draft-only composition (never auto-sends)**: `proton_create_draft` validates all RFC 5322 headers (zero CR/LF header injection) and `APPEND`s to `Drafts`. SMTP sending is not exposed.
-- **Non-destructive organization**: `proton_move_message` verifies destination mailbox existence and uses RFC 6851 `UID MOVE` — never permanent `EXPUNGE`.
-- **Structured JSON audit logs**: Every write tool call (`proton_create_draft`, `proton_move_message`, `proton_set_flags`) emits a single-line JSON audit event with automatic secret redaction.
+- **UIDVALIDITY checks**: list, search and get return `uid_validity`. Move and flag tools require that value and refuse the write if `SELECT` reports a different one.
+- **Non-destructive organization**: `proton_move_message` verifies destination mailbox existence and uses RFC 6851 `UID MOVE` — never permanent `EXPUNGE`. `proton_move_messages` does the same for up to 500 UIDs and is marked destructive because a large Trash move can lose mail after automatic clean-up.
+- **Structured JSON audit logs**: Every write tool call (`proton_create_draft`, `proton_move_message`, `proton_move_messages`, `proton_set_flags`) emits a single-line JSON audit event with automatic secret redaction.
 - **Optional read-only mode**: Set `PROTON_READ_ONLY=true` to expose only the 4 read-only tools.
 
-## Tools (7 total)
+## Tools (8 total)
 
 ### Read-Only (`readOnlyHint: true, destructiveHint: false`)
 1. `proton_list_mailboxes` — List folders and labels with message & unseen counts.
-2. `proton_list_messages` — List recent messages in a mailbox (bounded `limit` 1..50, optional `unseen_only`).
-3. `proton_search_messages` — Search by `from`, `subject`, `text`, `since` / `before` (`YYYY-MM-DD`), `unseen_only` (strictly sanitized IMAP search).
-4. `proton_get_message` — Fetch headers, bounded plain-text body (or stripped HTML fallback), and attachment metadata using `BODY.PEEK[]` (preserves unread state).
+2. `proton_list_messages` — List recent messages in a mailbox (bounded `limit` 1..50, optional `offset` and `unseen_only`). Newest means by arrival date, not by UID: the first sync of Bridge runs from the newest message to the oldest, so old mail has the high numbers. The dates are read in blocks of 5,000, so no line grows with the mailbox. Returns `uid_validity`.
+3. `proton_search_messages` — Search by `from`, `subject`, `text`, `since` / `before` (`YYYY-MM-DD`), `unseen_only` (strictly sanitized IMAP search). SEARCH result lines are accepted up to a bounded 2 MiB cap. The answer holds the newest `limit` matches by arrival date. Returns `uid_validity`.
+4. `proton_get_message` — Fetch headers, bounded plain-text body (or stripped HTML fallback), and attachment metadata using `BODY.PEEK[]` (preserves unread state). Returns `uid_validity`.
 
-### Audited Safe Writes (`readOnlyHint: false, destructiveHint: false`)
+### Audited Safe Writes (`readOnlyHint: false`)
 5. `proton_create_draft` — Create validated RFC 5322 draft and `APPEND` to `Drafts`.
-6. `proton_move_message` — Move message by UID to an existing mailbox (e.g. `Archive`, `Trash`, or a folder).
-7. `proton_set_flags` — Update `\Seen` (read/unread) and/or `\Flagged` (starred/unstarred) flags.
+6. `proton_move_message` — Move message by UID to an existing mailbox (e.g. `Archive`, `Trash`, or a folder). Requires `uid_validity`. `moved` is true only if the message is no longer in the source. A target under `Labels/` only adds the label, the message stays where it is.
+7. `proton_move_messages` — Move 1..500 messages by UID in one call (`UID MOVE` with a compressed UID set). Requires `uid_validity`. `destructiveHint: true`. The answer and the audit line name `moved_uids`, `unmoved_uids` and `unknown_uids`. Unknown means that the server reported an error or did not answer: Bridge may have moved these messages at Proton and shows it only after its next sync.
+8. `proton_set_flags` — Update `\Seen` (read/unread) and/or `\Flagged` (starred/unstarred) flags. Requires `uid_validity`.
 
 ## Environment Variables
 
