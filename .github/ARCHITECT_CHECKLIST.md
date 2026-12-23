@@ -13,3 +13,4 @@ A pull request is approved only if every point that applies is met.
 9. **Limits exist.** Time, size of the answer, number of results. Whatever was cut off is reported.
 10. **The tests can fail.** Each new test fails when the change is taken out. The fake upstream checks what it gets.
 11. **The documents match.** Tool counts, settings and defaults in the README are correct.
+12. **The owner sends, nobody else.** No tool sends a mail, a message, an invitation or a share notice to a person. It prepares, the owner sends. A field that the model fills in is not an approval.
