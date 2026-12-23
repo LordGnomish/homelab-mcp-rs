@@ -14,6 +14,19 @@ Work through the items in order. One item is one pull request. The rules are in 
 
 ## First
 
+### R21. Nothing reaches a person without the owner's approval
+
+The owner's rule of 23 December 2026. This item comes before all other open items.
+
+- **Where:** `crates/home-assistant-mcp/src/validate.rs`, `crates/home-assistant-mcp/src/tools.rs` (`call_service`), `crates/nextcloud-mcp/src/tools.rs` (`create_share`), `crates/proton-mcp/src/config.rs`.
+- **Must:**
+  - No tool sends a mail, a message, an invitation or a share notice to a person. The server prepares it, the owner sends it.
+  - A `confirm_*` field is not an approval, because the model fills it in.
+  - Home Assistant: `call_service` works from a list of allowed domains, not from a list of sensitive ones. Services that send text to people are not on it. A setting may name the owner's own devices, it is empty by default. Indirect ways count too, see R6.
+  - Nextcloud: `create_share` refuses shares that notify a person or a group. Public links follow R9.
+  - Proton Mail stays draft-only. The unused SMTP setting goes away.
+- **Done when:** a table test in each of the three servers names every tool and shows that none of them can send to a person, with zero upstream calls for each refused one.
+
 ### R1. Refuse arguments the tool does not know (run)
 
 - **Where:** `crates/mcp-core/src/protocol.rs` (`ToolRegistry`). Only evcc-mcp and home-assistant-mcp set `additionalProperties: false` today.
