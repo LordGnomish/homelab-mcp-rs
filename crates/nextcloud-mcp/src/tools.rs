@@ -396,7 +396,7 @@ impl ToolHandler for CreateShareTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "create_share".to_string(),
-            description: "Create a Nextcloud OCS share (user=0, group=1, public_link=3, email=4)."
+            description: "Create a Nextcloud public-link share (share_type=3). Shares that notify a person or a group are refused."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -418,10 +418,19 @@ impl ToolHandler for CreateShareTool {
         let path = normalize_webdav_path(req_str(&args, "path")?)?;
         let share_type = opt_i64(&args, "share_type")?
             .ok_or_else(|| McpError::Validation("share_type is required".to_string()))?;
-        if !matches!(share_type, 0 | 1 | 3 | 4) {
-            return Err(McpError::Validation(
-                "share_type must be 0 (user), 1 (group), 3 (public link), or 4 (email)".to_string(),
-            ));
+        if share_type != 3 {
+            let err = McpError::Forbidden(
+                "create_share refuses shares that notify a person or a group; only public links (share_type=3) are allowed"
+                    .to_string(),
+            );
+            self.0.audit().log(
+                "create_share",
+                &path,
+                "refuse_notifying_share",
+                "refused",
+                &json!({ "share_type": share_type, "error": err.to_string() }),
+            );
+            return Err(err);
         }
 
         let mut form = vec![
@@ -430,14 +439,21 @@ impl ToolHandler for CreateShareTool {
         ];
 
         if let Some(sw) = opt_str(&args, "share_with")? {
-            form.push((
-                "shareWith".to_string(),
-                validate_no_control_chars(sw.trim(), "share_with", 128)?,
-            ));
-        } else if matches!(share_type, 0 | 1 | 4) {
-            return Err(McpError::Validation(
-                "share_with is required for user, group, or email shares".to_string(),
-            ));
+            let share_with = validate_no_control_chars(sw.trim(), "share_with", 128)?;
+            if !share_with.is_empty() {
+                let err = McpError::Forbidden(
+                    "create_share refuses share_with on a public link because that can notify a person"
+                        .to_string(),
+                );
+                self.0.audit().log(
+                    "create_share",
+                    &path,
+                    "refuse_notifying_share",
+                    "refused",
+                    &json!({ "share_type": share_type, "error": err.to_string() }),
+                );
+                return Err(err);
+            }
         }
 
         if let Some(perms) = opt_i64(&args, "permissions")? {

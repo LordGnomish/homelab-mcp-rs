@@ -13,7 +13,6 @@ use sha2::{Digest, Sha256};
 
 pub const DEFAULT_BRIDGE_HOST: &str = "127.0.0.1";
 pub const DEFAULT_BRIDGE_IMAP_PORT: u16 = 1143;
-pub const DEFAULT_BRIDGE_SMTP_PORT: u16 = 1025;
 pub const DEFAULT_DRAFTS_MAILBOX: &str = "Drafts";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 15;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 65_536;
@@ -46,7 +45,6 @@ impl TlsMode {
 pub struct ProtonConfig {
     pub bridge_host: String,
     pub bridge_imap_port: u16,
-    pub bridge_smtp_port: u16,
     pub allow_non_loopback: bool,
     pub tls_mode: TlsMode,
     pub tls_server_name: String,
@@ -66,7 +64,6 @@ impl fmt::Debug for ProtonConfig {
         f.debug_struct("ProtonConfig")
             .field("bridge_host", &self.bridge_host)
             .field("bridge_imap_port", &self.bridge_imap_port)
-            .field("bridge_smtp_port", &self.bridge_smtp_port)
             .field("allow_non_loopback", &self.allow_non_loopback)
             .field("tls_mode", &self.tls_mode)
             .field("tls_server_name", &self.tls_server_name)
@@ -247,7 +244,6 @@ impl ProtonConfig {
         let bridge_host = validate_bridge_host(&raw_host, allow_non_loopback)?;
 
         let bridge_imap_port = parse_port_env("PROTON_BRIDGE_IMAP_PORT", DEFAULT_BRIDGE_IMAP_PORT)?;
-        let bridge_smtp_port = parse_port_env("PROTON_BRIDGE_SMTP_PORT", DEFAULT_BRIDGE_SMTP_PORT)?;
 
         let tls_mode = TlsMode::parse(
             &std::env::var("PROTON_BRIDGE_TLS_MODE").unwrap_or_else(|_| "starttls".to_string()),
@@ -348,7 +344,6 @@ impl ProtonConfig {
         Ok(Self {
             bridge_host,
             bridge_imap_port,
-            bridge_smtp_port,
             allow_non_loopback,
             tls_mode,
             tls_server_name,

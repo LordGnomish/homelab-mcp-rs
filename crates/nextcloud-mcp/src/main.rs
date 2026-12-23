@@ -220,4 +220,132 @@ mod tests {
         mcp_core::test_support::assert_all_tools_enforce_schema(crate::SERVICE_NAME, &reg, &hits)
             .await;
     }
+
+    #[tokio::test]
+    async fn every_tool_is_named_and_cannot_send_to_a_person() {
+        let (refuse_base, _port, hits) =
+            mcp_core::test_support::spawn_counting_tcp_upstream().await;
+        let refuse_client = Arc::new(NextcloudClient::new_for_test(refuse_base, "alice"));
+        let mut refuse_reg = ToolRegistry::new();
+        tools::register_all(&mut refuse_reg, refuse_client);
+
+        let allow_base = spawn_mock_nextcloud().await;
+        let allow_client = Arc::new(NextcloudClient::new_for_test(allow_base, "alice"));
+        let mut allow_reg = ToolRegistry::new();
+        tools::register_all(&mut allow_reg, allow_client);
+
+        let listed: Vec<String> = refuse_reg.list().into_iter().map(|d| d.name).collect();
+        let table = [
+            ("status", json!({}), false),
+            ("server_info", json!({}), false),
+            ("list_files", json!({ "path": "/Documents" }), false),
+            ("search_files", json!({ "term": "report" }), false),
+            ("get_file_metadata", json!({ "path": "/Documents" }), false),
+            ("list_shares", json!({}), false),
+            ("list_apps", json!({}), false),
+            ("list_users", json!({}), false),
+            ("get_quota", json!({}), false),
+            ("create_folder", json!({ "path": "/Documents/New" }), false),
+            (
+                "create_share",
+                json!({
+                    "path": "/Documents",
+                    "share_type": 0,
+                    "share_with": "bob"
+                }),
+                true,
+            ),
+            ("delete_share", json!({ "share_id": 8 }), false),
+            (
+                "move_path",
+                json!({
+                    "source_path": "/Documents/a.txt",
+                    "destination_path": "/Documents/b.txt"
+                }),
+                false,
+            ),
+        ];
+
+        assert_eq!(listed.len(), 13);
+        assert_eq!(table.len(), 13);
+        for name in &listed {
+            assert!(
+                table.iter().any(|(tool, _, _)| tool == name),
+                "table must name tool {name}"
+            );
+        }
+
+        for (tool, args, refused) in table {
+            if refused {
+                let handler = refuse_reg
+                    .get(tool)
+                    .unwrap_or_else(|| panic!("missing tool {tool}"));
+                let before = hits.load(std::sync::atomic::Ordering::SeqCst);
+                let result = handler.call(args).await;
+                assert!(
+                    matches!(result, Err(mcp_core::error::McpError::Forbidden(_))),
+                    "{tool} must refuse a notifying share, got {result:?}"
+                );
+                assert_eq!(
+                    hits.load(std::sync::atomic::Ordering::SeqCst),
+                    before,
+                    "{tool}: refused call must make zero upstream calls"
+                );
+            } else {
+                let handler = allow_reg
+                    .get(tool)
+                    .unwrap_or_else(|| panic!("missing tool {tool}"));
+                let def = handler.definition();
+                let desc = def.description.to_lowercase();
+                assert!(
+                    !desc.contains("email share"),
+                    "{tool} must not send to a person"
+                );
+                handler.call(args).await.unwrap_or_else(|e| {
+                    panic!("{tool} should run without sending to a person, got {e}")
+                });
+            }
+        }
+
+        allow_reg
+            .get("create_share")
+            .unwrap()
+            .call(json!({ "path": "/Documents", "share_type": 3, "expire_date": "2026-12-31" }))
+            .await
+            .expect("public-link shares remain available");
+
+        for (share_type, share_with) in [(0, "bob"), (1, "family"), (4, "bob@example.com")] {
+            let before = hits.load(std::sync::atomic::Ordering::SeqCst);
+            let result = refuse_reg
+                .get("create_share")
+                .unwrap()
+                .call(json!({
+                    "path": "/Documents",
+                    "share_type": share_type,
+                    "share_with": share_with
+                }))
+                .await;
+            assert!(
+                matches!(result, Err(mcp_core::error::McpError::Forbidden(_))),
+                "share_type {share_type} must be refused"
+            );
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), before);
+        }
+
+        let before = hits.load(std::sync::atomic::Ordering::SeqCst);
+        let with_recipient = refuse_reg
+            .get("create_share")
+            .unwrap()
+            .call(json!({
+                "path": "/Documents",
+                "share_type": 3,
+                "share_with": "bob@example.com"
+            }))
+            .await;
+        assert!(matches!(
+            with_recipient,
+            Err(mcp_core::error::McpError::Forbidden(_))
+        ));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), before);
+    }
 }

@@ -8,9 +8,10 @@ use urlencoding::encode;
 
 use crate::client::HomeAssistantClient;
 use crate::validate::{
-    is_sensitive_domain, sanitize_log_line, validate_domain, validate_entity_id,
-    validate_entity_with_domain, validate_event_type, validate_iso_timestamp, validate_prefix,
-    validate_service, validate_template, INPUT_HELPER_DOMAINS, SENSITIVE_DOMAINS,
+    authorize_call_service, refuse_indirect_write, sanitize_log_line, validate_domain,
+    validate_entity_id, validate_entity_with_domain, validate_event_type, validate_iso_timestamp,
+    validate_prefix, validate_service, validate_template, ALLOWED_CALL_SERVICE_DOMAINS,
+    INPUT_HELPER_DOMAINS,
 };
 
 pub const TOOL_COUNT: usize = 16;
@@ -60,17 +61,15 @@ pub fn register_tools(
     registry.register(CallServiceTool {
         client: client.clone(),
         audit: audit.clone(),
+        owner_devices: client.owner_devices().to_vec(),
     });
     registry.register(FireEventTool {
-        client: client.clone(),
         audit: audit.clone(),
     });
     registry.register(TriggerAutomationTool {
-        client: client.clone(),
         audit: audit.clone(),
     });
     registry.register(RunScriptTool {
-        client: client.clone(),
         audit: audit.clone(),
     });
     registry.register(SetInputHelperTool { client, audit });
@@ -673,6 +672,7 @@ impl ToolHandler for ListErrorLogSummaryTool {
 struct CallServiceTool {
     client: HomeAssistantClient,
     audit: AuditLogger,
+    owner_devices: Vec<String>,
 }
 
 #[async_trait]
@@ -681,8 +681,8 @@ impl ToolHandler for CallServiceTool {
         ToolDefinition {
             name: "call_service".to_string(),
             description: format!(
-                "Call a Home Assistant service (/api/services/<domain>/<service>). Sensitive domains ({}) require confirm_sensitive=true.",
-                SENSITIVE_DOMAINS.join(", ")
+                "Call a Home Assistant service (/api/services/<domain>/<service>) on an allow-listed domain ({}). Notify is allowed only for entity IDs listed in HOME_ASSISTANT_OWNER_DEVICES, which is empty by default.",
+                ALLOWED_CALL_SERVICE_DOMAINS.join(", ")
             ),
             input_schema: json!({
                 "type": "object",
@@ -690,8 +690,7 @@ impl ToolHandler for CallServiceTool {
                     "domain": { "type": "string" },
                     "service": { "type": "string" },
                     "entity_id": { "type": "string" },
-                    "service_data": { "type": "object" },
-                    "confirm_sensitive": { "type": "boolean", "default": false }
+                    "service_data": { "type": "object" }
                 },
                 "required": ["domain", "service"],
                 "additionalProperties": false
@@ -707,12 +706,30 @@ impl ToolHandler for CallServiceTool {
             .map(validate_entity_id)
             .transpose()?;
         let mut service_data = optional_object(&args, "service_data")?;
-        let confirm_sensitive = optional_bool(&args, "confirm_sensitive")?.unwrap_or(false);
 
-        if is_sensitive_domain(&domain) && !confirm_sensitive {
-            return Err(McpError::Forbidden(format!(
-                "domain '{domain}' is sensitive and requires explicit confirm_sensitive=true"
-            )));
+        if let Err(err) = authorize_call_service(
+            &domain,
+            &service,
+            entity_id.as_deref(),
+            &service_data,
+            &self.owner_devices,
+        ) {
+            let target = entity_id
+                .clone()
+                .unwrap_or_else(|| format!("{domain}.{service}"));
+            self.audit.log(
+                "call_service",
+                &target,
+                "authorize_call_service",
+                "refused",
+                &json!({
+                    "domain": domain,
+                    "service": service,
+                    "entity_id": entity_id,
+                    "error": err.to_string(),
+                }),
+            );
+            return Err(err);
         }
 
         if let Some(ref eid) = entity_id {
@@ -728,7 +745,6 @@ impl ToolHandler for CallServiceTool {
             "domain": domain,
             "service": service,
             "entity_id": entity_id,
-            "confirm_sensitive": confirm_sensitive,
             "service_data": Value::Object(service_data),
         });
 
@@ -746,7 +762,6 @@ impl ToolHandler for CallServiceTool {
 }
 
 struct FireEventTool {
-    client: HomeAssistantClient,
     audit: AuditLogger,
 }
 
@@ -756,7 +771,7 @@ impl ToolHandler for FireEventTool {
         ToolDefinition {
             name: "fire_event".to_string(),
             description:
-                "Fire a validated custom Home Assistant event via /api/events/<event_type>."
+                "Fire a validated custom Home Assistant event via /api/events/<event_type>. Refused because event listeners can reach a person and the recipients cannot be known."
                     .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -773,29 +788,20 @@ impl ToolHandler for FireEventTool {
 
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let event_type = validate_event_type(require_str(&args, "event_type")?)?;
-        let event_data = optional_object(&args, "event_data")?;
-        let path = format!("/api/events/{}", encode(&event_type));
-        let payload = Value::Object(event_data.clone());
-        let audit_details = json!({
-            "event_type": event_type,
-            "event_data": Value::Object(event_data),
-        });
-
-        audited_write(
-            &self.client,
-            &self.audit,
+        let _event_data = optional_object(&args, "event_data")?;
+        let err = refuse_indirect_write("fire_event");
+        self.audit.log(
             "fire_event",
             &event_type,
-            &path,
-            &payload,
-            audit_details,
-        )
-        .await
+            "refuse_indirect_write",
+            "refused",
+            &json!({ "event_type": event_type, "error": err.to_string() }),
+        );
+        Err(err)
     }
 }
 
 struct TriggerAutomationTool {
-    client: HomeAssistantClient,
     audit: AuditLogger,
 }
 
@@ -804,7 +810,7 @@ impl ToolHandler for TriggerAutomationTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "trigger_automation".to_string(),
-            description: "Trigger a Home Assistant automation entity (automation.*).".to_string(),
+            description: "Trigger a Home Assistant automation entity (automation.*). Refused because the automation can reach a person and the recipients cannot be known.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -821,27 +827,20 @@ impl ToolHandler for TriggerAutomationTool {
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let entity_id =
             validate_entity_with_domain(require_str(&args, "entity_id")?, "automation")?;
-        let skip_condition = optional_bool(&args, "skip_condition")?.unwrap_or(true);
-        let payload = json!({
-            "entity_id": entity_id,
-            "skip_condition": skip_condition,
-        });
-
-        audited_write(
-            &self.client,
-            &self.audit,
+        let _skip_condition = optional_bool(&args, "skip_condition")?;
+        let err = refuse_indirect_write("trigger_automation");
+        self.audit.log(
             "trigger_automation",
             &entity_id,
-            "/api/services/automation/trigger",
-            &payload,
-            payload.clone(),
-        )
-        .await
+            "refuse_indirect_write",
+            "refused",
+            &json!({ "entity_id": entity_id, "error": err.to_string() }),
+        );
+        Err(err)
     }
 }
 
 struct RunScriptTool {
-    client: HomeAssistantClient,
     audit: AuditLogger,
 }
 
@@ -851,7 +850,7 @@ impl ToolHandler for RunScriptTool {
         ToolDefinition {
             name: "run_script".to_string(),
             description:
-                "Execute a Home Assistant script entity (script.*) with optional variables."
+                "Execute a Home Assistant script entity (script.*). Refused because the script can reach a person and the recipients cannot be known."
                     .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -868,24 +867,16 @@ impl ToolHandler for RunScriptTool {
 
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let entity_id = validate_entity_with_domain(require_str(&args, "entity_id")?, "script")?;
-        let variables = optional_object(&args, "variables")?;
-        let mut payload = Map::new();
-        payload.insert("entity_id".to_string(), Value::String(entity_id.clone()));
-        if !variables.is_empty() {
-            payload.insert("variables".to_string(), Value::Object(variables));
-        }
-        let payload_val = Value::Object(payload);
-
-        audited_write(
-            &self.client,
-            &self.audit,
+        let _variables = optional_object(&args, "variables")?;
+        let err = refuse_indirect_write("run_script");
+        self.audit.log(
             "run_script",
             &entity_id,
-            "/api/services/script/turn_on",
-            &payload_val,
-            payload_val.clone(),
-        )
-        .await
+            "refuse_indirect_write",
+            "refused",
+            &json!({ "entity_id": entity_id, "error": err.to_string() }),
+        );
+        Err(err)
     }
 }
 

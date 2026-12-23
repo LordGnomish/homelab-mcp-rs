@@ -13,14 +13,14 @@ Dual-licensed under **MIT** and **Apache-2.0**.
 | `unifi-mcp` | `8765` | **25** (20 RO + 5 audited writes) | Local gateway `X-API-KEY` + SHA-256 TLS pinning, blocks `SYSTEM_DEFINED` firewall edits, protected-policy `confirm_protected=true` guard, uplink switch-port `confirm_uplink=true` guard |
 | `hetzner-mcp` | `8766` | **19** (14 RO + 5 audited writes; 14 if `HETZNER_READ_ONLY=true`) | Exact `confirm_server_name` guard on delete/resize, delete/rebuild protection toggle (disable refused for protected servers), `HETZNER_PROTECTED_SERVERS` denylist, optional `HETZNER_READ_ONLY=true` toggle, structured JSON audit logging |
 | `evcc-mcp` | `8767` | **21** (7 RO + 14 audited controls) | Optional Bearer/password auth + SHA-256 TLS pinning, strict numeric/enum/ID bounds validation on all loadpoint, vehicle-plan, and battery controls |
-| `home-assistant-mcp` | `8774` | **16** (11 RO + 5 audited writes) | Long-Lived Access Token Bearer auth + SHA-256 TLS pinning, strict entity/domain/service validation, `confirm_sensitive=true` guard for sensitive domains (`lock`, `alarm_control_panel`, `cover`, `homeassistant`, `hassio`, `update`), redacted error-log summary |
+| `home-assistant-mcp` | `8774` | **16** (11 RO + 5 audited writes) | Long-Lived Access Token Bearer auth + SHA-256 TLS pinning, strict entity/domain/service validation, `call_service` allow-list of device domains, notify only for `HOME_ASSISTANT_OWNER_DEVICES` (empty by default), redacted error-log summary |
 
 | `teslamate-mcp` | `8768` | **12** (strictly read-only SQL) | `sqlx` PostgreSQL pool enforcing `default_transaction_read_only=on` and `statement_timeout=5000ms`, 100% parameterized queries, zero raw SQL input |
 | `paperless-mcp` | `8770` | **11** (8 RO + 3 audited writes) | Paperless-ngx token auth, strict pagination/ordering/color/ID validation, audited metadata & tag updates |
 | `adguard-mcp` | `8771` | **11** (6 RO + 5 audited writes) | AdGuard Home Basic auth, strict DNS rewrite domain/answer & custom rule validation, audited protection/filtering/rewrite mutations |
 | `immich-mcp` | `8772` | **10** (8 RO + 2 audited writes) | Immich `x-api-key` auth, strict UUID validation, smart/metadata search, audited album creation & asset assignment |
 | `metrics-mcp` | `8773` | **7** (strictly read-only) | Prometheus/VictoriaMetrics PromQL queries with timeout & 1000-point cap + Uptime Kuma `/metrics` exposition parser |
-| `nextcloud-mcp` | `8775` | **13** (9 RO + 4 audited writes) | Nextcloud WebDAV + OCS v2 API (`OCS-APIRequest: true`), strict WebDAV path normalization & traversal protection, `quick-xml` PROPFIND parser, audited MKCOL/share/MOVE |
+| `nextcloud-mcp` | `8775` | **13** (9 RO + 4 audited writes) | Nextcloud WebDAV + OCS v2 API (`OCS-APIRequest: true`), strict WebDAV path normalization & traversal protection, `quick-xml` PROPFIND parser, public-link shares only (`create_share` refuses notifying user/group/email shares), audited MKCOL/share/MOVE |
 | `proton-mcp` | `8776` | **7** (4 RO + 3 audited safe writes; 4 if `PROTON_READ_ONLY=true`) | Proton Mail Bridge loopback IMAP (`127.0.0.1:1143`), mandatory PEM or SHA-256 TLS pinning, sanitized IMAP search, RFC 5322 draft-only `APPEND` (never auto-sends), `UID MOVE` (never `EXPUNGE`), audited writes |
 
 ## Security Model
