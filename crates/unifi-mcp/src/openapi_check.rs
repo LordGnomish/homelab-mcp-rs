@@ -61,14 +61,7 @@ pub fn check_request(version: &str, req: &RecordedRequest) -> Result<(), String>
             .strip_prefix("/proxy/network/integration")
             .ok_or_else(|| format!("{} is not a path of the Integration API", req.path))?
     );
-    let call = format["paths"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(template, _)| fits(template, &called))
-        .min_by_key(|(template, _)| template.matches('{').count())
-        .map(|(_, call)| call)
-        .ok_or_else(|| format!("{called} is not a published call"))?;
+    let call = published_call(format, &called)?;
     for name in call["required"].as_array().into_iter().flatten() {
         if !req.query.iter().any(|(sent, _)| name == sent.as_str()) {
             return Err(format!("query.{name} is missing"));
@@ -90,6 +83,38 @@ pub fn check_request(version: &str, req: &RecordedRequest) -> Result<(), String>
         (_, None) => Err(format!("{called} needs a body")),
         (schema, Some(body)) => check(format, schema, body, "body"),
     }
+}
+
+fn published_call<'a>(format: &'a Value, called: &str) -> Result<&'a Value, String> {
+    format["paths"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(template, _)| fits(template, called))
+        .min_by_key(|(template, _)| template.matches('{').count())
+        .map(|(_, call)| call)
+        .ok_or_else(|| format!("{called} is not a published call"))
+}
+
+/// An answer with every published field. A value is the name of its field, a list has one entry.
+pub fn example_answer(version: &str, path: &str) -> Value {
+    let call = published_call(published(version), &format!("GET {path}")).unwrap();
+    let mut answer = Value::Null;
+    for name in call["answer"].as_array().into_iter().flatten() {
+        let mut place = &mut answer;
+        for part in name.as_str().unwrap().split('.') {
+            let field = part.trim_end_matches("[]");
+            place = &mut place[field];
+            if field != part {
+                if place.is_null() {
+                    *place = Value::from(vec![Value::Null]);
+                }
+                place = &mut place[0];
+            }
+        }
+        *place = name.clone();
+    }
+    answer
 }
 
 fn fits(template: &str, called: &str) -> bool {

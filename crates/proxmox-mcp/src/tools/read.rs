@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use mcp_core::args::{opt_bool_or, opt_i64, req_i64, req_str};
 use mcp_core::error::McpError;
-use mcp_core::project::{project, project_each, project_page};
+use mcp_core::project::{project, project_page};
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
 use mcp_core::validate::{
     validate_disk_path, validate_node_name, validate_upid, validate_vmid, validate_zfs_pool,
@@ -24,18 +24,16 @@ const NODE_FIELDS: &[&str] = &[
 const NODE_STATUS_FIELDS: &[&str] = &[
     "uptime",
     "cpu",
-    "cpuinfo",
-    "memory",
-    "swap",
-    "rootfs",
     "loadavg",
     "kversion",
     "pveversion",
     "idle",
     "wait",
-    "ksm",
-    "boot-info",
-    "current-kernel",
+    "cpuinfo.{model,sockets,cores,cpus,mhz}",
+    "{memory,swap,rootfs}.{total,used,free,avail,available}",
+    "ksm.shared",
+    "boot-info.{mode,secureboot}",
+    "current-kernel.{sysname,release,version,machine}",
 ];
 const GUEST_LIST_FIELDS: &[&str] = &[
     "vmid",
@@ -55,10 +53,14 @@ const GUEST_LIST_FIELDS: &[&str] = &[
     "template",
     "tags",
     "lock",
+    "type",
+    "swap",
+    "maxswap",
 ];
 const GUEST_STATUS_FIELDS: &[&str] = &[
     "vmid",
     "name",
+    "type",
     "status",
     "qmpstatus",
     "cpu",
@@ -72,11 +74,28 @@ const GUEST_STATUS_FIELDS: &[&str] = &[
     "netout",
     "diskread",
     "diskwrite",
-    "ha",
     "lock",
     "agent",
     "pid",
+    "template",
+    "tags",
+    "swap",
+    "maxswap",
+    "balloon",
+    "freemem",
+    "memhost",
+    "running-machine",
+    "running-qemu",
+    "pressurecpusome",
+    "pressurecpufull",
+    "pressureiosome",
+    "pressureiofull",
+    "pressurememorysome",
+    "pressurememoryfull",
+    "ha.{managed,state,group}",
 ];
+// Left out on purpose, because they can hold a password or a key: `args`, `cicustom`, `cipassword`,
+// `sshkeys` and `hookscript` of a VM, `env`, `entrypoint`, `lxc` and `hookscript` of a container.
 const VM_CONFIG_FIELDS: &[&str] = &[
     "name",
     "cores",
@@ -99,29 +118,47 @@ const VM_CONFIG_FIELDS: &[&str] = &[
     "tags",
     "protection",
     "digest",
-    "net0",
-    "net1",
-    "net2",
-    "net3",
-    "scsi0",
-    "scsi1",
-    "scsi2",
-    "scsi3",
-    "virtio0",
-    "virtio1",
-    "ide0",
-    "ide2",
-    "sata0",
     "efidisk0",
     "tpmstate0",
-    "serial0",
     "smbios1",
     "vmgenid",
     "ciuser",
     "citype",
-    "ipconfig0",
     "nameserver",
     "searchdomain",
+    "net[n]",
+    "scsi[n]",
+    "virtio[n]",
+    "ide[n]",
+    "sata[n]",
+    "unused[n]",
+    "ipconfig[n]",
+    "hostpci[n]",
+    "usb[n]",
+    "serial[n]",
+    "parallel[n]",
+    "virtiofs[n]",
+    "numa[n]",
+    "startup",
+    "template",
+    "lock",
+    "parent",
+    "snaptime",
+    "vmstate",
+    "cpulimit",
+    "cpuunits",
+    "vcpus",
+    "affinity",
+    "arch",
+    "kvm",
+    "acpi",
+    "keyboard",
+    "audio0",
+    "rng0",
+    "watchdog",
+    "hugepages",
+    "shares",
+    "meta",
 ];
 const LXC_CONFIG_FIELDS: &[&str] = &[
     "hostname",
@@ -141,14 +178,20 @@ const LXC_CONFIG_FIELDS: &[&str] = &[
     "digest",
     "nameserver",
     "searchdomain",
-    "net0",
-    "net1",
-    "net2",
-    "net3",
-    "mp0",
-    "mp1",
-    "mp2",
-    "mp3",
+    "net[n]",
+    "mp[n]",
+    "dev[n]",
+    "unused[n]",
+    "template",
+    "lock",
+    "parent",
+    "snaptime",
+    "cpulimit",
+    "cpuunits",
+    "timezone",
+    "cmode",
+    "console",
+    "tty",
 ];
 const STORAGE_FIELDS: &[&str] = &[
     "storage",
@@ -164,7 +207,14 @@ const STORAGE_FIELDS: &[&str] = &[
 ];
 const ZFS_LIST_FIELDS: &[&str] = &["name", "health", "size", "free", "alloc", "frag", "dedup"];
 const ZFS_DETAIL_FIELDS: &[&str] = &[
-    "name", "state", "status", "scan", "errors", "children", "action", "health",
+    "name",
+    "state",
+    "status",
+    "scan",
+    "errors",
+    "action",
+    "health",
+    "children.**",
 ];
 const DISK_FIELDS: &[&str] = &[
     "devpath",
@@ -182,8 +232,17 @@ const DISK_FIELDS: &[&str] = &[
     "by_id_link",
     "wwn",
     "partitions",
+    "mounted",
+    "parent",
+    "transport",
 ];
-const SMART_FIELDS: &[&str] = &["health", "type", "attributes", "text"];
+const SMART_FIELDS: &[&str] = &[
+    "health",
+    "type",
+    "text",
+    "wearout",
+    "attributes.{id,name,value,worst,threshold,raw,fail,flags,normalized}",
+];
 const SNAPSHOT_FIELDS: &[&str] = &[
     "name",
     "description",
@@ -191,6 +250,7 @@ const SNAPSHOT_FIELDS: &[&str] = &[
     "vmstate",
     "parent",
     "digest",
+    "running",
 ];
 const TASK_FIELDS: &[&str] = &[
     "upid",
@@ -232,8 +292,8 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                 let (status, version) =
                     tokio::try_join!(c.get("/cluster/status", None), c.get("/version", None))?;
                 Ok(json!({
-                    "version": project(&version, VERSION_FIELDS),
-                    "status": project_each(&status, CLUSTER_FIELDS)
+                    "version": project(version, VERSION_FIELDS),
+                    "status": project(status, CLUSTER_FIELDS)
                 }))
             })
         },
@@ -250,7 +310,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
         |c, _args| {
             Box::pin(async move {
                 let raw = c.get("/nodes", None).await?;
-                Ok(project_page(&raw, NODE_FIELDS))
+                Ok(project_page(raw, NODE_FIELDS))
             })
         },
     );
@@ -273,7 +333,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                 let raw = c
                     .get(&format!("/nodes/{}/status", encode(&n)), None)
                     .await?;
-                Ok(project(&raw, NODE_STATUS_FIELDS))
+                Ok(project(raw, NODE_STATUS_FIELDS))
             })
         },
     );
@@ -294,7 +354,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
             Box::pin(async move {
                 let n = validate_node_name(req_str(&args, "node")?)?;
                 let raw = c.get(&format!("/nodes/{}/qemu", encode(&n)), None).await?;
-                Ok(project_page(&raw, GUEST_LIST_FIELDS))
+                Ok(project_page(raw, GUEST_LIST_FIELDS))
             })
         },
     );
@@ -324,7 +384,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                         None,
                     )
                     .await?;
-                Ok(project(&raw, GUEST_STATUS_FIELDS))
+                Ok(project(raw, GUEST_STATUS_FIELDS))
             })
         },
     );
@@ -351,7 +411,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                 let raw = c
                     .get(&format!("/nodes/{}/qemu/{v}/config", encode(&n)), None)
                     .await?;
-                Ok(project(&raw, VM_CONFIG_FIELDS))
+                Ok(project(raw, VM_CONFIG_FIELDS))
             })
         },
     );
@@ -372,7 +432,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
             Box::pin(async move {
                 let n = validate_node_name(req_str(&args, "node")?)?;
                 let raw = c.get(&format!("/nodes/{}/lxc", encode(&n)), None).await?;
-                Ok(project_page(&raw, GUEST_LIST_FIELDS))
+                Ok(project_page(raw, GUEST_LIST_FIELDS))
             })
         },
     );
@@ -402,7 +462,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                         None,
                     )
                     .await?;
-                Ok(project(&raw, GUEST_STATUS_FIELDS))
+                Ok(project(raw, GUEST_STATUS_FIELDS))
             })
         },
     );
@@ -429,7 +489,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                 let raw = c
                     .get(&format!("/nodes/{}/lxc/{v}/config", encode(&n)), None)
                     .await?;
-                Ok(project(&raw, LXC_CONFIG_FIELDS))
+                Ok(project(raw, LXC_CONFIG_FIELDS))
             })
         },
     );
@@ -464,7 +524,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                     Some(params.as_slice())
                 };
                 let raw = c.get(&format!("/nodes/{}/storage", encode(&n)), q).await?;
-                Ok(project_page(&raw, STORAGE_FIELDS))
+                Ok(project_page(raw, STORAGE_FIELDS))
             })
         },
     );
@@ -487,7 +547,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                 let raw = c
                     .get(&format!("/nodes/{}/disks/zfs", encode(&n)), None)
                     .await?;
-                Ok(project_page(&raw, ZFS_LIST_FIELDS))
+                Ok(project_page(raw, ZFS_LIST_FIELDS))
             })
         },
     );
@@ -517,7 +577,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                         None,
                     )
                     .await?;
-                Ok(project(&raw, ZFS_DETAIL_FIELDS))
+                Ok(project(raw, ZFS_DETAIL_FIELDS))
             })
         },
     );
@@ -548,7 +608,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                 let raw = c
                     .get(&format!("/nodes/{}/disks/list", encode(&n)), Some(&params))
                     .await?;
-                Ok(project_page(&raw, DISK_FIELDS))
+                Ok(project_page(raw, DISK_FIELDS))
             })
         },
     );
@@ -584,7 +644,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                         Some(&params),
                     )
                     .await?;
-                Ok(project(&raw, SMART_FIELDS))
+                Ok(project(raw, SMART_FIELDS))
             })
         },
     );
@@ -613,7 +673,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                 let raw = c
                     .get(&format!("/nodes/{}/{gt}/{v}/snapshot", encode(&n)), None)
                     .await?;
-                Ok(project_page(&raw, SNAPSHOT_FIELDS))
+                Ok(project_page(raw, SNAPSHOT_FIELDS))
             })
         },
     );
@@ -656,7 +716,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                 let raw = c
                     .get(&format!("/nodes/{}/tasks", encode(&n)), Some(&params))
                     .await?;
-                Ok(project_page(&raw, TASK_FIELDS))
+                Ok(project_page(raw, TASK_FIELDS))
             })
         },
     );
@@ -686,7 +746,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                         None,
                     )
                     .await?;
-                Ok(project(&raw, TASK_STATUS_FIELDS))
+                Ok(project(raw, TASK_STATUS_FIELDS))
             })
         },
     );
@@ -734,7 +794,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                         Some(&params),
                     )
                     .await?;
-                Ok(project_page(&raw, TASK_LOG_FIELDS))
+                Ok(project_page(raw, TASK_LOG_FIELDS))
             })
         },
     );

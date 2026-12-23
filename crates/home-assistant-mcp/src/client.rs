@@ -74,6 +74,12 @@ impl HomeAssistantClient {
         }
         match serde_json::from_str::<Value>(trimmed) {
             Ok(v) => Ok(v),
+            Err(_) if trimmed.starts_with('<') => Err(McpError::Upstream {
+                status: 502,
+                message: format!(
+                    "Home Assistant {method} {path} answered with a web page, not with data"
+                ),
+            }),
             Err(_) => Ok(json!({ "text": trimmed.chars().take(4096).collect::<String>() })),
         }
     }

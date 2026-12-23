@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::audit::AuditLogger;
 use crate::error::McpError;
-use crate::project::drop_secret_keys;
+use crate::project::{finish, hide_secrets_in_text};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -289,31 +289,19 @@ impl ToolRegistry {
                     return Some(JsonRpcResponse::err(req.id, -32602, msg));
                 }
 
-                match handler.call(arguments).await {
-                    Ok(value) => {
-                        let value = drop_secret_keys(&value);
-                        let text = match value {
-                            Value::String(s) => s,
-                            other => {
-                                serde_json::to_string(&other).unwrap_or_else(|_| "{}".to_string())
-                            }
-                        };
-                        Some(JsonRpcResponse::ok(
-                            req.id,
-                            json!({
-                                "content": [{ "type": "text", "text": text }],
-                                "isError": false
-                            }),
-                        ))
-                    }
-                    Err(err) => Some(JsonRpcResponse::ok(
-                        req.id,
-                        json!({
-                            "content": [{ "type": "text", "text": err.to_string() }],
-                            "isError": true
-                        }),
-                    )),
-                }
+                let answer = handler.call(arguments).await;
+                let texts = answer.and_then(|v| finish(v, def.annotations.read_only_hint));
+                let mut result = json!({ "isError": texts.is_err() });
+                result["content"] = texts
+                    .unwrap_or_else(|err| vec![hide_secrets_in_text(&err.to_string())])
+                    .into_iter()
+                    .map(|text| {
+                        let mut item = json!({ "type": "text" });
+                        item["text"] = Value::String(text);
+                        item
+                    })
+                    .collect();
+                Some(JsonRpcResponse::ok(req.id, result))
             }
             other => Some(JsonRpcResponse::err(
                 req.id,
@@ -1001,12 +989,18 @@ mod tests {
             ToolDefinition {
                 name: "secret_echo".to_string(),
                 description: "Returns a payload that still contains secret keys".to_string(),
-                input_schema: json!({ "type": "object", "properties": {} }),
+                input_schema: json!({ "type": "object", "properties": { "fail": { "type": "boolean" } } }),
                 annotations: ToolAnnotations::read_only(),
             }
         }
 
-        async fn call(&self, _args: Value) -> Result<Value, McpError> {
+        async fn call(&self, args: Value) -> Result<Value, McpError> {
+            if args["fail"] == true {
+                return Err(McpError::Upstream {
+                    status: 500,
+                    message: r#"{"message": "not ready", "password": "R5SECRETMARKER9f3a"}"#.into(),
+                });
+            }
             Ok(json!({
                 "name": "edge-01",
                 "x_passphrase": "R5SECRETMARKER9f3a",
@@ -1023,20 +1017,19 @@ mod tests {
     async fn dispatch_drops_secret_keys_from_tool_answers() {
         let mut reg = ToolRegistry::new();
         reg.register(SecretEchoTool);
-        let resp = reg
-            .dispatch("test", "0.1.0", make_req("secret_echo", json!({})))
-            .await
-            .unwrap();
-        assert!(resp.error.is_none());
-        let text = resp.result.unwrap()["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(
-            !text.contains("R5SECRETMARKER9f3a"),
-            "secret marker leaked from the tool answer"
-        );
-        assert!(text.contains("edge-01"));
-        assert!(text.contains("safe"));
+        for (args, is_error, kept) in [
+            (json!({}), false, ["edge-01", "nested.wifiPassword"]),
+            (json!({ "fail": true }), true, ["500", "not ready"]),
+        ] {
+            let resp = reg
+                .dispatch("test", "0.1.0", make_req("secret_echo", args))
+                .await
+                .unwrap();
+            let result = resp.result.unwrap();
+            assert_eq!(result["isError"], is_error);
+            let text = result["content"].to_string();
+            assert!(!text.contains("R5SECRETMARKER9f3a"), "{text}");
+            assert!(kept.iter().all(|kept| text.contains(kept)), "{text}");
+        }
     }
 }

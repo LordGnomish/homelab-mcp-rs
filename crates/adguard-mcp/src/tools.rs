@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use mcp_core::args::{opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
-use mcp_core::project::{project, project_each, project_page};
+use mcp_core::project::{project, project_named_list};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::validate_no_control_chars;
 use regex::Regex;
@@ -82,7 +82,7 @@ impl ToolHandler for GetStatusTool {
             .request(Method::GET, "/control/status", &[], None)
             .await?;
         Ok(project(
-            &raw,
+            raw,
             &[
                 "version",
                 "language",
@@ -90,11 +90,26 @@ impl ToolHandler for GetStatusTool {
                 "dns_port",
                 "http_port",
                 "protection_enabled",
-                "protection_disabled_until",
+                "protection_disabled_duration",
+                "start_time",
                 "dhcp_available",
                 "running",
             ],
         ))
+    }
+}
+
+/// `{ "example.com": 5 }` becomes `{ "name": "example.com", "value": 5 }` in each top list. The name
+/// of a domain or a device is not the name of a field, so the rules for field names do not apply.
+fn name_the_top_entries(stats: &mut Value) {
+    let lists = stats.as_object_mut().into_iter().flatten();
+    for (_, list) in lists.filter(|(name, _)| name.starts_with("top_")) {
+        for entry in list.as_array_mut().into_iter().flatten() {
+            let pair = entry.as_object().into_iter().flatten();
+            if let Some((name, value)) = pair.into_iter().find(|(_, value)| value.is_number()) {
+                *entry = json!({ "name": name, "value": value });
+            }
+        }
     }
 }
 
@@ -114,12 +129,13 @@ impl ToolHandler for GetStatsTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        let raw = self
+        let mut raw = self
             .0
             .request(Method::GET, "/control/stats", &[], None)
             .await?;
+        name_the_top_entries(&mut raw);
         Ok(project(
-            &raw,
+            raw,
             &[
                 "time_units",
                 "num_dns_queries",
@@ -128,9 +144,11 @@ impl ToolHandler for GetStatsTool {
                 "num_replaced_safesearch",
                 "num_replaced_parental",
                 "avg_processing_time",
-                "top_queried_domains",
-                "top_clients",
-                "top_blocked_domains",
+                "top_queried_domains.{name,value}",
+                "top_clients.{name,value}",
+                "top_blocked_domains.{name,value}",
+                "top_upstreams_responses.{name,value}",
+                "top_upstreams_avg_time.{name,value}",
                 "dns_queries",
                 "blocked_filtering",
                 "replaced_safebrowsing",
@@ -207,22 +225,30 @@ impl ToolHandler for GetQueryLogTool {
             .0
             .request(Method::GET, "/control/querylog", &query, None)
             .await?;
-        Ok(project_page(
-            &raw,
+        Ok(project_named_list(
+            raw,
+            "data",
             &[
-                "answer",
+                "answer.{type,value,ttl}",
+                "original_answer.{type,value,ttl}",
+                "answer_dnssec",
                 "client",
                 "client_id",
+                "client_info.{name,disallowed,disallowed_rule}",
+                "client_info.whois.{city,country,orgname}",
                 "client_proto",
                 "elapsedMs",
-                "question",
+                "question.{class,name,type,unicode_name}",
                 "reason",
-                "rules",
+                "rules.{filter_list_id,text}",
+                "service_name",
                 "status",
                 "time",
                 "cached",
                 "upstream",
+                "ecs",
             ],
+            &["oldest"],
         ))
     }
 }
@@ -249,12 +275,11 @@ impl ToolHandler for GetFilteringStatusTool {
             .request(Method::GET, "/control/filtering/status", &[], None)
             .await?;
         Ok(project(
-            &raw,
+            raw,
             &[
                 "enabled",
                 "interval",
-                "filters",
-                "whitelist_filters",
+                "{filters,whitelist_filters}.{id,name,url,enabled,rules_count,last_updated}",
                 "user_rules",
             ],
         ))
@@ -280,7 +305,7 @@ impl ToolHandler for ListRewritesTool {
             .0
             .request(Method::GET, "/control/rewrite/list", &[], None)
             .await?;
-        Ok(project_each(&raw, &["domain", "answer", "enabled"]))
+        Ok(project(raw, &["domain", "answer", "enabled"]))
     }
 }
 
@@ -304,7 +329,14 @@ impl ToolHandler for GetBlockedServicesTool {
             .0
             .request(Method::GET, "/control/blocked_services/get", &[], None)
             .await?;
-        Ok(project(&raw, &["ids", "schedule"]))
+        Ok(project(
+            raw,
+            &[
+                "ids",
+                "schedule.time_zone",
+                "schedule.{mon,tue,wed,thu,fri,sat,sun}.{start,end}",
+            ],
+        ))
     }
 }
 

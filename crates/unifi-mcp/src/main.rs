@@ -44,9 +44,10 @@ mod tests {
     use axum::{Json, Router};
     use mcp_core::audit::AuditLogger;
     use mcp_core::protocol::ToolRegistry;
+    use mcp_core::test_support::{assert_answers, MarkedUpstream, R5_SECRET_MARKER as MARKER};
     use serde_json::{json, Value};
 
-    use crate::openapi_check::{check_request, parse_query, RecordedRequest};
+    use crate::openapi_check::{check_request, example_answer, parse_query, RecordedRequest};
     use crate::SERVICE_NAME;
     use unifi_mcp::client::UniFiClient;
     use unifi_mcp::tools;
@@ -788,105 +789,123 @@ mod tests {
             .await;
     }
 
-    fn secret_unifi_payload() -> Value {
-        let mut payload = json!({
-            "applicationVersion": "11.1.65",
-            "id": "dev-001",
-            "name": "example-switch",
-            "model": "USW",
-            "mac": "00:11:22:33:44:55",
-            "macAddress": "aa:bb:cc:dd:ee:ff",
-            "ipAddress": "192.0.2.10",
-            "state": "ONLINE",
-            "internalReference": "default",
-            "metadata": { "origin": "USER_DEFINED" },
-            "enabled": true,
-            "action": { "type": "ALLOW" },
-            "source": { "zoneId": ZONE_A },
-            "destination": { "zoneId": ZONE_B },
-            "ipProtocolScope": { "ipVersion": "IPV4" },
-            "use_fixedip": true,
-            "fixed_ip": "192.0.2.20",
-            "port_table": [{ "port_idx": 1, "name": "uplink", "is_uplink": true, "up": true }],
-            "port_overrides": [{ "port_idx": 1, "name": "uplink" }],
-            "offset": 0,
-            "limit": 100,
-            "count": 1,
-            "totalCount": 1,
-            "data": [{
-                "id": SITE,
+    /// Answers of the Integration API hold every published field. The other two have no published
+    /// format, so here are the fields that matter and the places where they hold secrets.
+    fn marked_answer(version: &str, path: &str) -> Value {
+        if let Some(path) = path.strip_prefix("/proxy/network/integration") {
+            let mut answer = example_answer(version, path);
+            if path.ends_with("/firewall/policies") {
+                answer["totalCount"] = json!(1);
+                answer["data"][0]["metadata"]["origin"] = json!("USER_DEFINED");
+            }
+            // The core takes out every field that names a key.
+            if path.ends_with("/wifi/broadcasts") {
+                answer["data"][0]["securityConfiguration"]["presharedKeyNetworkIds"] =
+                    json!(MARKER);
+            }
+            return answer;
+        }
+        let row = match path.rsplit('/').next().unwrap() {
+            "device" => json!({
                 "name": "example-switch",
-                "internalReference": "default",
-                "_id": "dev-001",
-                "mac": "00:11:22:33:44:55",
-                "macAddress": "aa:bb:cc:dd:ee:ff",
-                "model": "USW",
-                "state": "ONLINE",
-                "use_fixedip": true,
-                "fixed_ip": "192.0.2.20",
-                "metadata": { "origin": "USER_DEFINED" },
-                "port_table": [{ "port_idx": 1, "is_uplink": true }],
-                "port_overrides": []
-            }]
-        });
-        mcp_core::test_support::inject_r5_secret_fields(&mut payload);
-        payload
-    }
-
-    async fn spawn_secret_mock_unifi() -> String {
-        let app = Router::new().fallback(any(|| async { Json(secret_unifi_payload()) }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        format!("http://{addr}")
+                "x_authkey": MARKER,
+                "port_table": [{
+                    "port_idx": 1, "up": true, "is_uplink": true, "poe_mode": "auto",
+                    "tagged_vlan_mgmt": "block_all", "excluded_networkconf_ids": ["net-9"],
+                    "last_connection": { "mac": "aa:bb:cc:dd:ee:ff", "ip": "192.0.2.7" }
+                }],
+                "port_overrides": [{
+                    "port_idx": 1, "op_mode": "mirror", "mirror_port_idx": 3,
+                    "tagged_vlan_mgmt": "custom", "excluded_networkconf_ids": ["net-9"]
+                }]
+            }),
+            "portconf" => json!({
+                "_id": "prof-1", "name": "IoT", "forward": "customize",
+                "tagged_vlan_mgmt": "custom", "excluded_networkconf_ids": ["net-9"]
+            }),
+            "networkconf" => json!({
+                "_id": "net-1", "name": "VPN", "purpose": "vpn-client", "vlan": 10,
+                "ip_subnet": "192.0.2.1/24",
+                "x_wireguard_private_key": MARKER,
+                "wireguard_client_preshared_key": MARKER,
+                "wireguard_client_configuration_file": format!("PrivateKey = {MARKER}"),
+                "openvpn_configuration": format!("auth-user-pass {MARKER}")
+            }),
+            "user" => json!({
+                "_id": "usr-1", "mac": "aa:bb:cc:dd:ee:ff", "name": "tv", "use_fixedip": true,
+                "fixed_ip": "192.0.2.20", "blocked": true, "local_dns_record_enabled": false
+            }),
+            "hosts" => json!({
+                "id": "host-1", "type": "console", "isBlocked": false,
+                "userData": { "link": MARKER },
+                "reportedState": { "name": "gw", "state": "connected", "wans": [{ "login": MARKER }] }
+            }),
+            "5m" => json!({
+                "metricType": "5m",
+                "periods": [{ "metricTime": "2026-01-01T00:00:00Z", "data": { "wan": { "avgLatency": 5 } } }]
+            }),
+            _ => panic!("no answer for {path}"),
+        };
+        json!({ "data": [row] })
     }
 
     #[tokio::test]
-    async fn read_tools_keep_upstream_secrets_out_of_answers() {
-        let base = spawn_secret_mock_unifi().await;
-        let reg = registry_for(base);
-        mcp_core::test_support::assert_read_tools_hide_secret_marker(
-            &reg,
-            &[
-                ("list_consoles", json!({})),
-                ("list_sites", json!({})),
-                ("list_devices", json!({})),
-                ("get_device_details", json!({ "device_id": "dev-001" })),
-                ("get_device_stats", json!({ "device_id": "dev-001" })),
-                ("list_clients", json!({})),
-                ("get_client_details", json!({ "client_id": "cli-001" })),
-                ("list_networks", json!({})),
-                ("list_wifi_broadcasts", json!({})),
-                ("list_firewall_zones", json!({})),
-                ("list_firewall_policies", json!({})),
+    async fn read_tools_show_every_published_field_and_no_secret() {
+        // Here any name passes: the parts of a rule, and the numbers of an internet line.
+        const WHOLE: &[&str] = &[
+            "action",
+            "source",
+            "destination",
+            "ipProtocolScope",
+            "schedule",
+            "sourceFilter",
+            "destinationFilter",
+            "enforcingDeviceFilter",
+            "wan",
+        ];
+        for answer in [
+            (|path| marked_answer("10.2.105", path)) as fn(&str) -> Value,
+            |path| marked_answer("11.1.65", path),
+        ] {
+            let upstream = MarkedUpstream::spawn(answer, WHOLE).await;
+            let mut reg = ToolRegistry::new();
+            let client = UniFiClient::new_for_test_with_cloud(upstream.base.clone());
+            tools::register_all(&mut reg, Arc::new(client));
+            let switch = json!({ "device_name_or_mac": "example-switch" });
+            let calls = [
+                ("list_consoles", json!({}), Some("")),
+                ("list_sites", json!({}), Some("/data")),
+                ("list_devices", json!({}), Some("")),
+                ("get_device_details", json!({ "device_id": "d" }), Some("")),
+                ("get_device_stats", json!({ "device_id": "d" }), Some("")),
+                ("list_clients", json!({}), Some("")),
+                ("get_client_details", json!({ "client_id": "c" }), Some("")),
+                ("list_networks", json!({}), Some("")),
+                ("list_wifi_broadcasts", json!({}), Some("")),
+                ("list_firewall_zones", json!({}), Some("")),
+                ("list_firewall_policies", json!({}), Some("")),
                 (
                     "list_firewall_policies",
                     json!({ "user_defined_only": true }),
+                    Some("/data"),
                 ),
-                ("get_firewall_policy", json!({ "policy_id": "user-1" })),
-                ("list_acl_rules", json!({})),
-                ("list_dns_policies", json!({})),
-                ("list_traffic_matching_lists", json!({})),
-                ("list_vpn_and_wans", json!({})),
+                ("get_firewall_policy", json!({ "policy_id": "p" }), Some("")),
+                ("list_acl_rules", json!({}), Some("")),
+                ("list_dns_policies", json!({}), Some("")),
+                ("list_traffic_matching_lists", json!({}), Some("")),
+                ("list_vpn_and_wans", json!({}), Some("")),
+                ("get_isp_metrics", json!({}), Some("")),
                 (
                     "list_switch_ports",
-                    json!({ "device_name_or_mac": "example-switch" }),
+                    switch.clone(),
+                    Some("/data/0/port_table"),
                 ),
-                ("list_port_profiles", json!({})),
-                ("list_known_clients", json!({})),
-            ],
-        )
-        .await;
-        let cloud_err = reg
-            .get("get_isp_metrics")
-            .unwrap()
-            .call(json!({}))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(!cloud_err.contains(mcp_core::test_support::R5_SECRET_MARKER));
+                ("list_switch_ports", switch, Some("/data/0/port_overrides")),
+                ("list_port_profiles", json!({}), Some("/data")),
+                ("list_known_clients", json!({}), Some("/data")),
+            ];
+            assert_answers(&reg, &upstream, &calls).await;
+        }
     }
 
     #[tokio::test]

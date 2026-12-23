@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use mcp_core::args::{opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
-use mcp_core::project::{drop_secret_keys, project, project_each};
+use mcp_core::project::project_named_list;
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::validate_no_control_chars;
 use regex::Regex;
@@ -11,112 +11,20 @@ use serde_json::{json, Value};
 
 use crate::client::{parse_uptime_kuma_exposition, MetricsClient};
 
-fn project_prom(raw: &Value) -> Value {
-    let mut out = project(raw, &["status", "errorType", "error", "warnings"]);
-    if let Some(data) = raw.get("data") {
-        let mut data_out = project(data, &["resultType"]);
-        if let Some(result) = data.get("result") {
-            if let Some(obj) = data_out.as_object_mut() {
-                obj.insert(
-                    "result".to_string(),
-                    project_each(result, &["metric", "value", "values"]),
-                );
-            }
-        }
-        if let Some(obj) = out.as_object_mut() {
-            obj.insert("data".to_string(), data_out);
-        }
-    }
-    drop_secret_keys(&out)
+/// The `data` of an answer, with the status and the messages around it.
+fn project_prom(raw: Value, data_fields: &[&str]) -> Value {
+    let around = ["status", "errorType", "error", "warnings", "infos"];
+    project_named_list(raw, "data", data_fields, &around)
 }
 
-fn project_prom_rules(raw: &Value) -> Value {
-    let mut out = project(raw, &["status", "errorType", "error", "warnings"]);
-    if let Some(data) = raw.get("data") {
-        let mut data_out = json!({});
-        if let Some(groups) = data.get("groups") {
-            let projected: Vec<Value> = groups
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .map(|g| {
-                    let mut group = project(
-                        g,
-                        &[
-                            "name",
-                            "file",
-                            "interval",
-                            "limit",
-                            "evaluationTime",
-                            "lastEvaluation",
-                        ],
-                    );
-                    if let Some(rules) = g.get("rules") {
-                        if let Some(obj) = group.as_object_mut() {
-                            obj.insert(
-                                "rules".to_string(),
-                                project_each(
-                                    rules,
-                                    &[
-                                        "name",
-                                        "query",
-                                        "duration",
-                                        "labels",
-                                        "annotations",
-                                        "alerts",
-                                        "health",
-                                        "type",
-                                        "state",
-                                        "lastEvaluation",
-                                        "evaluationTime",
-                                    ],
-                                ),
-                            );
-                        }
-                    }
-                    group
-                })
-                .collect();
-            data_out["groups"] = Value::Array(projected);
-        }
-        if let Some(obj) = out.as_object_mut() {
-            obj.insert("data".to_string(), data_out);
-        }
-    }
-    drop_secret_keys(&out)
-}
-
-fn project_prom_targets(raw: &Value) -> Value {
-    let mut out = project(raw, &["status", "errorType", "error", "warnings"]);
-    if let Some(data) = raw.get("data") {
-        let mut data_out = json!({});
-        for key in ["activeTargets", "droppedTargets"] {
-            if let Some(list) = data.get(key) {
-                data_out[key] = project_each(
-                    list,
-                    &[
-                        "discoveredLabels",
-                        "labels",
-                        "scrapePool",
-                        "scrapeUrl",
-                        "globalUrl",
-                        "lastError",
-                        "lastScrape",
-                        "lastScrapeDuration",
-                        "health",
-                        "scrapeInterval",
-                        "scrapeTimeout",
-                    ],
-                );
-            }
-        }
-        if let Some(obj) = out.as_object_mut() {
-            obj.insert("data".to_string(), data_out);
-        }
-    }
-    drop_secret_keys(&out)
-}
+const QUERY_FIELDS: &[&str] = &[
+    "resultType",
+    "result",
+    "result.metric.*",
+    "result.{value,values}",
+    "result.{histogram,histograms}",
+    "result.{histogram,histograms}.{count,sum,buckets}",
+];
 
 fn re_step() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -199,7 +107,7 @@ impl ToolHandler for PromqlInstantQueryTool {
             ));
         }
         let raw = self.0.prometheus_get("/api/v1/query", &params).await?;
-        Ok(project_prom(&raw))
+        Ok(project_prom(raw, QUERY_FIELDS))
     }
 }
 
@@ -270,7 +178,7 @@ impl ToolHandler for PromqlRangeQueryTool {
             .0
             .prometheus_get("/api/v1/query_range", &params)
             .await?;
-        Ok(project_prom(&raw))
+        Ok(project_prom(raw, QUERY_FIELDS))
     }
 }
 
@@ -291,25 +199,13 @@ impl ToolHandler for ListActiveAlertsTool {
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
         let raw = self.0.prometheus_get("/api/v1/alerts", &[]).await?;
-        let mut out = project(&raw, &["status", "errorType", "error", "warnings"]);
-        if let Some(data) = raw.get("data") {
-            let mut data_out = project(data, &[]);
-            if let Some(alerts) = data.get("alerts") {
-                if let Some(obj) = data_out.as_object_mut() {
-                    obj.insert(
-                        "alerts".to_string(),
-                        project_each(
-                            alerts,
-                            &["labels", "annotations", "state", "activeAt", "value"],
-                        ),
-                    );
-                }
-            }
-            if let Some(obj) = out.as_object_mut() {
-                obj.insert("data".to_string(), data_out);
-            }
-        }
-        Ok(drop_secret_keys(&out))
+        Ok(project_prom(
+            raw,
+            &[
+                "alerts.{state,activeAt,keepFiringSince,value}",
+                "alerts.{labels,annotations}.*",
+            ],
+        ))
     }
 }
 
@@ -345,7 +241,17 @@ impl ToolHandler for ListAlertRulesTool {
             params.push(("type".to_string(), rt.to_string()));
         }
         let raw = self.0.prometheus_get("/api/v1/rules", &params).await?;
-        Ok(project_prom_rules(&raw))
+        Ok(project_prom(
+            raw,
+            &[
+                "groups.{name,file,interval,limit,evaluationTime,lastEvaluation}",
+                "groups.rules.{name,type,query,duration,keepFiringFor,state,health,lastError}",
+                "groups.rules.{evaluationTime,lastEvaluation}",
+                "groups.rules.{labels,annotations}.*",
+                "groups.rules.alerts.{state,activeAt,keepFiringSince,value}",
+                "groups.rules.alerts.{labels,annotations}.*",
+            ],
+        ))
     }
 }
 
@@ -379,7 +285,17 @@ impl ToolHandler for ListTargetsTool {
             params.push(("state".to_string(), st.to_string()));
         }
         let raw = self.0.prometheus_get("/api/v1/targets", &params).await?;
-        Ok(project_prom_targets(&raw))
+        Ok(project_prom(
+            raw,
+            &[
+                "{activeTargets,droppedTargets}.{scrapePool,scrapeUrl,globalUrl,health,lastError}",
+                "{activeTargets,droppedTargets}.{lastScrape,lastScrapeDuration}",
+                "{activeTargets,droppedTargets}.{scrapeInterval,scrapeTimeout}",
+                "{activeTargets,droppedTargets}.labels.*",
+                "{activeTargets,droppedTargets}.discoveredLabels.{__address__,__metrics_path__,job}",
+                "droppedTargetCounts.*",
+            ],
+        ))
     }
 }
 
@@ -456,7 +372,7 @@ impl ToolHandler for GetUptimeKumaStatusTool {
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
         let body = self.0.fetch_uptime_kuma_metrics().await?;
-        Ok(drop_secret_keys(&parse_uptime_kuma_exposition(&body)))
+        Ok(parse_uptime_kuma_exposition(&body))
     }
 }
 

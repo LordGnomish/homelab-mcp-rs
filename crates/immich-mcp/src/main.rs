@@ -29,9 +29,10 @@ async fn main() {
 mod tests {
     use std::sync::Arc;
 
-    use axum::routing::{any, get, post, put};
+    use axum::routing::{get, post, put};
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
+    use mcp_core::test_support::{assert_answers, MarkedUpstream};
     use serde_json::{json, Value};
 
     use immich_mcp::client::ImmichClient;
@@ -142,54 +143,62 @@ mod tests {
             .await;
     }
 
-    async fn spawn_secret_mock_immich() -> String {
-        let app = Router::new().fallback(any(|uri: axum::http::Uri| async move {
-            let path = uri.path();
-            let mut body = if path.ends_with("/ping") {
-                json!({ "res": "pong" })
-            } else if path.ends_with("/about") {
-                json!({ "version": "1.120.0", "licensed": false })
-            } else if path.ends_with("/statistics") {
-                json!({ "photos": 1200, "videos": 80, "usage": 100 })
-            } else if path.ends_with("/albums") {
-                json!([{ "id": SAMPLE_ALBUM_ID, "albumName": "Alps 2026" }])
-            } else if path.contains("/albums/") {
-                json!({ "id": SAMPLE_ALBUM_ID, "albumName": "Alps 2026", "assets": [{ "id": SAMPLE_ASSET_ID, "type": "IMAGE" }] })
-            } else if path.contains("/search/") {
-                json!({ "assets": { "total": 1, "items": [{ "id": SAMPLE_ASSET_ID, "type": "IMAGE" }] } })
-            } else if path.ends_with("/people") {
-                json!({ "total": 1, "people": [{ "id": SAMPLE_ASSET_ID, "name": "Alex" }] })
-            } else {
-                json!([{ "timeBucket": "2026-12-01", "count": 3 }])
-            };
-            mcp_core::test_support::inject_r5_secret_fields(&mut body);
-            Json(body)
-        }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+    fn marked_answer(path: &str) -> Value {
+        let user = json!({ "id": SAMPLE_ASSET_ID, "name": "Alex", "email": "alex@example.com" });
+        let album = json!({
+            "id": SAMPLE_ALBUM_ID, "albumName": "Alps 2026", "assetCount": 1,
+            "albumUsers": [{ "role": "editor", "user": user }]
         });
-        format!("http://{addr}")
+        let asset = json!({
+            "id": SAMPLE_ASSET_ID, "type": "IMAGE", "originalFileName": "IMG_0001.HEIC", "isTrashed": false,
+            "exifInfo": { "city": "Zermatt", "make": "Example", "fileSizeInByte": 2841234 },
+            "people": [{ "id": SAMPLE_ALBUM_ID, "name": "Kim" }]
+        });
+        match path.trim_start_matches("/api/") {
+            "server/ping" => json!({ "res": "pong" }),
+            "server/about" => json!({ "version": "1.120.0", "licensed": false }),
+            "server/statistics" => json!({
+                "photos": 1200, "videos": 80, "usageByUser": [{ "userName": "Alex", "photos": 700 }]
+            }),
+            "albums" => json!([album]),
+            "search/smart" => {
+                json!({ "assets": { "total": 1, "nextPage": "2", "items": [asset] } })
+            }
+            "people" => json!({ "total": 1, "people": [{ "id": SAMPLE_ASSET_ID, "name": "Kim" }] }),
+            "timeline/buckets" => json!([{ "timeBucket": "2026-12-01", "count": 3 }]),
+            _ => {
+                let mut album = album;
+                album["assets"] = json!([asset]);
+                album
+            }
+        }
     }
 
     #[tokio::test]
-    async fn read_tools_keep_upstream_secrets_out_of_answers() {
-        let base = spawn_secret_mock_immich().await;
-        let client = Arc::new(ImmichClient::new_for_test(base, "example-api-key"));
+    async fn read_tools_show_their_fields_and_no_secret() {
+        let upstream = MarkedUpstream::spawn(marked_answer, &[]).await;
+        let client = Arc::new(ImmichClient::new_for_test(
+            upstream.base.clone(),
+            "example-api-key",
+        ));
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
-        mcp_core::test_support::assert_read_tools_hide_secret_marker(
+        assert_answers(
             &reg,
+            &upstream,
             &[
-                ("ping", json!({})),
-                ("get_server_info", json!({})),
-                ("get_storage_stats", json!({})),
-                ("list_albums", json!({})),
-                ("get_album", json!({ "album_id": SAMPLE_ALBUM_ID })),
-                ("search_assets", json!({ "query": "mountains" })),
-                ("list_people", json!({})),
-                ("get_timeline_buckets", json!({})),
+                ("ping", json!({}), Some("")),
+                ("get_server_info", json!({}), Some("")),
+                ("get_storage_stats", json!({}), Some("")),
+                ("list_albums", json!({}), Some("")),
+                (
+                    "get_album",
+                    json!({ "album_id": SAMPLE_ALBUM_ID }),
+                    Some(""),
+                ),
+                ("search_assets", json!({ "query": "mountains" }), Some("")),
+                ("list_people", json!({}), Some("")),
+                ("get_timeline_buckets", json!({}), Some("")),
             ],
         )
         .await;

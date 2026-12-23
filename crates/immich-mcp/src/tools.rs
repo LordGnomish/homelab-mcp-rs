@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use mcp_core::args::{opt_bool, opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
-use mcp_core::project::{project, project_each, project_page};
+use mcp_core::project::{project, project_named_list, project_page};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::validate_no_control_chars;
 use regex::Regex;
@@ -50,6 +50,50 @@ fn validate_uuid_array(args: &Value, key: &str, max_len: usize) -> Result<Vec<St
     Ok(out)
 }
 
+const ALBUM_FIELDS: &[&str] = &[
+    "id",
+    "albumName",
+    "description",
+    "albumThumbnailAssetId",
+    "shared",
+    "isShared",
+    "assetCount",
+    "ownerId",
+    "owner.{id,name,email}",
+    "createdAt",
+    "updatedAt",
+    "startDate",
+    "endDate",
+    "lastModifiedAssetTimestamp",
+    "hasSharedLink",
+    "isActivityEnabled",
+    "order",
+    "albumUsers.role",
+    "albumUsers.user.{id,name,email}",
+    "contributorCounts.{userId,assetCount}",
+];
+const ASSET_FIELDS: &[&str] = &[
+    "id",
+    "type",
+    "originalFileName",
+    "fileCreatedAt",
+    "fileModifiedAt",
+    "localDateTime",
+    "updatedAt",
+    "isFavorite",
+    "isArchived",
+    "isTrashed",
+    "visibility",
+    "duration",
+    "width",
+    "height",
+    "exifInfo.{dateTimeOriginal,timeZone,city,state,country,latitude,longitude}",
+    "exifInfo.{make,model,lensModel,fNumber,focalLength,iso,exposureTime}",
+    "exifInfo.{description,rating,fileSizeInByte,exifImageWidth,exifImageHeight,orientation}",
+    "people.{id,name}",
+    "tags.{id,value}",
+];
+
 // 1. ping
 struct PingTool(Arc<ImmichClient>);
 
@@ -69,7 +113,7 @@ impl ToolHandler for PingTool {
             .0
             .request(Method::GET, "/api/server/ping", &[], None)
             .await?;
-        Ok(project(&raw, &["res"]))
+        Ok(project(raw, &["res"]))
     }
 }
 
@@ -95,7 +139,7 @@ impl ToolHandler for GetServerInfoTool {
             .request(Method::GET, "/api/server/about", &[], None)
             .await?;
         Ok(project(
-            &raw,
+            raw,
             &[
                 "version",
                 "versionUrl",
@@ -143,8 +187,17 @@ impl ToolHandler for GetStorageStatsTool {
             .request(Method::GET, "/api/server/statistics", &[], None)
             .await?;
         Ok(project(
-            &raw,
-            &["photos", "videos", "usage", "usageByUser", "usageRaw"],
+            raw,
+            &[
+                "photos",
+                "videos",
+                "usage",
+                "usagePhotos",
+                "usageVideos",
+                "usageRaw",
+                "usageByUser.{userId,userName,photos,videos,usage,usagePhotos,usageVideos}",
+                "usageByUser.quotaSizeInBytes",
+            ],
         ))
     }
 }
@@ -177,28 +230,7 @@ impl ToolHandler for ListAlbumsTool {
             .0
             .request(Method::GET, "/api/albums", &query, None)
             .await?;
-        Ok(project_each(
-            &raw,
-            &[
-                "id",
-                "albumName",
-                "description",
-                "albumThumbnailAssetId",
-                "shared",
-                "isShared",
-                "assetCount",
-                "ownerId",
-                "owner",
-                "createdAt",
-                "updatedAt",
-                "startDate",
-                "endDate",
-                "lastModifiedAssetTimestamp",
-                "hasSharedLink",
-                "isActivityEnabled",
-                "order",
-            ],
-        ))
+        Ok(project(raw, ALBUM_FIELDS))
     }
 }
 
@@ -231,53 +263,12 @@ impl ToolHandler for GetAlbumTool {
         }
         let path = format!("/api/albums/{id}");
         let raw = self.0.request(Method::GET, &path, &query, None).await?;
-        let mut album = project(
-            &raw,
-            &[
-                "id",
-                "albumName",
-                "description",
-                "albumThumbnailAssetId",
-                "shared",
-                "isShared",
-                "assetCount",
-                "ownerId",
-                "owner",
-                "createdAt",
-                "updatedAt",
-                "startDate",
-                "endDate",
-                "assets",
-                "sharedUsers",
-            ],
-        );
-        if let Some(assets) = raw.get("assets") {
-            if let Some(obj) = album.as_object_mut() {
-                obj.insert(
-                    "assets".to_string(),
-                    project_each(
-                        assets,
-                        &[
-                            "id",
-                            "type",
-                            "originalFileName",
-                            "fileCreatedAt",
-                            "fileModifiedAt",
-                            "updatedAt",
-                            "isFavorite",
-                            "isArchived",
-                            "duration",
-                            "exifInfo",
-                            "thumbhash",
-                            "localDateTime",
-                            "width",
-                            "height",
-                        ],
-                    ),
-                );
-            }
-        }
-        Ok(album)
+        Ok(project_named_list(
+            raw,
+            "assets",
+            ASSET_FIELDS,
+            ALBUM_FIELDS,
+        ))
     }
 }
 
@@ -377,35 +368,12 @@ impl ToolHandler for SearchAssetsTool {
             .0
             .request(Method::POST, endpoint, &[], Some(&payload))
             .await?;
-        let mut out = project(&raw, &["albums"]);
-        if let Some(assets) = raw.get("assets") {
-            if let Some(obj) = out.as_object_mut() {
-                let mut assets_out = project(assets, &["total", "count", "nextPage", "facets"]);
-                if let Some(items) = assets.get("items") {
-                    if let Some(aobj) = assets_out.as_object_mut() {
-                        aobj.insert(
-                            "items".to_string(),
-                            project_each(
-                                items,
-                                &[
-                                    "id",
-                                    "type",
-                                    "originalFileName",
-                                    "fileCreatedAt",
-                                    "isFavorite",
-                                    "isArchived",
-                                    "duration",
-                                    "exifInfo",
-                                    "localDateTime",
-                                ],
-                            ),
-                        );
-                    }
-                }
-                obj.insert("assets".to_string(), assets_out);
-            }
-        }
-        Ok(out)
+        Ok(project_named_list(
+            raw,
+            "assets.items",
+            ASSET_FIELDS,
+            &["{assets,albums}.{total,count}", "assets.nextPage"],
+        ))
     }
 }
 
@@ -451,41 +419,20 @@ impl ToolHandler for ListPeopleTool {
             .0
             .request(Method::GET, "/api/people", &query, None)
             .await?;
-        let mut out = project(&raw, &["total", "hidden", "hasNextPage"]);
-        if let Some(people) = raw.get("people") {
-            if let Some(obj) = out.as_object_mut() {
-                obj.insert(
-                    "people".to_string(),
-                    project_each(
-                        people,
-                        &[
-                            "id",
-                            "name",
-                            "birthDate",
-                            "thumbnailPath",
-                            "isHidden",
-                            "isFavorite",
-                            "updatedAt",
-                            "color",
-                        ],
-                    ),
-                );
-            }
-        } else if raw.as_array().is_some() {
-            return Ok(project_each(
-                &raw,
-                &[
-                    "id",
-                    "name",
-                    "birthDate",
-                    "thumbnailPath",
-                    "isHidden",
-                    "isFavorite",
-                    "updatedAt",
-                ],
-            ));
-        }
-        Ok(out)
+        Ok(project_named_list(
+            raw,
+            "people",
+            &[
+                "id",
+                "name",
+                "birthDate",
+                "isHidden",
+                "isFavorite",
+                "updatedAt",
+                "color",
+            ],
+            &["total", "hidden", "hasNextPage"],
+        ))
     }
 }
 
@@ -524,7 +471,7 @@ impl ToolHandler for GetTimelineBucketsTool {
             .0
             .request(Method::GET, "/api/timeline/buckets", &query, None)
             .await?;
-        Ok(project_page(&raw, &["timeBucket", "count"]))
+        Ok(project_page(raw, &["timeBucket", "count"]))
     }
 }
 

@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_i64};
 use mcp_core::error::McpError;
-use mcp_core::project::drop_secret_keys;
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
 use serde_json::json;
 
@@ -28,10 +27,10 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
         |c, _args| {
             Box::pin(async move {
                 let mailboxes = c.list_mailboxes().await?;
-                Ok(drop_secret_keys(&json!({
+                Ok(json!({
                     "count": mailboxes.len(),
                     "mailboxes": to_json_value(mailboxes)?
-                })))
+                }))
             })
         },
     );
@@ -77,14 +76,14 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
                 let listed = c
                     .list_messages(&mailbox, limit, unseen_only, offset)
                     .await?;
-                Ok(drop_secret_keys(&json!({
+                Ok(json!({
                     "mailbox": mailbox,
                     "uid_validity": listed.uid_validity,
                     "unseen_only": unseen_only,
                     "offset": offset,
                     "count": listed.messages.len(),
                     "messages": to_json_value(listed.messages)?
-                })))
+                }))
             })
         },
     );
@@ -184,12 +183,12 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
                     unseen_only,
                 };
                 let listed = c.search_messages(&mailbox, &criteria, limit).await?;
-                Ok(drop_secret_keys(&json!({
+                Ok(json!({
                     "mailbox": mailbox,
                     "uid_validity": listed.uid_validity,
                     "count": listed.messages.len(),
                     "messages": to_json_value(listed.messages)?
-                })))
+                }))
             })
         },
     );
@@ -221,7 +220,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
                 let mailbox = validate_mailbox(opt_str(&args, "mailbox")?.unwrap_or("INBOX"))?;
                 let uid = validate_uid(req_i64(&args, "uid")?)?;
                 let msg = c.get_message(&mailbox, uid).await?;
-                Ok(drop_secret_keys(&to_json_value(msg)?))
+                to_json_value(msg)
             })
         },
     );

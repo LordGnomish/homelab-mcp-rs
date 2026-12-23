@@ -1,6 +1,7 @@
 use std::sync::OnceLock;
 
 use mcp_core::error::McpError;
+use mcp_core::project::hide_secrets_in_text;
 use regex::Regex;
 
 /// Device and helper domains that `call_service` may invoke.
@@ -423,15 +424,7 @@ fn authorize_owner_notify(
 }
 
 pub fn sanitize_log_line(line: &str) -> String {
-    static SECRET_RE: OnceLock<Regex> = OnceLock::new();
-    let re = SECRET_RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)(bearer\s+[A-Za-z0-9._~+/=-]+|(?:token|password|passwd|secret|api_key|apikey)\s*[:=]\s*[^\s,;]+)",
-        )
-        .expect("valid secret redaction regex")
-    });
-    let redacted = re.replace_all(line, "[REDACTED]");
-    redacted
+    hide_secrets_in_text(line)
         .chars()
         .filter(|c| !c.is_control() || *c == ' ')
         .take(500)

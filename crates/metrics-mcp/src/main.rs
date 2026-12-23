@@ -32,7 +32,8 @@ mod tests {
     use axum::routing::get;
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
-    use serde_json::json;
+    use mcp_core::test_support::{assert_answers, MarkedUpstream, R5_SECRET_MARKER as MARKER};
+    use serde_json::{json, Value};
 
     use metrics_mcp::client::{parse_uptime_kuma_exposition, MetricsClient};
     use metrics_mcp::tools;
@@ -178,45 +179,56 @@ monitor_cert_is_valid{monitor_name="web-edge",monitor_type="http",monitor_url="h
             .await;
     }
 
-    async fn spawn_secret_mock_metrics() -> String {
-        let app = Router::new()
-            .route("/metrics", get(|| async { SAMPLE_KUMA_METRICS }))
-            .fallback(get(|uri: axum::http::Uri| async move {
-                let mut body = if uri.path().contains("/label/") {
-                    json!({ "status": "success", "data": ["node_cpu_seconds_total", "up"] })
-                } else if uri.path().contains("/alerts") {
-                    json!({ "status": "success", "data": { "alerts": [] } })
-                } else if uri.path().contains("/rules") {
-                    json!({ "status": "success", "data": { "groups": [] } })
-                } else if uri.path().contains("/targets") {
-                    json!({ "status": "success", "data": { "activeTargets": [], "droppedTargets": [] } })
-                } else {
-                    json!({ "status": "success", "data": { "resultType": "vector", "result": [{ "metric": { "job": "node" }, "value": [1700000000, "0.42"] }] } })
-                };
-                mcp_core::test_support::inject_r5_secret_fields(&mut body);
-                Json(body)
-            }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        format!("http://{addr}")
+    fn marked_answer(path: &str) -> Value {
+        let labels = json!({ "job": "node", "key": "jobs" });
+        let alert = json!({ "state": "firing", "value": "1e+00", "labels": labels, "annotations": { "summary": "down" } });
+        let url = format!("http://me:{MARKER}@192.0.2.1:9100/metrics?token={MARKER}");
+        let data = match path.rsplit('/').next().unwrap() {
+            "metrics" => {
+                return json!(format!(
+                    "monitor_status{{monitor_name=\"App\",monitor_url=\"{url}\"}} 1"
+                ))
+            }
+            "values" => json!(["node_cpu_seconds_total", "up"]),
+            "alerts" => json!({ "alerts": [alert] }),
+            "rules" => json!({ "groups": [{
+                "name": "host", "interval": 60,
+                "rules": [{ "name": "Down", "query": "up == 0", "health": "err", "lastError": "too many", "alerts": [alert] }]
+            }] }),
+            "targets" => json!({
+                "activeTargets": [
+                    { "health": "up", "scrapeUrl": "http://192.0.2.1:9100/metrics?module=http", "labels": labels },
+                    { "scrapePool": "node", "scrapeUrl": url, "globalUrl": url, "lastError": format!("Get {url}: refused") }
+                ],
+                "droppedTargets": [{ "discoveredLabels": { "__address__": "192.0.2.2:9100", "__param_auth": MARKER } }]
+            }),
+            "query" => json!({ "resultType": "vector", "result": [
+                { "metric": labels, "value": [1700000000, "0.42"] },
+                { "metric": { "job": "web" }, "histogram": [1700000000, { "count": "3", "buckets": [[0, "1", "2", "3"]] }] }
+            ] }),
+            "query_range" => json!({ "resultType": "matrix", "result": [
+                { "metric": labels, "values": [[1700000000, "1"], [1700000060, "2"]] }
+            ] }),
+            _ => panic!("no answer for {path}"),
+        };
+        json!({ "status": "success", "infos": ["metric might not be a counter"], "data": data })
     }
 
     #[tokio::test]
-    async fn read_tools_keep_upstream_secrets_out_of_answers() {
-        let base = spawn_secret_mock_metrics().await;
+    async fn read_tools_show_their_fields_and_no_secret() {
+        const FREE: &[&str] = &["metric", "labels", "annotations"];
+        let upstream = MarkedUpstream::spawn(marked_answer, FREE).await;
         let client = Arc::new(MetricsClient::new_for_test(
-            Some(base.clone()),
-            Some(format!("{base}/metrics")),
+            Some(upstream.base.clone()),
+            Some(format!("{}/metrics", upstream.base)),
         ));
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
-        mcp_core::test_support::assert_read_tools_hide_secret_marker(
+        assert_answers(
             &reg,
+            &upstream,
             &[
-                ("promql_instant_query", json!({ "query": "up" })),
+                ("promql_instant_query", json!({ "query": "up" }), Some("")),
                 (
                     "promql_range_query",
                     json!({
@@ -225,12 +237,13 @@ monitor_cert_is_valid{monitor_name="web-edge",monitor_type="http",monitor_url="h
                         "end": "1700000060",
                         "step": "60s"
                     }),
+                    Some(""),
                 ),
-                ("list_active_alerts", json!({})),
-                ("list_alert_rules", json!({})),
-                ("list_targets", json!({})),
-                ("list_metric_names", json!({})),
-                ("get_uptime_kuma_status", json!({})),
+                ("list_active_alerts", json!({}), Some("")),
+                ("list_alert_rules", json!({}), Some("")),
+                ("list_targets", json!({}), Some("")),
+                ("list_metric_names", json!({}), None),
+                ("get_uptime_kuma_status", json!({}), None),
             ],
         )
         .await;

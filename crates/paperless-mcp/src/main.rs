@@ -33,6 +33,7 @@ mod tests {
     use axum::routing::get;
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
+    use mcp_core::test_support::{assert_answers, MarkedUpstream};
     use serde_json::{json, Value};
 
     use paperless_mcp::client::PaperlessClient;
@@ -260,43 +261,66 @@ mod tests {
             .await;
     }
 
-    async fn spawn_secret_mock_paperless() -> String {
-        let app = Router::new().fallback(get(|uri: axum::http::Uri| async move {
-            let mut body = if uri.path().contains("/documents/42") {
-                json!({ "id": 42, "title": "Invoice 2026", "tags": [1, 2], "content": "paid" })
-            } else if uri.path().contains("/statistics") {
-                json!({ "documents_total": 120, "documents_inbox": 3 })
-            } else {
-                json!({ "count": 1, "results": [{ "id": 42, "title": "Invoice 2026", "name": "tax" }] })
-            };
-            mcp_core::test_support::inject_r5_secret_fields(&mut body);
-            Json(body)
-        }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+    fn marked_answer(path: &str) -> Value {
+        let document = json!({
+            "id": 42, "title": "Invoice 2026", "tags": [1, 2], "mime_type": "application/pdf",
+            "notes": [{ "note": "paid", "created": "2026-12-21" }],
+            "custom_fields": [{ "field": 3, "value": "2026-14" }]
         });
-        format!("http://{addr}")
+        let entry = match path.trim_start_matches("/api/") {
+            "documents/42/" => {
+                let mut document = document;
+                document["content"] = json!("Invoice text");
+                return document;
+            }
+            "statistics/" => {
+                return json!({
+                    "documents_total": 120, "inbox_tags": [3],
+                    "document_file_type_counts": [{ "mime_type": "application/pdf", "mime_type_count": 120 }]
+                })
+            }
+            "documents/" => {
+                let mut document = document;
+                document["__search_hit__"] = json!({ "score": 1.5, "highlights": "<b>paid</b>" });
+                document
+            }
+            "tags/" => json!({
+            "id": 1, "name": "tax", "parent": 5, "children": [{ "id": 6, "name": "2026" }]
+            }),
+            "correspondents/" => {
+                json!({ "id": 2, "name": "Example Ltd", "last_correspondence": "2026-12-01" })
+            }
+            "document_types/" => json!({ "id": 3, "name": "invoice" }),
+            "storage_paths/" => json!({ "id": 4, "name": "by year", "path": "{{ created_year }}" }),
+            "saved_views/" => {
+                json!({ "id": 5, "filter_rules": [{ "rule_type": 6, "value": "1" }] })
+            }
+            _ => panic!("no answer for {path}"),
+        };
+        json!({ "count": 1, "next": null, "results": [entry] })
     }
 
     #[tokio::test]
-    async fn read_tools_keep_upstream_secrets_out_of_answers() {
-        let base = spawn_secret_mock_paperless().await;
-        let client = Arc::new(PaperlessClient::new_for_test(base, "example-token"));
+    async fn read_tools_show_their_fields_and_no_secret() {
+        let upstream = MarkedUpstream::spawn(marked_answer, &["children"]).await;
+        let client = Arc::new(PaperlessClient::new_for_test(
+            upstream.base.clone(),
+            "example-token",
+        ));
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
-        mcp_core::test_support::assert_read_tools_hide_secret_marker(
+        assert_answers(
             &reg,
+            &upstream,
             &[
-                ("search_documents", json!({})),
-                ("get_document", json!({ "document_id": 42 })),
-                ("list_tags", json!({})),
-                ("list_correspondents", json!({})),
-                ("list_document_types", json!({})),
-                ("list_storage_paths", json!({})),
-                ("list_saved_views", json!({})),
-                ("get_statistics", json!({})),
+                ("search_documents", json!({}), Some("")),
+                ("get_document", json!({ "document_id": 42 }), Some("")),
+                ("list_tags", json!({}), Some("")),
+                ("list_correspondents", json!({}), Some("")),
+                ("list_document_types", json!({}), Some("")),
+                ("list_storage_paths", json!({}), Some("")),
+                ("list_saved_views", json!({}), Some("")),
+                ("get_statistics", json!({}), Some("")),
             ],
         )
         .await;

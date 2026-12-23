@@ -45,6 +45,21 @@ def references(node):
             yield from references(value)
 
 
+def answer_fields(schemas, node, path="", seen=()):
+    """The names of all single values in an answer. A list has `[]` behind its name."""
+    ref = node.get("$ref", "").rsplit("/", 1)[-1]
+    if ref and ref in seen:
+        return set()  # a variant refers back to its base
+    parts = [schemas[ref]] if ref else node.get("allOf", [])
+    parts = parts + [{"$ref": variant} for variant in node.get("discriminator", {}).get("mapping", {}).values()]
+    names = set().union(*(answer_fields(schemas, part, path, (*seen, ref)) for part in parts))
+    if "items" in node:
+        names |= answer_fields(schemas, node["items"], path + "[]", seen)
+    for name, child in node.get("properties", {}).items():
+        names |= answer_fields(schemas, child, f"{path}.{name}".lstrip("."), seen)
+    return {n for n in names if not any(o.startswith((n + ".", n + "[")) for o in names)} or {path}
+
+
 def extract(version, published):
     paths, schemas, todo = {}, {}, []
     for path, item in published["paths"].items():
@@ -58,6 +73,10 @@ def extract(version, published):
             required = sorted(p["name"] for p in asked if p.get("required"))
             paths[f"{method.upper()} {path}"] = {"body": facts(body), "query": query, "required": required}
             todo += references([facts(body), query])
+            if method == "get":
+                answer = call["responses"]["200"]["content"]["application/json"]["schema"]
+                names = answer_fields(published["components"]["schemas"], answer)
+                paths[f"GET {path}"]["answer"] = sorted(names)
     while todo:
         name = todo.pop().rsplit("/", 1)[-1]
         if name not in schemas:

@@ -36,6 +36,7 @@ mod tests {
     use axum::{Json, Router};
     use mcp_core::audit::AuditLogger;
     use mcp_core::protocol::ToolRegistry;
+    use mcp_core::test_support::{assert_answers, MarkedUpstream, R5_SECRET_MARKER as MARKER};
     use serde_json::{json, Value};
     use tokio::sync::Mutex;
 
@@ -678,41 +679,93 @@ mod tests {
             .await;
     }
 
-    async fn spawn_secret_mock_hetzner() -> String {
-        let app = Router::new().fallback(get(|| async {
-            let mut body = json!({
-                "servers": [{ "id": 101, "name": "edge-01", "status": "running" }],
-                "server": { "id": 101, "name": "edge-01", "status": "running" },
-                "metrics": { "start": "2026-12-21T00:00:00Z", "end": "2026-12-21T01:00:00Z", "step": 60, "time_series": {} },
-                "firewalls": [{ "id": 1, "name": "edge-fw" }],
-                "firewall": { "id": 1, "name": "edge-fw" },
-                "networks": [{ "id": 2, "name": "lab-net" }],
-                "volumes": [{ "id": 3, "name": "data" }],
-                "floating_ips": [{ "id": 4, "name": "edge-ip", "ip": "192.0.2.10" }],
-                "primary_ips": [{ "id": 5, "name": "edge-primary", "ip": "192.0.2.11" }],
-                "images": [{ "id": 6, "name": "ubuntu", "type": "system" }],
-                "ssh_keys": [{ "id": 7, "name": "laptop", "fingerprint": "aa:bb" }],
-                "actions": [{ "id": 8, "command": "start_server", "status": "success" }],
-                "locations": [{ "id": 9, "name": "fsn1", "city": "Falkenstein" }],
-                "pricing": { "currency": "EUR" },
-                "meta": { "pagination": { "page": 1 } }
-            });
-            mcp_core::test_support::inject_r5_secret_fields(&mut body);
-            Json(body)
-        }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+    fn marked_answer(path: &str) -> Value {
+        let location =
+            json!({ "id": 9, "name": "fsn1", "city": "Falkenstein", "network_zone": "eu-central" });
+        let price =
+            json!([{ "location": "fsn1", "price_monthly": { "net": "3.29", "gross": "3.92" } }]);
+        let labels = json!({ "env": "prod", "key": "rotation" });
+        let server = json!({
+            "id": 101, "name": "edge-01", "status": "running", "rescue_enabled": true, "volumes": [3],
+            "public_net": {
+                "ipv4": { "ip": "192.0.2.11", "dns_ptr": "edge.example.com" },
+                "ipv6": { "ip": "2001:db8::/64", "dns_ptr": [{ "ip": "2001:db8::1", "dns_ptr": "six.example.com" }] },
+                "floating_ips": [4], "firewalls": [{ "id": 1, "status": "applied" }]
+            },
+            "private_net": [{ "network": 2, "ip": "192.0.2.130" }],
+            "server_type": { "name": "cx22", "cores": 2 }, "location": location, "iso": null,
+            "image": { "id": 6, "name": "ubuntu" }, "protection": { "delete": true }, "labels": labels
         });
-        format!("http://{addr}")
+        let firewall = json!({
+            "id": 1, "name": "edge-fw", "labels": labels,
+            "rules": [{ "direction": "in", "protocol": "tcp", "port": "443", "source_ips": ["192.0.2.0/24"] }],
+            "applied_to": [{ "type": "label_selector", "label_selector": { "selector": "env=prod" } }]
+        });
+        let ip = |id: i64| {
+            json!({
+                "id": id, "ip": "192.0.2.10", "dns_ptr": [{ "ip": "192.0.2.10", "dns_ptr": "a.example.com" }],
+                "description": "mail", "protection": { "delete": true }, "labels": labels
+            })
+        };
+        let name = path.trim_start_matches('/').split('/').next().unwrap();
+        let entry = match name {
+            "servers" => server.clone(),
+            "firewalls" => firewall.clone(),
+            "networks" => json!({
+                "id": 2, "name": "lab-net", "subnets": [{ "type": "cloud", "ip_range": "192.0.2.128/25" }],
+                "routes": [{ "destination": "192.0.2.0/25", "gateway": "192.0.2.129" }]
+            }),
+            "volumes" => json!({ "id": 3, "name": "data", "server": 101, "location": location }),
+            "floating_ips" => {
+                let mut ip = ip(4);
+                ip["server"] = json!(101);
+                ip["home_location"] = location.clone();
+                ip
+            }
+            "primary_ips" => {
+                let mut ip = ip(5);
+                ip["assignee_id"] = json!(101);
+                ip["location"] = location.clone();
+                ip
+            }
+            "images" => {
+                json!({ "id": 6, "type": "snapshot", "created_from": { "id": 101, "name": "edge-01" } })
+            }
+            "ssh_keys" => {
+                json!({ "id": 7, "name": "laptop", "fingerprint": "aa:bb", "public_key": MARKER })
+            }
+            "actions" => json!({
+                "id": 8, "command": "start_server", "status": "error", "resources": [{ "id": 101, "type": "server" }],
+                "error": { "code": "action_failed", "message": "Action failed" }
+            }),
+            "locations" => location.clone(),
+            "pricing" => json!({}),
+            _ => panic!("no answer for {path}"),
+        };
+        match path {
+            "/servers/101" => json!({ "server": server }),
+            "/firewalls/1" => json!({ "firewall": firewall }),
+            "/servers/101/metrics" => json!({ "metrics": {
+                "step": 60, "time_series": { "network.0.bandwidth.in": { "values": [[1766300000.5, "42"]] } }
+            } }),
+            "/pricing" => json!({ "pricing": {
+                "currency": "EUR", "server_types": [{ "id": 1, "name": "cx22", "prices": price }],
+                "primary_ips": [{ "type": "ipv4", "prices": price }],
+                "floating_ips": [{ "type": "ipv4", "prices": price }],
+                "volume": { "price_per_gb_month": { "net": "0.044" } }
+            } }),
+            _ => {
+                json!({ name: [entry], "meta": { "pagination": { "page": 1, "next_page": 2, "last_page": 2 } } })
+            }
+        }
     }
 
     #[tokio::test]
-    async fn read_tools_keep_upstream_secrets_out_of_answers() {
-        let base = spawn_secret_mock_hetzner().await;
+    async fn read_tools_show_their_fields_and_no_secret() {
+        const WHOLE: &[&str] = &["rules", "applied_to", "labels"];
+        let upstream = MarkedUpstream::spawn(marked_answer, WHOLE).await;
         let client = Arc::new(HetznerClient::new_for_test(
-            base,
+            upstream.base.clone(),
             "example-ro-token",
             false,
             &[],
@@ -720,26 +773,28 @@ mod tests {
         ));
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
-        mcp_core::test_support::assert_read_tools_hide_secret_marker(
+        assert_answers(
             &reg,
+            &upstream,
             &[
-                ("list_servers", json!({})),
-                ("get_server", json!({ "server_id": 101 })),
+                ("list_servers", json!({}), Some("")),
+                ("get_server", json!({ "server_id": 101 }), Some("")),
                 (
                     "get_server_metrics",
                     json!({ "server_id": 101, "metric_type": "cpu" }),
+                    Some(""),
                 ),
-                ("list_firewalls", json!({})),
-                ("get_firewall", json!({ "firewall_id": 1 })),
-                ("list_networks", json!({})),
-                ("list_volumes", json!({})),
-                ("list_floating_ips", json!({})),
-                ("list_primary_ips", json!({})),
-                ("list_images", json!({})),
-                ("list_ssh_keys", json!({})),
-                ("list_actions", json!({})),
-                ("list_locations", json!({})),
-                ("get_pricing", json!({})),
+                ("list_firewalls", json!({}), Some("")),
+                ("get_firewall", json!({ "firewall_id": 1 }), Some("")),
+                ("list_networks", json!({}), Some("")),
+                ("list_volumes", json!({}), Some("")),
+                ("list_floating_ips", json!({}), Some("")),
+                ("list_primary_ips", json!({}), Some("")),
+                ("list_images", json!({}), Some("")),
+                ("list_ssh_keys", json!({}), Some("")),
+                ("list_actions", json!({}), Some("")),
+                ("list_locations", json!({}), Some("")),
+                ("get_pricing", json!({}), Some("")),
             ],
         )
         .await;

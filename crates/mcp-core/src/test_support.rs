@@ -1,9 +1,13 @@
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::http::Uri;
+use axum::response::IntoResponse;
+use axum::routing::any;
+use axum::{Json, Router};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpListener;
@@ -11,63 +15,137 @@ use tokio::net::TcpListener;
 use crate::protocol::{JsonRpcRequest, ToolRegistry};
 use crate::read_only::{legacy_env_name, ENV_NAME};
 
-/// Unique marker planted in fake-upstream secret fields for R5 tests.
+/// Stands in a fake upstream wherever a value must not reach an answer.
 pub const R5_SECRET_MARKER: &str = "R5SECRETMARKER9f3a";
 
-/// Recursively plant a unique marker in every secret-looking JSON key.
-pub fn inject_r5_secret_fields(value: &mut Value) {
+const SECRET_NAMES: &[&str] = &[
+    "x_passphrase",
+    "password",
+    "wifiPassword",
+    "passphrase",
+    "wpaPsk",
+    "pin_code",
+    "api_key",
+    "public_key",
+    "wgPrivateKey",
+    "access_token",
+    "Token",
+    "client_secret",
+    "SecretValue",
+];
+
+/// Plants the marker in every object: under names of secrets, and under a name that no list has.
+/// Not that one inside the maps of `free`, because there any name may pass.
+fn plant_markers(value: &mut Value, any_name: bool, free: &[&str]) {
     match value {
         Value::Object(map) => {
-            map.insert("x_passphrase".to_string(), json!(R5_SECRET_MARKER));
-            map.insert("x_api_extra".to_string(), json!(R5_SECRET_MARKER));
-            map.insert("password".to_string(), json!(R5_SECRET_MARKER));
-            map.insert("wifiPassword".to_string(), json!(R5_SECRET_MARKER));
-            map.insert("api_key".to_string(), json!(R5_SECRET_MARKER));
-            map.insert("public_key".to_string(), json!(R5_SECRET_MARKER));
-            map.insert("access_token".to_string(), json!(R5_SECRET_MARKER));
-            map.insert("Token".to_string(), json!(R5_SECRET_MARKER));
-            map.insert("client_secret".to_string(), json!(R5_SECRET_MARKER));
-            map.insert("SecretValue".to_string(), json!(R5_SECRET_MARKER));
-            for nested in map.values_mut() {
-                inject_r5_secret_fields(nested);
+            for (name, child) in map.iter_mut() {
+                plant_markers(child, any_name || free.contains(&name.as_str()), free);
+            }
+            for name in SECRET_NAMES {
+                map.insert((*name).to_string(), json!(R5_SECRET_MARKER));
+            }
+            if !any_name {
+                map.insert("notOnTheList".to_string(), json!(R5_SECRET_MARKER));
             }
         }
         Value::Array(items) => {
             for item in items {
-                inject_r5_secret_fields(item);
+                plant_markers(item, any_name, free);
             }
         }
         _ => {}
     }
 }
 
-/// Call each read tool and assert the unique secret marker never appears in the answer.
-pub async fn assert_read_tools_hide_secret_marker(reg: &ToolRegistry, calls: &[(&str, Value)]) {
-    for (name, args) in calls {
-        let handler = reg
-            .get(name)
-            .unwrap_or_else(|| panic!("missing read tool {name}"));
-        assert!(
-            handler.definition().annotations.read_only_hint,
-            "{name} must be a read tool"
-        );
-        match handler.call(args.clone()).await {
-            Ok(answer) => {
-                let text = answer.to_string();
-                assert!(
-                    !text.contains(R5_SECRET_MARKER),
-                    "{name} leaked the secret marker"
-                );
+/// A fake upstream that answers each path with `answer(path)` and the planted markers. A string
+/// goes out as plain text. It remembers what it sent.
+pub struct MarkedUpstream {
+    pub base: String,
+    sent: Arc<Mutex<Vec<Value>>>,
+}
+
+impl MarkedUpstream {
+    pub async fn spawn(answer: fn(&str) -> Value, free: &'static [&'static str]) -> Self {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&sent);
+        let app = Router::new().fallback(any(move |uri: Uri| async move {
+            let mut body = answer(uri.path());
+            plant_markers(&mut body, false, free);
+            log.lock().unwrap().push(body.clone());
+            match body {
+                Value::String(text) => text.into_response(),
+                body => Json(body).into_response(),
             }
-            Err(err) => {
-                let text = err.to_string();
-                assert!(
-                    !text.contains(R5_SECRET_MARKER),
-                    "{name} error leaked the secret marker"
-                );
-                panic!("{name} failed against the secret-bearing fake upstream: {err}");
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fake");
+        let base = format!("http://{}", listener.local_addr().expect("local_addr"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Self { base, sent }
+    }
+}
+
+/// `path = value` for every single value, and every list of single values, in a JSON value.
+fn leaves(value: &Value, path: &str, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .for_each(|(name, child)| leaves(child, &format!("{path}.{name}"), out)),
+        Value::Array(items) if items.iter().any(|i| i.is_object() || i.is_array()) => {
+            items.iter().for_each(|item| leaves(item, path, out));
+        }
+        _ => out.push(format!("{path} = {value}")),
+    }
+}
+
+/// Calls the tools as a client does. No answer holds the marker. The third entry of a call says
+/// which part of what the upstream sent has to come out in full, as a JSON pointer.
+/// Every read tool of the registry has to be in the list.
+pub async fn assert_answers(
+    reg: &ToolRegistry,
+    upstream: &MarkedUpstream,
+    calls: &[(&str, Value, Option<&str>)],
+) {
+    for (name, args, part) in calls {
+        upstream.sent.lock().unwrap().clear();
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(json!({ "name": name, "arguments": args })),
+        };
+        let result = reg.dispatch("test", "0.1.0", req).await.unwrap().result;
+        let result = result.unwrap_or_else(|| panic!("{name} was refused"));
+        assert_eq!(result["isError"], false, "{name}: {result}");
+        assert!(
+            !result.to_string().contains(R5_SECRET_MARKER),
+            "{name} lets the marker through: {result}"
+        );
+        let Some(part) = part else { continue };
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let mut shown = Vec::new();
+        leaves(&serde_json::from_str(text).unwrap(), "", &mut shown);
+        let mut wanted = Vec::new();
+        for sent in upstream.sent.lock().unwrap().iter() {
+            if let Some(sent) = sent.pointer(part) {
+                leaves(sent, "", &mut wanted);
             }
         }
+        wanted.retain(|leaf| !leaf.contains(R5_SECRET_MARKER));
+        assert!(!wanted.is_empty(), "{name}: nothing was sent at {part}");
+        for leaf in wanted {
+            assert!(
+                shown.iter().any(|shown| shown.ends_with(&leaf)),
+                "{name} does not show{leaf}: {text}"
+            );
+        }
+    }
+    for tool in reg.list().iter().filter(|t| t.annotations.read_only_hint) {
+        assert!(
+            calls.iter().any(|(name, ..)| *name == tool.name),
+            "{} is not in the test",
+            tool.name
+        );
     }
 }
 

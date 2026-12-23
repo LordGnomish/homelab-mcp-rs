@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mcp_core::error::McpError;
-use mcp_core::project::drop_secret_keys;
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use serde_json::{json, Value};
 use sqlx::Row;
@@ -797,7 +796,7 @@ impl ToolHandler for GetTeslamateHealthTool {
                 json!(self.0.statement_timeout_ms()),
             );
         }
-        Ok(drop_secret_keys(&info))
+        Ok(info)
     }
 }
 

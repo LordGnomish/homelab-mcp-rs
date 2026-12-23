@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use mcp_core::audit::AuditLogger;
 use mcp_core::error::McpError;
-use mcp_core::project::{drop_secret_keys, project, project_each};
+use mcp_core::project::{hide_secrets_in_text, project, secret_values, REDACTED};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use reqwest::Method;
 use serde_json::{json, Map, Value};
@@ -15,48 +15,70 @@ use crate::validate::{
     SENSITIVE_DOMAINS,
 };
 
-fn project_ha_state(value: &Value) -> Value {
-    let mut item = project(
-        value,
-        &[
-            "entity_id",
-            "state",
-            "last_changed",
-            "last_updated",
-            "last_reported",
-            "attributes",
-            "context",
-        ],
-    );
-    if let Some(obj) = item.as_object_mut() {
-        if let Some(attrs) = obj.get("attributes") {
-            obj.insert("attributes".to_string(), drop_secret_keys(attrs));
-        }
-        if let Some(ctx) = obj.get("context") {
-            obj.insert(
-                "context".to_string(),
-                project(ctx, &["id", "parent_id", "user_id"]),
-            );
-        }
-    }
-    item
+/// The names of attributes come from the integrations, so any name passes with a single value.
+const STATE_FIELDS: &[&str] = &[
+    "entity_id",
+    "state",
+    "last_changed",
+    "last_updated",
+    "last_reported",
+    "attributes.*",
+    "context.{id,parent_id,user_id}",
+];
+
+/// A text field in password mode hides its text on the screen, so it stays out of answers too.
+fn hides_its_text(state: &Value) -> bool {
+    state["attributes"]["mode"] == "password"
 }
 
-fn project_ha_history(value: &Value) -> Value {
-    match value {
-        Value::Array(series) => Value::Array(
-            series
-                .iter()
-                .map(|entry| match entry {
-                    Value::Array(points) => {
-                        Value::Array(points.iter().map(project_ha_state).collect())
-                    }
-                    other => project_ha_state(other),
-                })
-                .collect(),
-        ),
+/// One state, or all states of one entity. A history names the mode only in some of them.
+fn project_ha_state(raw: Value) -> Value {
+    let mut shown = project(raw, STATE_FIELDS);
+    let mut states = match &mut shown {
+        Value::Array(states) => states.iter_mut().collect(),
+        state => vec![state],
+    };
+    if states.iter().any(|state| hides_its_text(state)) {
+        for state in &mut states {
+            state["state"] = json!(REDACTED);
+        }
+    }
+    shown
+}
+
+fn project_ha_states(raw: Value) -> Value {
+    match raw {
+        Value::Array(entities) => entities.into_iter().map(project_ha_state).collect(),
         other => project_ha_state(other),
     }
+}
+
+/// What Home Assistant holds as a secret now: tokens in attributes and texts of password fields.
+/// Shorter texts are left alone, they are part of too many words.
+fn secrets_in(states: &Value) -> Vec<&str> {
+    let entities = states.as_array().into_iter().flatten();
+    let texts = entities.filter(|state| hides_its_text(state));
+    let mut secrets = secret_values(states);
+    secrets.extend(texts.filter_map(|state| state["state"].as_str()));
+    secrets.retain(|text| text.len() >= 4 && !["unknown", "unavailable"].contains(text));
+    secrets
+}
+
+/// `{ "turn_on": {...} }` becomes `[{ "service": "turn_on", ... }]`, and its fields the same way. The
+/// name of a service is not the name of a field, so the rules for field names do not apply.
+fn list_by_name(map: &Value, kind: &str) -> Value {
+    let entries = map.as_object().into_iter().flatten();
+    entries
+        .filter(|(_, entry)| entry.is_object())
+        .map(|(name, entry)| {
+            let mut entry = entry.clone();
+            if let Some(fields) = entry.get("fields") {
+                entry["fields"] = list_by_name(fields, "field");
+            }
+            entry[kind] = json!(name);
+            entry
+        })
+        .collect()
 }
 
 /// Tool count with writes on when `HOME_ASSISTANT_ALLOWED_ACTIONS` is empty:
@@ -192,7 +214,7 @@ async fn audited_write(
                 "status": "ok",
                 "tool": tool,
                 "target": target,
-                "result": result,
+                "result": project_ha_states(result),
             }))
         }
         Err(err) => {
@@ -236,7 +258,7 @@ impl ToolHandler for GetConfigTool {
             .request_json(Method::GET, "/api/config", &[], None)
             .await?;
         Ok(project(
-            &raw,
+            raw,
             &[
                 "location_name",
                 "version",
@@ -244,7 +266,7 @@ impl ToolHandler for GetConfigTool {
                 "latitude",
                 "longitude",
                 "elevation",
-                "unit_system",
+                "unit_system.*",
                 "language",
                 "country",
                 "currency",
@@ -253,6 +275,7 @@ impl ToolHandler for GetConfigTool {
                 "recovery_mode",
                 "components",
                 "whitelist_external_dirs",
+                "allowlist_external_dirs",
                 "config_dir",
                 "config_source",
             ],
@@ -332,7 +355,7 @@ impl ToolHandler for ListStatesTool {
         let states: Vec<Value> = filtered
             .into_iter()
             .take(limit)
-            .map(|item| project_ha_state(&item))
+            .map(project_ha_state)
             .collect();
 
         Ok(json!({
@@ -352,7 +375,7 @@ impl ToolHandler for GetStateTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "get_state".to_string(),
-            description: "Get the current state and attributes of a single Home Assistant entity."
+            description: "Get the current state and attributes of a single Home Assistant entity. An attribute with nested data is only named, render_template can read it."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -373,7 +396,7 @@ impl ToolHandler for GetStateTool {
             .client
             .request_json(Method::GET, &path, &[], None)
             .await?;
-        Ok(project_ha_state(&raw))
+        Ok(project_ha_state(raw))
     }
 }
 
@@ -420,7 +443,20 @@ impl ToolHandler for ListServicesTool {
 
         let services: Vec<Value> = filtered
             .iter()
-            .map(|item| project(item, &["domain", "services"]))
+            .map(|item| {
+                let item = json!({
+                    "domain": item.get("domain"),
+                    "services": list_by_name(&item["services"], "service"),
+                });
+                project(
+                    item,
+                    &[
+                        "domain",
+                        "services.{service,name,description}",
+                        "services.{fields,target,response}.**",
+                    ],
+                )
+            })
             .collect();
         Ok(json!({
             "count": services.len(),
@@ -487,7 +523,7 @@ impl ToolHandler for GetHistoryTool {
             .client
             .request_json(Method::GET, &path, &query, None)
             .await?;
-        Ok(project_ha_history(&raw))
+        Ok(project_ha_states(raw))
     }
 }
 
@@ -540,12 +576,19 @@ impl ToolHandler for GetLogbookTool {
             query.push(("entity", eid));
         }
 
-        let raw = self
+        let mut raw = self
             .client
             .request_json(Method::GET, &path, &query, None)
             .await?;
-        Ok(project_each(
-            &raw,
+        // An entry does not say whether a text field is in password mode.
+        for entry in raw.as_array_mut().into_iter().flatten() {
+            let id = entry["entity_id"].as_str().unwrap_or("");
+            if id.starts_with("input_text.") || id.starts_with("text.") {
+                entry["state"] = json!(REDACTED);
+            }
+        }
+        Ok(project(
+            raw,
             &[
                 "entity_id",
                 "state",
@@ -553,8 +596,18 @@ impl ToolHandler for GetLogbookTool {
                 "name",
                 "message",
                 "domain",
+                "source",
                 "context_id",
                 "context_user_id",
+                "context_event_type",
+                "context_domain",
+                "context_service",
+                "context_entity_id",
+                "context_entity_id_name",
+                "context_name",
+                "context_message",
+                "context_state",
+                "context_source",
             ],
         ))
     }
@@ -584,7 +637,7 @@ impl ToolHandler for ListCalendarsTool {
             .client
             .request_json(Method::GET, "/api/calendars", &[], None)
             .await?;
-        let calendars = project_each(&raw, &["entity_id", "name"]);
+        let calendars = project(raw, &["entity_id", "name"]);
         Ok(json!({
             "count": calendars.as_array().map(|a| a.len()).unwrap_or(0),
             "calendars": calendars,
@@ -627,13 +680,14 @@ impl ToolHandler for GetCalendarEventsTool {
             .client
             .request_json(Method::GET, &path, &query, None)
             .await?;
-        let events = project_each(
-            &raw,
+        let events = project(
+            raw,
             &[
                 "summary",
                 "description",
                 "start",
                 "end",
+                "{start,end}.{date,dateTime}",
                 "location",
                 "uid",
                 "recurrence_id",
@@ -675,10 +729,18 @@ impl ToolHandler for RenderTemplateTool {
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let template = validate_template(require_str(&args, "template")?)?;
         let payload = json!({ "template": template });
-        let rendered = self
+        let mut rendered = self
             .client
             .request_text(Method::POST, "/api/template", Some(&payload))
             .await?;
+        // The text has no field names, so compare it with what is secret now.
+        let states = self
+            .client
+            .request_json(Method::GET, "/api/states", &[], None)
+            .await?;
+        for secret in secrets_in(&states) {
+            rendered = rendered.replace(secret, REDACTED);
+        }
         Ok(json!({ "rendered": rendered }))
     }
 }
@@ -709,7 +771,13 @@ impl ToolHandler for CheckConfigTool {
             .client
             .request_json(Method::POST, "/api/config/core/check_config", &[], None)
             .await?;
-        Ok(project(&raw, &["result", "errors", "warnings"]))
+        let mut checked = project(raw, &["result", "errors", "warnings"]);
+        for name in ["errors", "warnings"] {
+            if let Some(text) = checked[name].as_str() {
+                checked[name] = json!(hide_secrets_in_text(text));
+            }
+        }
+        Ok(checked)
     }
 }
 

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
-use mcp_core::project::{drop_secret_keys, pick_fields, project, project_each, project_page};
+use mcp_core::project::{project, project_page};
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
 use mcp_core::validate::{validate_id, validate_no_control_chars};
 use reqwest::Method;
@@ -13,15 +13,9 @@ use super::{find_device, page_params, paged_site_schema, site_ref_param};
 use crate::client::UniFiClient;
 use crate::firewall::all_policies;
 
-const INFO_FIELDS: &[&str] = &[
-    "applicationVersion",
-    "name",
-    "hostname",
-    "version",
-    "build",
-    "updateAvailable",
-];
-const SITE_FIELDS: &[&str] = &["id", "name", "internalReference", "description"];
+// The lists of the Integration API follow its published answers, see `openapi/`.
+const INFO_FIELDS: &[&str] = &["applicationVersion"];
+const SITE_FIELDS: &[&str] = &["id", "name", "internalReference"];
 const DEVICE_FIELDS: &[&str] = &[
     "id",
     "name",
@@ -34,40 +28,42 @@ const DEVICE_FIELDS: &[&str] = &[
     "supported",
     "features",
     "interfaces",
-    "uplink",
-    "provisioned",
-    "lastSeen",
-    "uptime",
+    "adoptedAt",
+    "provisionedAt",
+    "configurationId",
+    "features.{accessPoint,switching}",
+    "features.switching.lags.{id,portIdxs}",
+    "features.switching.lags.metadata.{origin,source}",
+    "interfaces.ports.{idx,state,connector,speedMbps,maxSpeedMbps}",
+    "interfaces.ports.poe.{enabled,state,standard,type}",
+    "interfaces.radios.{frequencyGHz,channel,channelWidthMHz}",
+    "interfaces.radios.{wlanStandard,txPowerMode}",
+    "uplink.deviceId",
 ];
 const DEVICE_STATS_FIELDS: &[&str] = &[
     "cpuUtilizationPct",
     "memoryUtilizationPct",
     "uptimeSec",
-    "uplink",
     "loadAverage1Min",
     "loadAverage5Min",
     "loadAverage15Min",
     "lastHeartbeatAt",
-    "interfaces",
+    "nextHeartbeatAt",
+    "uplink.{txRateBps,rxRateBps}",
+    "interfaces.radios.{frequencyGHz,txRetriesPct}",
 ];
 const CLIENT_FIELDS: &[&str] = &[
     "id",
     "name",
-    "hostname",
     "macAddress",
     "ipAddress",
     "type",
-    "connected",
-    "wired",
-    "ssid",
-    "vlan",
     "uplinkDeviceId",
-    "lastSeen",
-    "signal",
-    "channel",
-    "radio",
-    "authorized",
-    "blocked",
+    "connectedAt",
+    "access.{type,authorized}",
+    "access.authorization.{authorizationMethod,authorizedAt,expiresAt,voucherId}",
+    "access.authorization.{dataUsageLimitMBytes,rxRateLimitKbps,txRateLimitKbps}",
+    "access.authorization.usage.{durationSec,bytes,rxBytes,txBytes}",
 ];
 const NETWORK_FIELDS: &[&str] = &[
     "id",
@@ -76,27 +72,24 @@ const NETWORK_FIELDS: &[&str] = &[
     "vlanId",
     "default",
     "management",
-    "origin",
-    "purpose",
     "zoneId",
-    "ipv4",
-    "ipv6",
-    "dhcp",
-    "dhcpGuarding",
+    "deviceId",
+    "metadata.{origin,source}",
 ];
 const WIFI_FIELDS: &[&str] = &[
     "id",
     "name",
     "enabled",
     "type",
-    "hideSsid",
-    "clientIsolation",
-    "band",
-    "security",
-    "network",
-    "broadcastingDeviceFilter",
+    "broadcastingFrequenciesGHz",
+    "broadcastingDeviceFilter.{type,deviceIds,deviceTagIds}",
+    "network.{type,networkId}",
+    "securityConfiguration.type",
+    "hotspotConfiguration.type",
+    "metadata.{origin,source}",
 ];
-const ZONE_FIELDS: &[&str] = &["id", "name", "networkIds", "metadata"];
+const ZONE_FIELDS: &[&str] = &["id", "name", "networkIds", "metadata.{origin,source}"];
+// A rule passes with all its parts. Without one of its limits it reads as a wider rule.
 const POLICY_FIELDS: &[&str] = &[
     "id",
     "index",
@@ -104,14 +97,11 @@ const POLICY_FIELDS: &[&str] = &[
     "description",
     "enabled",
     "loggingEnabled",
-    "action",
-    "source",
-    "destination",
-    "ipProtocolScope",
-    "protocol",
-    "schedule",
-    "metadata",
-    "origin",
+    "reportFlowEnabled",
+    "{action,source,destination,ipProtocolScope,schedule}.**",
+    "connectionStateFilter",
+    "ipsecFilter",
+    "metadata.{origin,source}",
 ];
 const ACL_FIELDS: &[&str] = &[
     "id",
@@ -120,39 +110,37 @@ const ACL_FIELDS: &[&str] = &[
     "type",
     "action",
     "index",
-    "source",
-    "destination",
-    "protocol",
-    "metadata",
+    "description",
+    "{sourceFilter,destinationFilter,enforcingDeviceFilter}.**",
+    "networkIdFilter",
+    "protocolFilter",
+    "metadata.{origin,source}",
 ];
 const DNS_FIELDS: &[&str] = &[
     "id",
-    "name",
     "enabled",
     "type",
     "domain",
     "ipv4Address",
     "ipv6Address",
     "ttlSeconds",
-    "metadata",
+    "ipAddress",
+    "targetDomain",
+    "mailServerDomain",
+    "serverDomain",
+    "service",
+    "protocol",
+    "port",
+    "priority",
+    "weight",
+    "text",
+    "metadata.{origin,source}",
 ];
-const TRAFFIC_LIST_FIELDS: &[&str] = &["id", "name", "type", "items", "metadata"];
-const WAN_FIELDS: &[&str] = &[
-    "id",
-    "name",
-    "enabled",
-    "ipv4",
-    "ipv6",
-    "dns",
-    "wanStatus",
-    "isp",
-];
-const VPN_SERVER_FIELDS: &[&str] = &[
-    "id", "name", "enabled", "type", "subnet", "port", "protocol",
-];
-const VPN_TUNNEL_FIELDS: &[&str] = &[
-    "id", "name", "enabled", "type", "remoteIp", "localIp", "status",
-];
+const TRAFFIC_LIST_FIELDS: &[&str] = &["id", "name", "type", "items.{type,value,start,stop}"];
+const WAN_FIELDS: &[&str] = &["id", "name"];
+const VPN_SERVER_FIELDS: &[&str] = &["id", "name", "enabled", "type", "metadata.{origin,source}"];
+const VPN_TUNNEL_FIELDS: &[&str] = &["id", "name", "type", "metadata.{origin,source}"];
+// The older API has no published format.
 const PORT_FIELDS: &[&str] = &[
     "port_idx",
     "name",
@@ -174,6 +162,13 @@ const PORT_FIELDS: &[&str] = &[
     "native_networkconf_id",
     "tagged_vlan_mgmt",
     "forward",
+    "excluded_networkconf_ids",
+    "network_name",
+    "op_mode",
+    "isolation",
+    "port_security_enabled",
+    "port_security_mac_address",
+    "last_connection.{mac,ip,connected,last_seen}",
 ];
 const PORT_OVERRIDE_FIELDS: &[&str] = &[
     "port_idx",
@@ -183,6 +178,16 @@ const PORT_OVERRIDE_FIELDS: &[&str] = &[
     "forward",
     "native_networkconf_id",
     "tagged_networkconf_ids",
+    "tagged_vlan_mgmt",
+    "excluded_networkconf_ids",
+    "op_mode",
+    "mirror_port_idx",
+    "isolation",
+    "autoneg",
+    "speed",
+    "full_duplex",
+    "port_security_enabled",
+    "port_security_mac_address",
 ];
 const PORT_PROFILE_FIELDS: &[&str] = &[
     "_id",
@@ -195,6 +200,15 @@ const PORT_PROFILE_FIELDS: &[&str] = &[
     "stormctrl_bcast_enabled",
     "stormctrl_mcast_enabled",
     "stormctrl_ucast_enabled",
+    "tagged_vlan_mgmt",
+    "excluded_networkconf_ids",
+    "op_mode",
+    "autoneg",
+    "speed",
+    "full_duplex",
+    "dot1x_ctrl",
+    "port_security_enabled",
+    "port_security_mac_address",
 ];
 const NETWORKCONF_FIELDS: &[&str] = &[
     "_id",
@@ -207,6 +221,11 @@ const NETWORKCONF_FIELDS: &[&str] = &[
     "dhcpd_enabled",
     "networkgroup",
     "is_nat",
+    "vpn_type",
+    "domain_name",
+    "firewall_zone_id",
+    "internet_access_enabled",
+    "network_isolation_enabled",
 ];
 const KNOWN_CLIENT_FIELDS: &[&str] = &[
     "_id",
@@ -220,6 +239,14 @@ const KNOWN_CLIENT_FIELDS: &[&str] = &[
     "noted",
     "last_seen",
     "oui",
+    "note",
+    "blocked",
+    "is_wired",
+    "is_guest",
+    "virtual_network_override_enabled",
+    "virtual_network_override_id",
+    "local_dns_record_enabled",
+    "last_ip",
 ];
 const HOST_FIELDS: &[&str] = &[
     "id",
@@ -231,63 +258,15 @@ const HOST_FIELDS: &[&str] = &[
     "registrationTime",
     "lastConnectionStateChange",
     "latestBackupTime",
-    "userData",
-    "reportedState",
+    "reportedState.{hostname,name,state,version,ip}",
 ];
-const ISP_FIELDS: &[&str] = &["metricType", "period", "data", "hostId", "siteId", "wan"];
-
-fn project_wifi(value: &Value) -> Value {
-    let mut item = project(value, WIFI_FIELDS);
-    if let Some(obj) = item.as_object_mut() {
-        if let Some(sec) = value
-            .get("securityConfiguration")
-            .or_else(|| value.get("security"))
-        {
-            obj.insert(
-                "security".to_string(),
-                project(
-                    sec,
-                    &[
-                        "type",
-                        "securityType",
-                        "wpaMode",
-                        "pmfMode",
-                        "fastRoamingEnabled",
-                    ],
-                ),
-            );
-        }
-    }
-    drop_secret_keys(&item)
-}
-
-fn project_wifi_page(value: &Value) -> Value {
-    if let Some(data) = value.get("data").and_then(|d| d.as_array()) {
-        let mut envelope = pick_fields(
-            value,
-            &[
-                "offset",
-                "limit",
-                "count",
-                "totalCount",
-                "total",
-                "page",
-                "pageSize",
-            ],
-        );
-        if let Some(obj) = envelope.as_object_mut() {
-            obj.insert(
-                "data".to_string(),
-                Value::Array(data.iter().map(project_wifi).collect()),
-            );
-        }
-        return drop_secret_keys(&envelope);
-    }
-    if let Some(arr) = value.as_array() {
-        return Value::Array(arr.iter().map(project_wifi).collect());
-    }
-    project_wifi(value)
-}
+const ISP_FIELDS: &[&str] = &[
+    "metricType",
+    "hostId",
+    "siteId",
+    "periods.{metricTime,version}",
+    "periods.data.wan.*",
+];
 
 pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
     // 1. list_consoles
@@ -302,10 +281,10 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             Box::pin(async move {
                 if c.has_cloud() {
                     let payload = c.cloud_get("/hosts", None).await?;
-                    return Ok(project_page(&payload, HOST_FIELDS));
+                    return Ok(project_page(payload, HOST_FIELDS));
                 }
                 let info = c.integration_get("/info", None).await?;
-                Ok(json!({ "mode": "local", "info": project(&info, INFO_FIELDS) }))
+                Ok(json!({ "mode": "local", "info": project(info, INFO_FIELDS) }))
             })
         },
     );
@@ -327,7 +306,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let site_list = sites.get("data").cloned().unwrap_or(sites);
                 Ok(json!({
                     "applicationVersion": info.get("applicationVersion"),
-                    "sites": project_each(&site_list, SITE_FIELDS)
+                    "sites": project(site_list, SITE_FIELDS)
                 }))
             })
         },
@@ -348,7 +327,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let raw = c
                     .integration_get(&format!("/sites/{}/devices", encode(&sid)), Some(&params))
                     .await?;
-                Ok(project_page(&raw, DEVICE_FIELDS))
+                Ok(project_page(raw, DEVICE_FIELDS))
             })
         },
     );
@@ -379,7 +358,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         None,
                     )
                     .await?;
-                Ok(project_page(&raw, DEVICE_FIELDS))
+                Ok(project_page(raw, DEVICE_FIELDS))
             })
         },
     );
@@ -414,7 +393,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         None,
                     )
                     .await?;
-                Ok(project_page(&raw, DEVICE_STATS_FIELDS))
+                Ok(project_page(raw, DEVICE_STATS_FIELDS))
             })
         },
     );
@@ -434,7 +413,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let raw = c
                     .integration_get(&format!("/sites/{}/clients", encode(&sid)), Some(&params))
                     .await?;
-                Ok(project_page(&raw, CLIENT_FIELDS))
+                Ok(project_page(raw, CLIENT_FIELDS))
             })
         },
     );
@@ -465,7 +444,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         None,
                     )
                     .await?;
-                Ok(project_page(&raw, CLIENT_FIELDS))
+                Ok(project_page(raw, CLIENT_FIELDS))
             })
         },
     );
@@ -485,7 +464,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let raw = c
                     .integration_get(&format!("/sites/{}/networks", encode(&sid)), Some(&params))
                     .await?;
-                Ok(project_page(&raw, NETWORK_FIELDS))
+                Ok(project_page(raw, NETWORK_FIELDS))
             })
         },
     );
@@ -508,7 +487,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         Some(&params),
                     )
                     .await?;
-                Ok(project_wifi_page(&raw))
+                Ok(project_page(raw, WIFI_FIELDS))
             })
         },
     );
@@ -531,7 +510,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         Some(&params),
                     )
                     .await?;
-                Ok(project_page(&raw, ZONE_FIELDS))
+                Ok(project_page(raw, ZONE_FIELDS))
             })
         },
     );
@@ -564,7 +543,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                             Some(&params),
                         )
                         .await?;
-                    return Ok(project_page(&raw, POLICY_FIELDS));
+                    return Ok(project_page(raw, POLICY_FIELDS));
                 }
                 // Filter first, then cut the page. Otherwise a policy on a later page looks missing.
                 let own = |p: &Value| p["metadata"]["origin"] == "USER_DEFINED";
@@ -577,7 +556,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     .iter()
                     .skip(offset)
                     .take(limit)
-                    .map(|p| project(p, POLICY_FIELDS))
+                    .map(|p| project(p.clone(), POLICY_FIELDS))
                     .collect();
                 Ok(json!({
                     "offset": offset,
@@ -616,7 +595,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         None,
                     )
                     .await?;
-                Ok(project_page(&raw, POLICY_FIELDS))
+                Ok(project_page(raw, POLICY_FIELDS))
             })
         },
     );
@@ -636,7 +615,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let raw = c
                     .integration_get(&format!("/sites/{}/acl-rules", encode(&sid)), Some(&params))
                     .await?;
-                Ok(project_page(&raw, ACL_FIELDS))
+                Ok(project_page(raw, ACL_FIELDS))
             })
         },
     );
@@ -659,7 +638,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         Some(&params),
                     )
                     .await?;
-                Ok(project_page(&raw, DNS_FIELDS))
+                Ok(project_page(raw, DNS_FIELDS))
             })
         },
     );
@@ -682,7 +661,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         Some(&params),
                     )
                     .await?;
-                Ok(project_page(&raw, TRAFFIC_LIST_FIELDS))
+                Ok(project_page(raw, TRAFFIC_LIST_FIELDS))
             })
         },
     );
@@ -714,9 +693,9 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     c.integration_get(&p_tun, None)
                 )?;
                 Ok(json!({
-                    "wans": project_page(&wans, WAN_FIELDS),
-                    "vpnServers": project_page(&servers, VPN_SERVER_FIELDS),
-                    "siteToSiteTunnels": project_page(&tunnels, VPN_TUNNEL_FIELDS)
+                    "wans": project_page(wans, WAN_FIELDS),
+                    "vpnServers": project_page(servers, VPN_SERVER_FIELDS),
+                    "siteToSiteTunnels": project_page(tunnels, VPN_TUNNEL_FIELDS)
                 }))
             })
         },
@@ -771,7 +750,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     Some(params.as_slice())
                 };
                 let raw = c.cloud_get(&format!("/ea/isp-metrics/{mt}"), q).await?;
-                Ok(project_page(&raw, ISP_FIELDS))
+                Ok(project_page(raw, ISP_FIELDS))
             })
         },
     );
@@ -821,8 +800,8 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     "device": dev.get("name"),
                     "mac": dev.get("mac"),
                     "model": dev.get("model"),
-                    "port_table": project_each(&ports, PORT_FIELDS),
-                    "port_overrides": project_each(&overrides, PORT_OVERRIDE_FIELDS)
+                    "port_table": project(ports, PORT_FIELDS),
+                    "port_overrides": project(overrides, PORT_OVERRIDE_FIELDS)
                 }))
             })
         },
@@ -852,8 +831,8 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let profile_list = profiles.get("data").cloned().unwrap_or(profiles);
                 let network_list = networks.get("data").cloned().unwrap_or(networks);
                 Ok(json!({
-                    "port_profiles": project_each(&profile_list, PORT_PROFILE_FIELDS),
-                    "networks": project_each(&network_list, NETWORKCONF_FIELDS)
+                    "port_profiles": project(profile_list, PORT_PROFILE_FIELDS),
+                    "networks": project(network_list, NETWORKCONF_FIELDS)
                 }))
             })
         },
@@ -893,11 +872,11 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let filtered: Vec<Value> = if fixed_only {
                     list.iter()
                         .filter(|u| u.get("use_fixedip").and_then(|b| b.as_bool()) == Some(true))
-                        .map(|u| project(u, KNOWN_CLIENT_FIELDS))
+                        .map(|u| project(u.clone(), KNOWN_CLIENT_FIELDS))
                         .collect()
                 } else {
                     list.iter()
-                        .map(|u| project(u, KNOWN_CLIENT_FIELDS))
+                        .map(|u| project(u.clone(), KNOWN_CLIENT_FIELDS))
                         .collect()
                 };
                 Ok(json!({ "count": filtered.len(), "clients": filtered }))

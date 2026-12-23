@@ -11,13 +11,14 @@ mod tests {
     use axum::body::Body;
     use axum::extract::{Path, Query, State};
     use axum::http::{header, HeaderMap, Request, StatusCode};
-    use axum::routing::{any, get, post};
+    use axum::routing::{get, post};
     use axum::{Json, Router};
     use http_body_util::BodyExt;
     use mcp_core::audit::AuditLogger;
     use mcp_core::error::McpError;
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::server::{build_router, ServerConfig};
+    use mcp_core::test_support::{assert_answers, MarkedUpstream, R5_SECRET_MARKER as MARKER};
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
@@ -89,7 +90,9 @@ mod tests {
                         Json(json!([
                             { "entity_id": "light.living_room", "state": "on" },
                             { "entity_id": "light.kitchen", "state": "off" },
-                            { "entity_id": "sensor.outdoor_temperature", "state": "12.5" }
+                            { "entity_id": "sensor.outdoor_temperature", "state": "12.5" },
+                            { "entity_id": "camera.door", "attributes": { "access_token": "example-camera-token" } },
+                            { "entity_id": "input_text.wifi", "state": "example-wifi-text", "attributes": { "mode": "password" } }
                         ])),
                     )
                 }),
@@ -484,6 +487,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tpl["rendered"], "rendered:{{ 1 + 1 }}");
+        let tpl = reg
+            .get("render_template")
+            .unwrap()
+            .call(json!({ "template": "12.5 example-camera-token example-wifi-text" }))
+            .await
+            .unwrap();
+        assert_eq!(tpl["rendered"], "rendered:12.5 [REDACTED] [REDACTED]");
 
         let chk = reg
             .get("check_config")
@@ -1096,81 +1106,90 @@ mod tests {
         }
     }
 
-    async fn spawn_secret_mock_ha() -> String {
-        let app = Router::new()
-            .route(
-                "/api/template",
-                post(|headers: HeaderMap| async move {
-                    if verify_bearer(&headers).is_err() {
-                        return (StatusCode::UNAUTHORIZED, "Unauthorized".to_string());
-                    }
-                    (StatusCode::OK, "2".to_string())
-                }),
-            )
-            .route(
-                "/api/error_log",
-                get(|headers: HeaderMap| async move {
-                    if verify_bearer(&headers).is_err() {
-                        return (StatusCode::UNAUTHORIZED, "Unauthorized".to_string());
-                    }
-                    (
-                        StatusCode::OK,
-                        "2026-12-21 10:00:00 WARNING (MainThread) [test] slow sensor".to_string(),
-                    )
-                }),
-            )
-            .fallback(any(|headers: HeaderMap, uri: axum::http::Uri| async move {
-            if verify_bearer(&headers).is_err() {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({ "message": "Unauthorized" })),
-                );
-            }
-            let path = uri.path();
-            let mut body = if path == "/api/states" {
-                json!([{ "entity_id": "light.living_room", "state": "on", "attributes": { "friendly_name": "Living" } }])
-            } else if path.starts_with("/api/states/") {
-                json!({ "entity_id": "light.living_room", "state": "on", "attributes": { "friendly_name": "Living" } })
-            } else if path == "/api/services" {
-                json!([{ "domain": "light", "services": { "turn_on": {} } }])
-            } else if path.starts_with("/api/history/") {
-                json!([[{ "entity_id": "light.living_room", "state": "on" }]])
-            } else if path.starts_with("/api/logbook") {
-                json!([{ "entity_id": "light.living_room", "state": "on", "message": "turned on" }])
-            } else if path == "/api/calendars" {
-                json!([{ "entity_id": "calendar.family", "name": "Family" }])
-            } else if path.starts_with("/api/calendars/") {
-                json!([{ "summary": "Maintenance", "start": "2026-12-21T00:00:00Z" }])
-            } else if path.contains("check_config") {
-                json!({ "result": "valid", "errors": null })
-            } else {
-                json!({ "location_name": "Example Home", "version": "2026.12.0", "time_zone": "UTC" })
-            };
-            mcp_core::test_support::inject_r5_secret_fields(&mut body);
-            (StatusCode::OK, Json(body))
-        }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+    fn marked_answer(path: &str) -> Value {
+        let picture = |kind: &str| format!("/api/{kind}_proxy/{kind}.door?token={MARKER}&cache=1");
+        let camera = json!({
+            "entity_id": "camera.door", "state": "idle", "last_changed": "2026-12-21T10:00:00Z",
+            "attributes": { "friendly_name": "Door", "entity_picture": picture("camera") },
+            "context": { "id": "01J", "user_id": null }
         });
-        format!("http://{addr}")
+        let player = json!({
+            "entity_id": "media_player.tv", "state": "playing",
+            "attributes": { "source_list": ["TV", "Radio"], "total_tokens": 1500, "entity_picture": picture("media_player") }
+        });
+        let password = json!({
+            "entity_id": "input_text.wifi", "state": MARKER, "attributes": { "mode": "password", "max": 64 }
+        });
+        match path.trim_start_matches("/api/") {
+            "config" => json!({
+                "location_name": "Example Home", "version": "2026.12.0", "unit_system": { "length": "km" }
+            }),
+            "states/camera.door" => camera,
+            "states/input_text.wifi" => password,
+            "history/period" => json!([[password, { "state": MARKER, "last_changed": "2026-12-21T11:00:00Z" }]]),
+            "logbook" => json!([
+                { "entity_id": "light.living_room", "state": "on", "context_name": "Evening lights",
+                  "context_entity_id": "automation.evening", "context_message": "triggered by sunset" },
+                { "entity_id": "input_text.wifi", "state": MARKER }
+            ]),
+            "calendars" => json!([{ "entity_id": "calendar.family", "name": "Family" }]),
+            "calendars/calendar.family" => json!([{
+                "summary": "Call", "start": { "dateTime": "2026-12-21T12:00:00Z" }, "end": { "date": "2026-12-22" },
+                "description": format!("https://meet.example.com/j/1?pwd={MARKER}")
+            }]),
+            "config/core/check_config" => json!({
+                "result": "invalid", "errors": format!("Invalid config, got {{'password': '{MARKER}'}}")
+            }),
+            "services" => json!([{ "domain": "lcn", "services": {
+                "send_keys": { "name": "Send keys", "fields": { "keys": { "required": true } } },
+                "set_pin": { "fields": { "pin": { "required": true } } }
+            } }]),
+            "template" => json!(format!("{{'access_token': '{MARKER}'}}")),
+            "error_log" => json!(format!(
+                "2026-12-21 10:00:00 ERROR (MainThread) [stream] rtsp://me:{MARKER}@192.0.2.30/live\n\
+                 2026-12-21 10:00:01 ERROR (MainThread) [mqtt] got {{'user': 'me', 'password': '{MARKER}'}}"
+            )),
+            _ => json!([camera, player, password]),
+        }
     }
 
     #[tokio::test]
-    async fn read_tools_keep_upstream_secrets_out_of_answers() {
-        let base = spawn_secret_mock_ha().await;
-        let (reg, _) = build_test_registry(base, MOCK_HA_TOKEN, AuditLogger::new(SERVICE_NAME));
-        mcp_core::test_support::assert_read_tools_hide_secret_marker(
+    async fn a_web_page_is_an_error() {
+        let upstream = MarkedUpstream::spawn(|_| json!("<!doctype html>"), &[]).await;
+        let audit = AuditLogger::new(SERVICE_NAME);
+        let (reg, _) = build_test_registry(upstream.base.clone(), MOCK_HA_TOKEN, audit);
+        let states = reg.get("list_states").unwrap().call(json!({})).await;
+        assert!(states.unwrap_err().to_string().contains("web page"));
+    }
+
+    #[tokio::test]
+    async fn tools_show_their_fields_and_no_secret() {
+        const FREE: &[&str] = &["attributes", "unit_system", "fields"];
+        let upstream = MarkedUpstream::spawn(marked_answer, FREE).await;
+        let (reg, _) = build_test_registry_with_lists(
+            upstream.base.clone(),
+            MOCK_HA_TOKEN,
+            AuditLogger::new(SERVICE_NAME),
+            Vec::new(),
+            vec!["script.movie".to_string(), "automation.dusk".to_string()],
+        );
+        let all = Some("");
+        assert_answers(
             &reg,
+            &upstream,
             &[
-                ("get_config", json!({})),
-                ("list_states", json!({})),
-                ("get_state", json!({ "entity_id": "light.living_room" })),
-                ("list_services", json!({})),
-                ("get_history", json!({ "entity_id": "light.living_room" })),
-                ("get_logbook", json!({})),
-                ("list_calendars", json!({})),
+                ("get_config", json!({}), all),
+                ("list_states", json!({}), all),
+                ("get_state", json!({ "entity_id": "camera.door" }), all),
+                ("get_state", json!({ "entity_id": "input_text.wifi" }), all),
+                ("list_services", json!({}), None),
+                (
+                    "get_history",
+                    json!({ "entity_id": "input_text.wifi" }),
+                    all,
+                ),
+                ("get_logbook", json!({}), all),
+                ("list_calendars", json!({}), all),
                 (
                     "get_calendar_events",
                     json!({
@@ -1178,12 +1197,37 @@ mod tests {
                         "start": "2026-12-21T00:00:00Z",
                         "end": "2026-12-22T00:00:00Z"
                     }),
+                    all,
                 ),
-                ("check_config", json!({})),
-                ("render_template", json!({ "template": "{{ 1 + 1 }}" })),
-                ("list_error_log_summary", json!({})),
+                ("check_config", json!({}), Some("/result")),
+                ("render_template", json!({ "template": "x" }), None),
+                ("list_error_log_summary", json!({}), None),
+                // These answer with the states that they changed.
+                (
+                    "call_service",
+                    json!({ "domain": "light", "service": "turn_on", "entity_id": "light.a" }),
+                    all,
+                ),
+                (
+                    "set_input_helper",
+                    json!({ "entity_id": "input_boolean.a", "value": true }),
+                    all,
+                ),
+                ("run_script", json!({ "entity_id": "script.movie" }), all),
+                (
+                    "trigger_automation",
+                    json!({ "entity_id": "automation.dusk" }),
+                    all,
+                ),
             ],
         )
         .await;
+
+        let services = reg.get("list_services").unwrap().call(json!({})).await;
+        let services = &services.unwrap()["services"][0]["services"];
+        assert_eq!(services[0]["service"], "send_keys");
+        assert_eq!(services[0]["fields"][0]["field"], "keys");
+        assert_eq!(services[1]["service"], "set_pin");
+        assert_eq!(services[1]["fields"][0]["required"], true);
     }
 }

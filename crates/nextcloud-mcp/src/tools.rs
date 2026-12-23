@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
-use mcp_core::project::{drop_secret_keys, project, project_each};
+use mcp_core::project::{project, project_named_list};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::{validate_no_control_chars, validate_positive_i64};
 use reqwest::Method;
@@ -12,90 +12,22 @@ use urlencoding::encode;
 
 use crate::client::{normalize_webdav_path, NextcloudClient};
 
-fn project_ocs(raw: &Value, data_fields: &[&str]) -> Value {
-    let mut out = json!({});
-    if let Some(ocs) = raw.get("ocs") {
-        let mut ocs_out = project(ocs, &["meta"]);
-        if let Some(data) = ocs.get("data") {
-            if let Some(obj) = ocs_out.as_object_mut() {
-                obj.insert("data".to_string(), project(data, data_fields));
-            }
-        }
-        out["ocs"] = drop_secret_keys(&ocs_out);
-    }
-    out
+fn project_ocs(raw: Value, data_fields: &[&str]) -> Value {
+    let meta = ["ocs.meta.{status,statuscode,message,totalitems,itemsperpage}"];
+    project_named_list(raw, "ocs.data", data_fields, &meta)
 }
 
-fn project_ocs_search(raw: &Value) -> Value {
-    let mut out = json!({});
-    if let Some(ocs) = raw.get("ocs") {
-        let mut ocs_out = project(ocs, &["meta"]);
-        if let Some(data) = ocs.get("data") {
-            let mut data_out = project(data, &["name", "isPaginated", "cursor"]);
-            if let Some(entries) = data.get("entries") {
-                if let Some(obj) = data_out.as_object_mut() {
-                    obj.insert(
-                        "entries".to_string(),
-                        project_each(
-                            entries,
-                            &[
-                                "title",
-                                "subline",
-                                "resourceUrl",
-                                "icon",
-                                "rounded",
-                                "attributes",
-                            ],
-                        ),
-                    );
-                }
-            }
-            if let Some(obj) = ocs_out.as_object_mut() {
-                obj.insert("data".to_string(), data_out);
-            }
+/// `protected` says whether a link has a password. A link has no receiver, so `share_with` is empty.
+fn describe_links(raw: &mut Value) {
+    let shares = raw.pointer_mut("/ocs/data").and_then(Value::as_array_mut);
+    for share in shares.into_iter().flatten() {
+        if share.get("password").is_some() {
+            share["protected"] = json!(share["password"].as_str().is_some_and(|p| !p.is_empty()));
         }
-        out["ocs"] = drop_secret_keys(&ocs_out);
-    }
-    out
-}
-
-fn project_ocs_shares(raw: &Value) -> Value {
-    let mut out = json!({});
-    if let Some(ocs) = raw.get("ocs") {
-        let mut ocs_out = project(ocs, &["meta"]);
-        if let Some(data) = ocs.get("data") {
-            if let Some(obj) = ocs_out.as_object_mut() {
-                obj.insert(
-                    "data".to_string(),
-                    project_each(
-                        data,
-                        &[
-                            "id",
-                            "share_type",
-                            "uid_owner",
-                            "displayname_owner",
-                            "permissions",
-                            "stime",
-                            "expiration",
-                            "uid_file_owner",
-                            "path",
-                            "item_type",
-                            "mimetype",
-                            "storage_id",
-                            "file_source",
-                            "file_target",
-                            "share_with",
-                            "share_with_displayname",
-                            "mail_send",
-                            "hide_download",
-                        ],
-                    ),
-                );
-            }
+        if share["share_type"] == 3 {
+            share["share_with"] = Value::Null;
         }
-        out["ocs"] = drop_secret_keys(&ocs_out);
     }
-    out
 }
 
 fn validate_date_ymd(raw: &str, field: &str) -> Result<String, McpError> {
@@ -133,7 +65,7 @@ impl ToolHandler for StatusTool {
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
         let raw = self.0.get_status().await?;
         Ok(project(
-            &raw,
+            raw,
             &[
                 "installed",
                 "maintenance",
@@ -174,8 +106,15 @@ impl ToolHandler for ServerInfoTool {
             )
             .await?;
         Ok(project_ocs(
-            &raw,
-            &["nextcloud", "server", "activeUsers", "php", "database"],
+            raw,
+            &[
+                "nextcloud.{system,storage,shares}.*",
+                "nextcloud.system.{apps,update}.*",
+                "nextcloud.system.apps.app_updates.*",
+                "server.webserver",
+                "server.{php,database}.*",
+                "activeUsers.*",
+            ],
         ))
     }
 }
@@ -204,23 +143,7 @@ impl ToolHandler for ListFilesTool {
         let raw_path = opt_str(&args, "path")?.unwrap_or("/");
         let path = normalize_webdav_path(raw_path)?;
         let entries = self.0.propfind(&path, 1).await?;
-        let projected = project_each(
-            &Value::Array(entries),
-            &[
-                "href",
-                "name",
-                "is_dir",
-                "content_length",
-                "content_type",
-                "last_modified",
-                "etag",
-            ],
-        );
-        Ok(json!({
-            "path": path,
-            "count": projected.as_array().map(|a| a.len()).unwrap_or(0),
-            "entries": projected
-        }))
+        Ok(json!({ "path": path, "count": entries.len(), "entries": entries }))
     }
 }
 
@@ -264,7 +187,16 @@ impl ToolHandler for SearchFilesTool {
                 None,
             )
             .await?;
-        Ok(project_ocs_search(&raw))
+        Ok(project_ocs(
+            raw,
+            &[
+                "name",
+                "isPaginated",
+                "cursor",
+                "entries.{title,subline,resourceUrl,icon,rounded}",
+                "entries.attributes.{fileId,path}",
+            ],
+        ))
     }
 }
 
@@ -294,21 +226,7 @@ impl ToolHandler for GetFileMetadataTool {
         let path = normalize_webdav_path(req_str(&args, "path")?)?;
         let entries = self.0.propfind(&path, 0).await?;
         let item = entries.into_iter().next().unwrap_or(Value::Null);
-        Ok(json!({
-            "path": path,
-            "metadata": project(
-                &item,
-                &[
-                    "href",
-                    "name",
-                    "is_dir",
-                    "content_length",
-                    "content_type",
-                    "last_modified",
-                    "etag",
-                ],
-            )
-        }))
+        Ok(json!({ "path": path, "metadata": item }))
     }
 }
 
@@ -344,7 +262,7 @@ impl ToolHandler for ListSharesTool {
         if opt_bool_or(&args, "subfiles", false)? {
             query.push(("subfiles".to_string(), "true".to_string()));
         }
-        let raw = self
+        let mut raw = self
             .0
             .ocs_request(
                 Method::GET,
@@ -353,7 +271,33 @@ impl ToolHandler for ListSharesTool {
                 None,
             )
             .await?;
-        Ok(project_ocs_shares(&raw))
+        describe_links(&mut raw);
+        Ok(project_ocs(
+            raw,
+            &[
+                "id",
+                "share_type",
+                "uid_owner",
+                "displayname_owner",
+                "permissions",
+                "stime",
+                "expiration",
+                "uid_file_owner",
+                "path",
+                "item_type",
+                "mimetype",
+                "storage_id",
+                "file_source",
+                "file_target",
+                "share_with",
+                "share_with_displayname",
+                "protected",
+                "note",
+                "label",
+                "mail_send",
+                "hide_download",
+            ],
+        ))
     }
 }
 
@@ -390,7 +334,7 @@ impl ToolHandler for ListAppsTool {
             .0
             .ocs_request(Method::GET, "/ocs/v1.php/cloud/apps", &query, None)
             .await?;
-        Ok(project_ocs(&raw, &["apps"]))
+        Ok(project_ocs(raw, &["apps"]))
     }
 }
 
@@ -443,7 +387,7 @@ impl ToolHandler for ListUsersTool {
             .0
             .ocs_request(Method::GET, "/ocs/v1.php/cloud/users", &query, None)
             .await?;
-        Ok(project_ocs(&raw, &["users"]))
+        Ok(project_ocs(raw, &["users"]))
     }
 }
 
@@ -480,13 +424,13 @@ impl ToolHandler for GetQuotaTool {
         let path = format!("/ocs/v1.php/cloud/users/{}", encode(&user));
         let raw = self.0.ocs_request(Method::GET, &path, &[], None).await?;
         Ok(project_ocs(
-            &raw,
+            raw,
             &[
                 "id",
                 "enabled",
                 "email",
                 "displayname",
-                "quota",
+                "quota.{free,used,total,relative,quota}",
                 "groups",
                 "language",
                 "locale",

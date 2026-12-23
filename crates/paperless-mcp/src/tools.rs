@@ -142,7 +142,7 @@ impl ToolHandler for SearchDocumentsTool {
             .request(Method::GET, "/api/documents/", &query, None)
             .await?;
         Ok(project_results_page(
-            &raw,
+            raw,
             &[
                 "id",
                 "title",
@@ -158,7 +158,11 @@ impl ToolHandler for SearchDocumentsTool {
                 "original_file_name",
                 "archived_file_name",
                 "page_count",
+                "mime_type",
                 "owner",
+                "notes.{note,created}",
+                "custom_fields.{field,value}",
+                "__search_hit__.{score,rank,highlights,note_highlights}",
             ],
         ))
     }
@@ -191,7 +195,7 @@ impl ToolHandler for GetDocumentTool {
         let path = format!("/api/documents/{id}/");
         let raw = self.0.request(Method::GET, &path, &[], None).await?;
         Ok(project(
-            &raw,
+            raw,
             &[
                 "id",
                 "title",
@@ -208,9 +212,11 @@ impl ToolHandler for GetDocumentTool {
                 "original_file_name",
                 "archived_file_name",
                 "page_count",
+                "mime_type",
                 "owner",
-                "notes",
-                "custom_fields",
+                "notes.{id,note,created}",
+                "notes.user.{id,username}",
+                "custom_fields.{field,value}",
             ],
         ))
     }
@@ -252,7 +258,7 @@ macro_rules! paperless_list_tool {
                     ("page_size".to_string(), page_size.to_string()),
                 ];
                 let raw = self.0.request(Method::GET, $endpoint, &query, None).await?;
-                Ok(project_results_page(&raw, $fields))
+                Ok(project_results_page(raw, $fields))
             }
         }
     };
@@ -276,6 +282,8 @@ paperless_list_tool!(
         "is_inbox_tag",
         "document_count",
         "owner",
+        "parent",
+        "children.**",
     ]
 );
 paperless_list_tool!(
@@ -291,6 +299,7 @@ paperless_list_tool!(
         "matching_algorithm",
         "is_insensitive",
         "document_count",
+        "last_correspondence",
         "owner",
     ]
 );
@@ -339,7 +348,7 @@ paperless_list_tool!(
         "show_in_sidebar",
         "sort_field",
         "sort_reverse",
-        "filter_rules",
+        "filter_rules.{rule_type,value}",
         "page_size",
         "display_mode",
         "display_fields",
@@ -368,12 +377,13 @@ impl ToolHandler for GetStatisticsTool {
             .request(Method::GET, "/api/statistics/", &[], None)
             .await?;
         Ok(project(
-            &raw,
+            raw,
             &[
                 "documents_total",
                 "documents_inbox",
                 "inbox_tag",
-                "document_count",
+                "inbox_tags",
+                "document_file_type_counts.{mime_type,mime_type_count}",
                 "correspondent_count",
                 "tag_count",
                 "document_type_count",

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use mcp_core::args::opt_i64;
 use mcp_core::error::McpError;
-use mcp_core::project::{project, project_each, project_named_list};
+use mcp_core::project::{project, project_named_list};
 use mcp_core::protocol::ToolRegistry;
 use mcp_core::validate::validate_positive_i64;
 use serde_json::json;
@@ -13,21 +13,13 @@ use super::{
 };
 use crate::client::HetznerClient;
 
-const META_FIELDS: &[&str] = &["meta"];
+const META_FIELDS: &[&str] =
+    &["meta.pagination.{page,per_page,previous_page,next_page,last_page,total_entries}"];
 const SERVER_FIELDS: &[&str] = &[
     "id",
     "name",
     "status",
     "created",
-    "public_net",
-    "private_net",
-    "server_type",
-    "datacenter",
-    "location",
-    "image",
-    "iso",
-    "protection",
-    "labels",
     "volumes",
     "load_balancers",
     "locked",
@@ -36,51 +28,65 @@ const SERVER_FIELDS: &[&str] = &[
     "ingoing_traffic",
     "included_traffic",
     "primary_disk_size",
-    "placement_group",
+    "rescue_enabled",
+    "public_net.floating_ips",
+    "public_net.{ipv4,ipv6}.{id,ip,blocked,dns_ptr}",
+    "public_net.ipv6.dns_ptr.{ip,dns_ptr}",
+    "public_net.firewalls.{id,status}",
+    "private_net.{network,ip,alias_ips,mac_address}",
+    "server_type.{id,name,description,cores,memory,disk,architecture}",
+    "datacenter.{id,name,description}",
+    "location.{id,name,description,city,country,network_zone}",
+    "image.{id,name,type,description,os_flavor,os_version}",
+    "iso.{id,name,description}",
+    "placement_group.{id,name,type}",
+    "protection.{delete,rebuild}",
+    "labels.*",
 ];
-const FIREWALL_FIELDS: &[&str] = &["id", "name", "labels", "rules", "applied_to", "created"];
+const FIREWALL_FIELDS: &[&str] = &["id", "name", "created", "{rules,applied_to}.**", "labels.*"];
 const NETWORK_FIELDS: &[&str] = &[
     "id",
     "name",
     "ip_range",
-    "subnets",
-    "routes",
     "servers",
-    "protection",
-    "labels",
     "created",
     "expose_routes_to_vswitch",
     "load_balancers",
+    "subnets.{type,ip_range,network_zone,gateway,vswitch_id}",
+    "routes.{destination,gateway}",
+    "protection.delete",
+    "labels.*",
 ];
 const VOLUME_FIELDS: &[&str] = &[
     "id",
     "name",
     "status",
     "size",
-    "location",
     "server",
     "linux_device",
     "format",
-    "protection",
-    "labels",
     "created",
+    "location.{id,name,description,city,country,network_zone}",
+    "protection.delete",
+    "labels.*",
 ];
 const IP_FIELDS: &[&str] = &[
     "id",
     "name",
     "ip",
     "type",
-    "dns_ptr",
-    "home_location",
-    "location",
     "assignee_id",
     "assignee_type",
     "auto_delete",
     "blocked",
-    "protection",
-    "labels",
     "created",
-    "datacenter",
+    "description",
+    "server",
+    "dns_ptr.{ip,dns_ptr}",
+    "{location,home_location}.{id,name,description,city,country,network_zone}",
+    "datacenter.{id,name,description}",
+    "protection.delete",
+    "labels.*",
 ];
 const IMAGE_FIELDS: &[&str] = &[
     "id",
@@ -91,17 +97,18 @@ const IMAGE_FIELDS: &[&str] = &[
     "image_size",
     "disk_size",
     "created",
-    "created_from",
     "bound_to",
     "os_flavor",
     "os_version",
     "architecture",
     "rapid_deploy",
-    "protection",
-    "labels",
     "deprecated",
+    "deleted",
+    "created_from.{id,name}",
+    "protection.delete",
+    "labels.*",
 ];
-const SSH_FIELDS: &[&str] = &["id", "name", "fingerprint", "labels", "created"];
+const SSH_FIELDS: &[&str] = &["id", "name", "fingerprint", "created", "labels.*"];
 const ACTION_FIELDS: &[&str] = &[
     "id",
     "command",
@@ -109,8 +116,8 @@ const ACTION_FIELDS: &[&str] = &[
     "progress",
     "started",
     "finished",
-    "resources",
-    "error",
+    "resources.{id,type}",
+    "error.{code,message}",
 ];
 const LOCATION_FIELDS: &[&str] = &[
     "id",
@@ -122,17 +129,20 @@ const LOCATION_FIELDS: &[&str] = &[
     "longitude",
     "network_zone",
 ];
-const METRICS_FIELDS: &[&str] = &["start", "end", "step", "time_series"];
+const METRICS_FIELDS: &[&str] = &["start", "end", "step", "time_series.*.values"];
 const PRICING_FIELDS: &[&str] = &[
     "currency",
     "vat_rate",
-    "image",
-    "floating_ip",
-    "traffic",
-    "server_backup",
-    "volume",
-    "server_types",
-    "load_balancer_types",
+    "{server_types,load_balancer_types}.{id,name}",
+    "{primary_ips,floating_ips}.type",
+    "{server_types,load_balancer_types,primary_ips,floating_ips}.prices.{location,included_traffic}",
+    "{server_types,load_balancer_types}.prices.price_per_tb_traffic.{net,gross}",
+    "{server_types,load_balancer_types}.prices.{price_hourly,price_monthly}.{net,gross}",
+    "{primary_ips,floating_ips}.prices.{price_hourly,price_monthly}.{net,gross}",
+    "{volume,image}.price_per_gb_month.{net,gross}",
+    "floating_ip.price_monthly.{net,gross}",
+    "traffic.price_per_tb.{net,gross}",
+    "server_backup.percentage",
 ];
 
 pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
@@ -164,7 +174,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 push_opt(&mut params, "status", opt_filter(&args, "status", 64)?);
                 let raw = c.get("/servers", Some(&params)).await?;
                 Ok(project_named_list(
-                    &raw,
+                    raw,
                     "servers",
                     SERVER_FIELDS,
                     META_FIELDS,
@@ -189,7 +199,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 let sid = req_positive_id(&args, "server_id")?;
                 let raw = c.get(&format!("/servers/{sid}"), None).await?;
                 let server = raw.get("server").cloned().unwrap_or(raw);
-                Ok(json!({ "server": project(&server, SERVER_FIELDS) }))
+                Ok(json!({ "server": project(server, SERVER_FIELDS) }))
             })
         },
     );
@@ -232,7 +242,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     .get(&format!("/servers/{sid}/metrics"), Some(&params))
                     .await?;
                 let metrics = raw.get("metrics").cloned().unwrap_or(raw);
-                Ok(json!({ "metrics": project(&metrics, METRICS_FIELDS) }))
+                Ok(json!({ "metrics": project(metrics, METRICS_FIELDS) }))
             })
         },
     );
@@ -263,7 +273,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 );
                 let raw = c.get("/firewalls", Some(&params)).await?;
                 Ok(project_named_list(
-                    &raw,
+                    raw,
                     "firewalls",
                     FIREWALL_FIELDS,
                     META_FIELDS,
@@ -288,7 +298,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 let fid = req_positive_id(&args, "firewall_id")?;
                 let raw = c.get(&format!("/firewalls/{fid}"), None).await?;
                 let fw = raw.get("firewall").cloned().unwrap_or(raw);
-                Ok(json!({ "firewall": project(&fw, FIREWALL_FIELDS) }))
+                Ok(json!({ "firewall": project(fw, FIREWALL_FIELDS) }))
             })
         },
     );
@@ -319,7 +329,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 );
                 let raw = c.get("/networks", Some(&params)).await?;
                 Ok(project_named_list(
-                    &raw,
+                    raw,
                     "networks",
                     NETWORK_FIELDS,
                     META_FIELDS,
@@ -356,7 +366,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 push_opt(&mut params, "status", opt_filter(&args, "status", 64)?);
                 let raw = c.get("/volumes", Some(&params)).await?;
                 Ok(project_named_list(
-                    &raw,
+                    raw,
                     "volumes",
                     VOLUME_FIELDS,
                     META_FIELDS,
@@ -391,7 +401,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 );
                 let raw = c.get("/floating_ips", Some(&params)).await?;
                 Ok(project_named_list(
-                    &raw,
+                    raw,
                     "floating_ips",
                     IP_FIELDS,
                     META_FIELDS,
@@ -428,7 +438,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 push_opt(&mut params, "ip", opt_filter(&args, "ip", 64)?);
                 let raw = c.get("/primary_ips", Some(&params)).await?;
                 Ok(project_named_list(
-                    &raw,
+                    raw,
                     "primary_ips",
                     IP_FIELDS,
                     META_FIELDS,
@@ -473,12 +483,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 );
                 push_opt(&mut params, "status", opt_filter(&args, "status", 64)?);
                 let raw = c.get("/images", Some(&params)).await?;
-                Ok(project_named_list(
-                    &raw,
-                    "images",
-                    IMAGE_FIELDS,
-                    META_FIELDS,
-                ))
+                Ok(project_named_list(raw, "images", IMAGE_FIELDS, META_FIELDS))
             })
         },
     );
@@ -514,17 +519,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     opt_filter(&args, "label_selector", 256)?,
                 );
                 let raw = c.get("/ssh_keys", Some(&params)).await?;
-                // The collection name contains "key", which the core safety net drops.
-                let list = raw.get("ssh_keys").cloned().unwrap_or_else(|| json!([]));
-                let items = project_each(&list, SSH_FIELDS);
-                let mut out = json!({
-                    "count": items.as_array().map(|a| a.len()).unwrap_or(0),
-                    "items": items
-                });
-                if let Some(meta) = raw.get("meta") {
-                    out["meta"] = mcp_core::project::drop_secret_keys(meta);
-                }
-                Ok(out)
+                Ok(project_named_list(raw, "ssh_keys", SSH_FIELDS, META_FIELDS))
             })
         },
     );
@@ -565,7 +560,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 params.push(("sort".to_string(), sort));
                 let raw = c.get("/actions", Some(&params)).await?;
                 Ok(project_named_list(
-                    &raw,
+                    raw,
                     "actions",
                     ACTION_FIELDS,
                     META_FIELDS,
@@ -594,7 +589,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 push_opt(&mut params, "name", opt_filter(&args, "name", 128)?);
                 let raw = c.get("/locations", Some(&params)).await?;
                 Ok(project_named_list(
-                    &raw,
+                    raw,
                     "locations",
                     LOCATION_FIELDS,
                     META_FIELDS,
@@ -614,7 +609,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
             Box::pin(async move {
                 let raw = c.get("/pricing", None).await?;
                 let pricing = raw.get("pricing").cloned().unwrap_or(raw);
-                Ok(json!({ "pricing": project(&pricing, PRICING_FIELDS) }))
+                Ok(json!({ "pricing": project(pricing, PRICING_FIELDS) }))
             })
         },
     );
