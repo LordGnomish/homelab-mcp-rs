@@ -1034,7 +1034,7 @@ mod tests {
             .to_string();
         assert!(
             !text.contains("R5SECRETMARKER9f3a"),
-            "secret marker leaked: {text}"
+            "secret marker leaked from the tool answer"
         );
         assert!(text.contains("edge-01"));
         assert!(text.contains("safe"));

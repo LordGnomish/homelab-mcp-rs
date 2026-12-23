@@ -148,7 +148,10 @@ mod tests {
         });
         let out = drop_secret_keys(&input);
         let text = out.to_string();
-        assert!(!text.contains(MARKER), "{text}");
+        assert!(
+            !text.contains(MARKER),
+            "drop_secret_keys left a secret marker in the answer"
+        );
         assert_eq!(out["name"], "edge-01");
         assert_eq!(out["nested"]["safe"], "visible");
         assert_eq!(out["nested"]["items"][0]["id"], 1);

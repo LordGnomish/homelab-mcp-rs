@@ -56,14 +56,14 @@ pub async fn assert_read_tools_hide_secret_marker(reg: &ToolRegistry, calls: &[(
                 let text = answer.to_string();
                 assert!(
                     !text.contains(R5_SECRET_MARKER),
-                    "{name} leaked the secret marker: {text}"
+                    "{name} leaked the secret marker"
                 );
             }
             Err(err) => {
                 let text = err.to_string();
                 assert!(
                     !text.contains(R5_SECRET_MARKER),
-                    "{name} error leaked the secret marker: {text}"
+                    "{name} error leaked the secret marker"
                 );
                 panic!("{name} failed against the secret-bearing fake upstream: {err}");
             }
