@@ -1121,4 +1121,11 @@ mod tests {
         }
         let _ = std::fs::remove_file(&audit_path);
     }
+
+    #[tokio::test]
+    async fn all_tools_reject_unknown_field_with_zero_upstream_calls() {
+        let (base, _port, hits) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
+        let (reg, _client) = build_test_registry(base, None, AuditLogger::new(SERVICE_NAME));
+        mcp_core::test_support::assert_all_tools_enforce_schema(SERVICE_NAME, &reg, &hits).await;
+    }
 }

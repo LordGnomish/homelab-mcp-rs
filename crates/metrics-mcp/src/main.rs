@@ -164,4 +164,17 @@ monitor_cert_is_valid{monitor_name="web-edge",monitor_type="http",monitor_url="h
             .await
             .is_err());
     }
+
+    #[tokio::test]
+    async fn all_tools_reject_unknown_field_with_zero_upstream_calls() {
+        let (base, _port, hits) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
+        let client = Arc::new(MetricsClient::new_for_test(
+            Some(base.clone()),
+            Some(format!("{base}/metrics")),
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        mcp_core::test_support::assert_all_tools_enforce_schema(crate::SERVICE_NAME, &reg, &hits)
+            .await;
+    }
 }

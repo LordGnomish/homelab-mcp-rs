@@ -849,4 +849,16 @@ mod tests {
 
         let _ = std::fs::remove_file(&audit_path);
     }
+
+    #[tokio::test]
+    async fn all_tools_reject_unknown_field_with_zero_upstream_calls() {
+        let (_base, port, hits) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
+        let cfg = make_test_config(port, Some([0x11; 32]), None, false);
+        let client =
+            Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        mcp_core::test_support::assert_all_tools_enforce_schema(crate::SERVICE_NAME, &reg, &hits)
+            .await;
+    }
 }
