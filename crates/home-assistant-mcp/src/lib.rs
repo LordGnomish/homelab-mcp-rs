@@ -592,7 +592,7 @@ mod tests {
 
         let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
         let audit_lines: Vec<&str> = audit_contents.lines().collect();
-        assert_eq!(audit_lines.len(), 7);
+        assert_eq!(audit_lines.len(), 13);
         let refused = audit_lines
             .iter()
             .filter(|line| serde_json::from_str::<Value>(line).unwrap()["outcome"] == "refused")
@@ -601,8 +601,13 @@ mod tests {
             .iter()
             .filter(|line| serde_json::from_str::<Value>(line).unwrap()["outcome"] == "ok")
             .count();
+        let intents = audit_lines
+            .iter()
+            .filter(|line| serde_json::from_str::<Value>(line).unwrap()["phase"] == "intent")
+            .count();
         assert_eq!(refused, 1);
         assert_eq!(ok, 6);
+        assert_eq!(intents, 6);
         for line in audit_lines {
             let parsed: Value = serde_json::from_str(line).unwrap();
             assert_eq!(parsed["service"], SERVICE_NAME);

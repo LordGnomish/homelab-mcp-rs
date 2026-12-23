@@ -4,7 +4,7 @@ use mcp_core::args::{req_bool, req_str};
 use mcp_core::error::McpError;
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
 use mcp_core::validate::validate_no_control_chars;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::{re_server_type, req_positive_u64, ALLOWED_POWER_ACTIONS};
 use crate::client::HetznerClient;
@@ -38,15 +38,26 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
 
                 let target = format!("server:{sid}");
                 let path = format!("/servers/{sid}/actions/{action}");
+                let intent = json!({
+                    "object": target,
+                    "server_id": sid,
+                    "old": Value::Null,
+                    "new": { "action": action },
+                    "action": action,
+                });
+                let ticket = c
+                    .audit()
+                    .intent("power_action_server", &target, &action, &intent)?;
                 match c.post_json(&path, None).await {
                     Ok(resp) => {
-                        c.audit().log(
-                            "power_action_server",
-                            &target,
-                            &action,
+                        c.audit().result(
+                            &ticket,
                             "ok",
                             &json!({
+                                "object": target,
                                 "server_id": sid,
+                                "old": Value::Null,
+                                "new": { "action": action },
                                 "action": action,
                                 "action_id": resp.pointer("/action/id"),
                                 "action_status": resp.pointer("/action/status"),
@@ -55,13 +66,14 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                         Ok(resp)
                     }
                     Err(err) => {
-                        c.audit().log(
-                            "power_action_server",
-                            &target,
-                            &action,
+                        c.audit().result(
+                            &ticket,
                             "error",
                             &json!({
+                                "object": target,
                                 "server_id": sid,
+                                "old": Value::Null,
+                                "new": { "action": action },
                                 "action": action,
                                 "error": err.to_string(),
                             }),
@@ -149,16 +161,25 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     )));
                 }
 
+                let intent = json!({
+                    "object": target,
+                    "server_id": sid,
+                    "server_name": real_name,
+                    "old": { "id": sid, "name": real_name },
+                    "new": Value::Null,
+                });
+                let ticket = c.audit().intent("delete_server", &target, "delete_server", &intent)?;
                 match c.delete(&format!("/servers/{sid}")).await {
                     Ok(resp) => {
-                        c.audit().log(
-                            "delete_server",
-                            &target,
-                            "delete_server",
+                        c.audit().result(
+                            &ticket,
                             "ok",
                             &json!({
+                                "object": target,
                                 "server_id": sid,
                                 "server_name": real_name,
+                                "old": { "id": sid, "name": real_name },
+                                "new": Value::Null,
                                 "action_id": resp.pointer("/action/id"),
                                 "action_status": resp.pointer("/action/status"),
                             }),
@@ -166,14 +187,15 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                         Ok(resp)
                     }
                     Err(err) => {
-                        c.audit().log(
-                            "delete_server",
-                            &target,
-                            "delete_server",
+                        c.audit().result(
+                            &ticket,
                             "error",
                             &json!({
+                                "object": target,
                                 "server_id": sid,
                                 "server_name": real_name,
+                                "old": { "id": sid, "name": real_name },
+                                "new": Value::Null,
                                 "error": err.to_string(),
                             }),
                         );
@@ -259,19 +281,36 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     "server_type": server_type,
                     "upgrade_disk": upgrade_disk,
                 });
+                let old_type = server_resp.pointer("/server/server_type/name").cloned().unwrap_or(Value::Null);
+                let intent = json!({
+                    "object": target,
+                    "server_id": sid,
+                    "server_name": real_name,
+                    "old": { "server_type": old_type },
+                    "new": { "server_type": server_type, "upgrade_disk": upgrade_disk },
+                    "server_type": server_type,
+                    "upgrade_disk": upgrade_disk,
+                });
+                let ticket = c.audit().intent(
+                    "change_server_type",
+                    &target,
+                    "change_server_type",
+                    &intent,
+                )?;
                 match c
                     .post_json(&format!("/servers/{sid}/actions/change_type"), Some(&body))
                     .await
                 {
                     Ok(resp) => {
-                        c.audit().log(
-                            "change_server_type",
-                            &target,
-                            "change_server_type",
+                        c.audit().result(
+                            &ticket,
                             "ok",
                             &json!({
+                                "object": target,
                                 "server_id": sid,
                                 "server_name": real_name,
+                                "old": { "server_type": old_type },
+                                "new": { "server_type": server_type, "upgrade_disk": upgrade_disk },
                                 "server_type": server_type,
                                 "upgrade_disk": upgrade_disk,
                                 "action_id": resp.pointer("/action/id"),
@@ -281,14 +320,15 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                         Ok(resp)
                     }
                     Err(err) => {
-                        c.audit().log(
-                            "change_server_type",
-                            &target,
-                            "change_server_type",
+                        c.audit().result(
+                            &ticket,
                             "error",
                             &json!({
+                                "object": target,
                                 "server_id": sid,
                                 "server_name": real_name,
+                                "old": { "server_type": old_type },
+                                "new": { "server_type": server_type, "upgrade_disk": upgrade_disk },
                                 "server_type": server_type,
                                 "upgrade_disk": upgrade_disk,
                                 "error": err.to_string(),
@@ -332,18 +372,32 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     "type": "snapshot",
                     "description": description,
                 });
+                let intent = json!({
+                    "object": target,
+                    "server_id": sid,
+                    "old": Value::Null,
+                    "new": { "description": description },
+                    "description": description,
+                });
+                let ticket = c.audit().intent(
+                    "create_server_snapshot",
+                    &target,
+                    "create_server_snapshot",
+                    &intent,
+                )?;
                 match c
                     .post_json(&format!("/servers/{sid}/actions/create_image"), Some(&body))
                     .await
                 {
                     Ok(resp) => {
-                        c.audit().log(
-                            "create_server_snapshot",
-                            &target,
-                            "create_server_snapshot",
+                        c.audit().result(
+                            &ticket,
                             "ok",
                             &json!({
+                                "object": target,
                                 "server_id": sid,
+                                "old": Value::Null,
+                                "new": { "description": description },
                                 "description": description,
                                 "image_id": resp.pointer("/image/id"),
                                 "action_id": resp.pointer("/action/id"),
@@ -352,13 +406,14 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                         Ok(resp)
                     }
                     Err(err) => {
-                        c.audit().log(
-                            "create_server_snapshot",
-                            &target,
-                            "create_server_snapshot",
+                        c.audit().result(
+                            &ticket,
                             "error",
                             &json!({
+                                "object": target,
                                 "server_id": sid,
+                                "old": Value::Null,
+                                "new": { "description": description },
                                 "description": description,
                                 "error": err.to_string(),
                             }),
@@ -428,16 +483,36 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
 
                 let body = json!({ "delete": delete, "rebuild": rebuild });
                 let path = format!("/servers/{sid}/actions/change_protection");
+                let old = json!({
+                    "delete": server_resp.pointer("/server/protection/delete"),
+                    "rebuild": server_resp.pointer("/server/protection/rebuild"),
+                });
+                let intent = json!({
+                    "object": target,
+                    "server_id": sid,
+                    "server_name": real_name,
+                    "old": old,
+                    "new": { "delete": delete, "rebuild": rebuild },
+                    "delete": delete,
+                    "rebuild": rebuild,
+                });
+                let ticket = c.audit().intent(
+                    "change_server_protection",
+                    &target,
+                    "change_protection",
+                    &intent,
+                )?;
                 match c.post_json(&path, Some(&body)).await {
                     Ok(resp) => {
-                        c.audit().log(
-                            "change_server_protection",
-                            &target,
-                            "change_protection",
+                        c.audit().result(
+                            &ticket,
                             "ok",
                             &json!({
+                                "object": target,
                                 "server_id": sid,
                                 "server_name": real_name,
+                                "old": old,
+                                "new": { "delete": delete, "rebuild": rebuild },
                                 "delete": delete,
                                 "rebuild": rebuild,
                                 "action_id": resp.pointer("/action/id"),
@@ -447,14 +522,15 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                         Ok(resp)
                     }
                     Err(err) => {
-                        c.audit().log(
-                            "change_server_protection",
-                            &target,
-                            "change_protection",
+                        c.audit().result(
+                            &ticket,
                             "error",
                             &json!({
+                                "object": target,
                                 "server_id": sid,
                                 "server_name": real_name,
+                                "old": old,
+                                "new": { "delete": delete, "rebuild": rebuild },
                                 "delete": delete,
                                 "rebuild": rebuild,
                                 "error": err.to_string(),

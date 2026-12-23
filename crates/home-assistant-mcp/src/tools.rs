@@ -137,12 +137,19 @@ async fn audited_write(
     audit_details: Value,
 ) -> Result<Value, McpError> {
     let action = format!("POST {path}");
+    let intent = json!({
+        "object": target,
+        "old": Value::Null,
+        "new": audit_details,
+        "details": audit_details,
+    });
+    let ticket = audit.intent(tool, target, &action, &intent)?;
     match client
         .request_json(Method::POST, path, &[], Some(payload))
         .await
     {
         Ok(result) => {
-            audit.log(tool, target, &action, "ok", &audit_details);
+            audit.result(&ticket, "ok", &intent);
             Ok(json!({
                 "status": "ok",
                 "tool": tool,
@@ -152,10 +159,13 @@ async fn audited_write(
         }
         Err(err) => {
             let err_details = json!({
+                "object": target,
+                "old": Value::Null,
+                "new": audit_details,
                 "details": audit_details,
                 "error": err.to_string(),
             });
-            audit.log(tool, target, &action, "error", &err_details);
+            audit.result(&ticket, "error", &err_details);
             Err(err)
         }
     }

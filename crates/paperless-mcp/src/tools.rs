@@ -338,6 +338,18 @@ impl ToolHandler for UpdateDocumentMetadataTool {
 
         let payload = Value::Object(patch);
         let path = format!("/api/documents/{doc_id}/");
+        let target = doc_id.to_string();
+        let intent = json!({
+            "object": doc_id,
+            "old": Value::Null,
+            "new": payload,
+        });
+        let ticket = self.0.audit().intent(
+            "update_document_metadata",
+            &target,
+            "patch_document",
+            &intent,
+        )?;
         let res = self
             .0
             .request(Method::PATCH, &path, &[], Some(&payload))
@@ -345,22 +357,19 @@ impl ToolHandler for UpdateDocumentMetadataTool {
 
         match res {
             Ok(data) => {
-                self.0.audit().log(
-                    "update_document_metadata",
-                    &doc_id.to_string(),
-                    "patch_document",
-                    "ok",
-                    &payload,
-                );
+                self.0.audit().result(&ticket, "ok", &intent);
                 Ok(data)
             }
             Err(e) => {
-                self.0.audit().log(
-                    "update_document_metadata",
-                    &doc_id.to_string(),
-                    "patch_document",
+                self.0.audit().result(
+                    &ticket,
                     "error",
-                    &json!({ "error": e.to_string() }),
+                    &json!({
+                        "object": doc_id,
+                        "old": Value::Null,
+                        "new": payload,
+                        "error": e.to_string(),
+                    }),
                 );
                 Err(e)
             }
@@ -402,6 +411,7 @@ impl ToolHandler for AssignDocumentTagsTool {
         }
 
         let path = format!("/api/documents/{doc_id}/");
+        let mut old_tags: Option<Vec<i64>> = None;
         let final_tags: Vec<i64> = if mode == "set" {
             let mut v = tag_ids.clone();
             v.sort_unstable();
@@ -414,6 +424,7 @@ impl ToolHandler for AssignDocumentTagsTool {
                 .and_then(|v| v.as_array())
                 .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
                 .unwrap_or_default();
+            old_tags = Some(current.clone());
             if mode == "add" {
                 current.extend(tag_ids.iter().copied());
                 current.sort_unstable();
@@ -425,6 +436,20 @@ impl ToolHandler for AssignDocumentTagsTool {
         };
 
         let payload = json!({ "tags": final_tags });
+        let target = doc_id.to_string();
+        let intent = json!({
+            "object": doc_id,
+            "old": { "tags": old_tags },
+            "new": { "tags": final_tags },
+            "mode": mode,
+            "tags": final_tags,
+        });
+        let ticket = self.0.audit().intent(
+            "assign_document_tags",
+            &target,
+            "patch_document_tags",
+            &intent,
+        )?;
         let res = self
             .0
             .request(Method::PATCH, &path, &[], Some(&payload))
@@ -432,22 +457,20 @@ impl ToolHandler for AssignDocumentTagsTool {
 
         match res {
             Ok(data) => {
-                self.0.audit().log(
-                    "assign_document_tags",
-                    &doc_id.to_string(),
-                    "patch_document_tags",
-                    "ok",
-                    &json!({ "mode": mode, "tags": final_tags }),
-                );
+                self.0.audit().result(&ticket, "ok", &intent);
                 Ok(data)
             }
             Err(e) => {
-                self.0.audit().log(
-                    "assign_document_tags",
-                    &doc_id.to_string(),
-                    "patch_document_tags",
+                self.0.audit().result(
+                    &ticket,
                     "error",
-                    &json!({ "mode": mode, "error": e.to_string() }),
+                    &json!({
+                        "object": doc_id,
+                        "old": { "tags": old_tags },
+                        "new": { "tags": final_tags },
+                        "mode": mode,
+                        "error": e.to_string(),
+                    }),
                 );
                 Err(e)
             }
@@ -499,6 +522,15 @@ impl ToolHandler for CreateTagTool {
         }
 
         let payload = Value::Object(body);
+        let intent = json!({
+            "object": name,
+            "old": Value::Null,
+            "new": payload,
+        });
+        let ticket = self
+            .0
+            .audit()
+            .intent("create_tag", &name, "post_tag", &intent)?;
         let res = self
             .0
             .request(Method::POST, "/api/tags/", &[], Some(&payload))
@@ -506,18 +538,19 @@ impl ToolHandler for CreateTagTool {
 
         match res {
             Ok(data) => {
-                self.0
-                    .audit()
-                    .log("create_tag", &name, "post_tag", "ok", &payload);
+                self.0.audit().result(&ticket, "ok", &intent);
                 Ok(data)
             }
             Err(e) => {
-                self.0.audit().log(
-                    "create_tag",
-                    &name,
-                    "post_tag",
+                self.0.audit().result(
+                    &ticket,
                     "error",
-                    &json!({ "error": e.to_string() }),
+                    &json!({
+                        "object": name,
+                        "old": Value::Null,
+                        "new": payload,
+                        "error": e.to_string(),
+                    }),
                 );
                 Err(e)
             }

@@ -266,6 +266,15 @@ impl ToolHandler for AddRewriteTool {
         let domain = validate_rewrite_domain(req_str(&args, "domain")?)?;
         let answer = validate_rewrite_answer(req_str(&args, "answer")?)?;
         let payload = json!({ "domain": domain, "answer": answer });
+        let intent = json!({
+            "object": domain,
+            "old": Value::Null,
+            "new": payload,
+        });
+        let ticket = self
+            .0
+            .audit()
+            .intent("add_rewrite", &domain, "post_rewrite_add", &intent)?;
         let res = self
             .0
             .request(Method::POST, "/control/rewrite/add", &[], Some(&payload))
@@ -273,18 +282,19 @@ impl ToolHandler for AddRewriteTool {
 
         match res {
             Ok(data) => {
-                self.0
-                    .audit()
-                    .log("add_rewrite", &domain, "post_rewrite_add", "ok", &payload);
+                self.0.audit().result(&ticket, "ok", &intent);
                 Ok(data)
             }
             Err(e) => {
-                self.0.audit().log(
-                    "add_rewrite",
-                    &domain,
-                    "post_rewrite_add",
+                self.0.audit().result(
+                    &ticket,
                     "error",
-                    &json!({ "error": e.to_string() }),
+                    &json!({
+                        "object": domain,
+                        "old": Value::Null,
+                        "new": payload,
+                        "error": e.to_string(),
+                    }),
                 );
                 Err(e)
             }
@@ -317,6 +327,15 @@ impl ToolHandler for DeleteRewriteTool {
         let domain = validate_rewrite_domain(req_str(&args, "domain")?)?;
         let answer = validate_rewrite_answer(req_str(&args, "answer")?)?;
         let payload = json!({ "domain": domain, "answer": answer });
+        let intent = json!({
+            "object": domain,
+            "old": payload,
+            "new": Value::Null,
+        });
+        let ticket =
+            self.0
+                .audit()
+                .intent("delete_rewrite", &domain, "post_rewrite_delete", &intent)?;
         let res = self
             .0
             .request(Method::POST, "/control/rewrite/delete", &[], Some(&payload))
@@ -324,22 +343,19 @@ impl ToolHandler for DeleteRewriteTool {
 
         match res {
             Ok(data) => {
-                self.0.audit().log(
-                    "delete_rewrite",
-                    &domain,
-                    "post_rewrite_delete",
-                    "ok",
-                    &payload,
-                );
+                self.0.audit().result(&ticket, "ok", &intent);
                 Ok(data)
             }
             Err(e) => {
-                self.0.audit().log(
-                    "delete_rewrite",
-                    &domain,
-                    "post_rewrite_delete",
+                self.0.audit().result(
+                    &ticket,
                     "error",
-                    &json!({ "error": e.to_string() }),
+                    &json!({
+                        "object": domain,
+                        "old": payload,
+                        "new": Value::Null,
+                        "error": e.to_string(),
+                    }),
                 );
                 Err(e)
             }
@@ -385,6 +401,15 @@ impl ToolHandler for ToggleProtectionTool {
             json!({ "enabled": false })
         };
 
+        let intent = json!({
+            "object": "global",
+            "old": Value::Null,
+            "new": payload,
+        });
+        let ticket =
+            self.0
+                .audit()
+                .intent("toggle_protection", "global", "post_protection", &intent)?;
         let res = self
             .0
             .request(Method::POST, "/control/protection", &[], Some(&payload))
@@ -392,22 +417,19 @@ impl ToolHandler for ToggleProtectionTool {
 
         match res {
             Ok(data) => {
-                self.0.audit().log(
-                    "toggle_protection",
-                    "global",
-                    "post_protection",
-                    "ok",
-                    &payload,
-                );
+                self.0.audit().result(&ticket, "ok", &intent);
                 Ok(data)
             }
             Err(e) => {
-                self.0.audit().log(
-                    "toggle_protection",
-                    "global",
-                    "post_protection",
+                self.0.audit().result(
+                    &ticket,
                     "error",
-                    &json!({ "error": e.to_string() }),
+                    &json!({
+                        "object": "global",
+                        "old": Value::Null,
+                        "new": payload,
+                        "error": e.to_string(),
+                    }),
                 );
                 Err(e)
             }
@@ -446,6 +468,17 @@ impl ToolHandler for ToggleFilteringTool {
             ));
         }
         let payload = json!({ "enabled": enabled, "interval": interval });
+        let intent = json!({
+            "object": "filtering",
+            "old": Value::Null,
+            "new": payload,
+        });
+        let ticket = self.0.audit().intent(
+            "toggle_filtering",
+            "filtering",
+            "post_filtering_config",
+            &intent,
+        )?;
         let res = self
             .0
             .request(
@@ -458,22 +491,19 @@ impl ToolHandler for ToggleFilteringTool {
 
         match res {
             Ok(data) => {
-                self.0.audit().log(
-                    "toggle_filtering",
-                    "filtering",
-                    "post_filtering_config",
-                    "ok",
-                    &payload,
-                );
+                self.0.audit().result(&ticket, "ok", &intent);
                 Ok(data)
             }
             Err(e) => {
-                self.0.audit().log(
-                    "toggle_filtering",
-                    "filtering",
-                    "post_filtering_config",
+                self.0.audit().result(
+                    &ticket,
                     "error",
-                    &json!({ "error": e.to_string() }),
+                    &json!({
+                        "object": "filtering",
+                        "old": Value::Null,
+                        "new": payload,
+                        "error": e.to_string(),
+                    }),
                 );
                 Err(e)
             }
@@ -523,12 +553,25 @@ impl ToolHandler for AddCustomRuleTool {
             })
             .unwrap_or_default();
 
+        let old_rules = rules.clone();
         let already_present = rules.iter().any(|r| r == &rule);
         if !already_present {
             rules.push(rule.clone());
         }
 
         let payload = json!({ "rules": rules });
+        let intent = json!({
+            "object": rule,
+            "old": { "rules": old_rules },
+            "new": { "rules": rules, "rule": rule },
+            "rule": rule,
+            "already_present": already_present,
+            "total_rules": rules.len(),
+        });
+        let ticket = self
+            .0
+            .audit()
+            .intent("add_custom_rule", &rule, "post_set_rules", &intent)?;
         let res = self
             .0
             .request(
@@ -541,13 +584,7 @@ impl ToolHandler for AddCustomRuleTool {
 
         match res {
             Ok(_) => {
-                self.0.audit().log(
-                    "add_custom_rule",
-                    &rule,
-                    "post_set_rules",
-                    "ok",
-                    &json!({ "rule": rule, "already_present": already_present, "total_rules": rules.len() }),
-                );
+                self.0.audit().result(&ticket, "ok", &intent);
                 Ok(json!({
                     "ok": true,
                     "rule": rule,
@@ -556,12 +593,15 @@ impl ToolHandler for AddCustomRuleTool {
                 }))
             }
             Err(e) => {
-                self.0.audit().log(
-                    "add_custom_rule",
-                    &rule,
-                    "post_set_rules",
+                self.0.audit().result(
+                    &ticket,
                     "error",
-                    &json!({ "error": e.to_string() }),
+                    &json!({
+                        "object": rule,
+                        "old": { "rules": old_rules },
+                        "new": { "rules": rules, "rule": rule },
+                        "error": e.to_string(),
+                    }),
                 );
                 Err(e)
             }

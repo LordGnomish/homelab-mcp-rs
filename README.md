@@ -29,7 +29,7 @@ Dual-licensed under **MIT** and **Apache-2.0**.
 3. **DNS rebinding protection**: Requests with an unrecognized `Host` header are rejected with `403 Forbidden`.
 4. **SHA-256 TLS certificate pinning**: Local appliances with self-signed certificates are verified against an exact SHA-256 leaf digest using a custom `rustls::client::danger::ServerCertVerifier` — never `danger_accept_invalid_certs`.
 5. **Read-only by default**: `MCP_READ_ONLY` is on unless it is set to a clear no. Write tools (`readOnlyHint: false`) are neither listed nor callable in that mode. A value that is not a clear yes or no stops the start. The older names `PROXMOX_READ_ONLY`, `HETZNER_READ_ONLY`, `EVCC_READ_ONLY` and `PROTON_READ_ONLY` keep working for one release. If an older name and `MCP_READ_ONLY` disagree, the start stops too. The start line in the log says which mode is on (`read_only`). Before this switch writes were on by default, so after an update set `MCP_READ_ONLY=false` for each server that may change things. An image from before does not know the switch and has to be rebuilt.
-6. **Audited writes**: Every state-changing tool call emits a single-line JSON audit event with automatic recursive secret redaction.
+6. **Audited writes**: Every state-changing tool call writes an `intent` line before the upstream call and a `result` line after it, with the same id. The write is refused if the intent line cannot be stored. Secret fields, including `code`, `pin`, `psk` and `passphrase`, are redacted.
 7. **Minimal distroless containers**: Multi-stage Rust builds produce tiny non-root (`65532:65532`) images with `read_only: true` and `cap_drop: [ALL]`.
 
 ## Quick Start

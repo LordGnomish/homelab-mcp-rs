@@ -576,9 +576,12 @@ mod tests {
         assert!(body["destination"].get("portFilter").is_none());
 
         let events = read_audit_events(&audit_path);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["tool"], "create_firewall_policy");
-        assert_eq!(events[0]["outcome"], "ok");
+        let results: Vec<_> = events.iter().filter(|e| e["phase"] != "intent").collect();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["tool"], "create_firewall_policy");
+        assert_eq!(results[0]["outcome"], "ok");
+        assert_eq!(events[0]["phase"], "intent");
+        assert_eq!(events[0]["id"], events[1]["id"]);
         let _ = std::fs::remove_file(&audit_path);
     }
 
@@ -772,9 +775,11 @@ mod tests {
         assert!(ok.to_string().contains("192.0.2.50"));
 
         let events = read_audit_events(&audit_path);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["tool"], "set_client_fixed_ip");
-        assert_eq!(events[0]["outcome"], "ok");
+        let results: Vec<_> = events.iter().filter(|e| e["phase"] != "intent").collect();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["tool"], "set_client_fixed_ip");
+        assert_eq!(results[0]["outcome"], "ok");
+        assert_eq!(events[0]["id"], events[1]["id"]);
         let _ = std::fs::remove_file(&audit_path);
     }
 
@@ -1770,7 +1775,8 @@ mod tests {
             .await
             .unwrap();
         let events = read_audit_events(&path);
-        let lines: Vec<(&str, &str)> = events
+        let results: Vec<_> = events.iter().filter(|e| e["phase"] != "intent").collect();
+        let lines: Vec<(&str, &str)> = results
             .iter()
             .map(|e| (e["tool"].as_str().unwrap(), e["outcome"].as_str().unwrap()))
             .collect();
@@ -1782,13 +1788,14 @@ mod tests {
                 ("update_firewall_policy", "ok")
             ]
         );
-        assert_eq!(events[0]["details"]["policy_id"], "pol-created-1");
-        assert_eq!(events[1]["details"]["policy_id"], "pol-created-2");
-        assert_eq!(events[2]["target"], "user-1");
+        assert_eq!(results[0]["details"]["policy_id"], "pol-created-1");
+        assert_eq!(results[1]["details"]["policy_id"], "pol-created-2");
+        assert_eq!(results[2]["target"], "user-1");
         assert_eq!(
-            events[2]["details"]["changed"],
+            results[2]["details"]["changed"],
             json!({ "enabled": { "from": true, "to": false } })
         );
+        assert!(events.iter().any(|e| e["phase"] == "intent"));
         assert_eq!(handle.policy("pol-created-1")["enabled"], true);
         let _ = std::fs::remove_file(&path);
     }
@@ -2014,15 +2021,20 @@ mod tests {
             delete.call(json!({ "policy_id": id })).await.unwrap_err();
         }
         let events = read_audit_events(&path);
-        assert_eq!(events.len(), 3);
-        assert_eq!(events[0]["details"]["sent"]["name"], "Allow lab to gateway");
+        let results: Vec<_> = events.iter().filter(|e| e["phase"] != "intent").collect();
+        assert_eq!(results.len(), 3);
         assert_eq!(
-            events[1]["details"]["deleted"]["name"],
+            results[0]["details"]["sent"]["name"],
+            "Allow lab to gateway"
+        );
+        assert_eq!(
+            results[1]["details"]["deleted"]["name"],
             "Allow IoT to Printer"
         );
-        let error = events[1]["details"]["error"].as_str().unwrap_or("");
+        let error = results[1]["details"]["error"].as_str().unwrap_or("");
         assert!(error.contains("still there"), "{error}");
-        assert_eq!(events[2]["outcome"], "blocked");
+        assert_eq!(results[2]["outcome"], "blocked");
+        assert_eq!(events.iter().filter(|e| e["phase"] == "intent").count(), 2);
         let _ = std::fs::remove_file(&path);
     }
 }

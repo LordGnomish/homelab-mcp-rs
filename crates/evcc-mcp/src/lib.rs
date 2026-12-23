@@ -760,12 +760,18 @@ mod tests {
 
         let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
         let audit_lines: Vec<&str> = audit_contents.lines().collect();
-        assert_eq!(audit_lines.len(), 15);
+        assert_eq!(audit_lines.len(), 30);
+        let mut results = 0;
         for line in audit_lines {
             let parsed: Value = serde_json::from_str(line).unwrap();
             assert_eq!(parsed["service"], SERVICE_NAME);
+            if parsed["phase"] == "intent" {
+                continue;
+            }
             assert_eq!(parsed["outcome"], "ok");
+            results += 1;
         }
+        assert_eq!(results, 15);
         let _ = std::fs::remove_file(&audit_path);
     }
 
@@ -1011,14 +1017,20 @@ mod tests {
 
         let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
         let audit_lines: Vec<&str> = audit_contents.lines().collect();
-        assert_eq!(audit_lines.len(), 2);
+        assert_eq!(audit_lines.len(), 4);
+        let mut results = 0;
         for line in audit_lines {
             let parsed: Value = serde_json::from_str(line).unwrap();
             assert_eq!(parsed["service"], SERVICE_NAME);
             assert_eq!(parsed["tool"], "set_vehicle_repeating_plans");
             assert_eq!(parsed["target"], "vehicle:prius_phev");
+            if parsed["phase"] == "intent" {
+                continue;
+            }
             assert_eq!(parsed["outcome"], "ok");
+            results += 1;
         }
+        assert_eq!(results, 2);
         let _ = std::fs::remove_file(&audit_path);
     }
 

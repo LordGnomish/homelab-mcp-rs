@@ -194,24 +194,26 @@ impl ProxmoxClient {
         form_data: Option<&[(String, String)]>,
         audit_details: Value,
     ) -> Result<Value, McpError> {
+        let intent = json!({
+            "object": target,
+            "old": Value::Null,
+            "new": audit_details,
+        });
+        let ticket = self.audit.intent(tool, target, action, &intent)?;
         match self.request(Method::POST, path, None, form_data).await {
             Ok(upid) => {
-                self.audit.log(
-                    tool,
-                    target,
-                    action,
+                self.audit.result(
+                    &ticket,
                     "ok",
-                    &json!({"args": audit_details, "upid": upid}),
+                    &json!({"object": target, "old": Value::Null, "new": audit_details, "upid": upid}),
                 );
                 Ok(json!({ "status": "submitted", "upid": upid }))
             }
             Err(err) => {
-                self.audit.log(
-                    tool,
-                    target,
-                    action,
+                self.audit.result(
+                    &ticket,
                     "error",
-                    &json!({"args": audit_details, "error": err.to_string()}),
+                    &json!({"object": target, "old": Value::Null, "new": audit_details, "error": err.to_string()}),
                 );
                 Err(err)
             }
@@ -227,24 +229,26 @@ impl ProxmoxClient {
         query: Option<&[(String, String)]>,
         audit_details: Value,
     ) -> Result<Value, McpError> {
+        let intent = json!({
+            "object": target,
+            "old": audit_details,
+            "new": Value::Null,
+        });
+        let ticket = self.audit.intent(tool, target, action, &intent)?;
         match self.request(Method::DELETE, path, query, None).await {
             Ok(upid) => {
-                self.audit.log(
-                    tool,
-                    target,
-                    action,
+                self.audit.result(
+                    &ticket,
                     "ok",
-                    &json!({"args": audit_details, "upid": upid}),
+                    &json!({"object": target, "old": audit_details, "new": Value::Null, "upid": upid}),
                 );
                 Ok(json!({ "status": "submitted", "upid": upid }))
             }
             Err(err) => {
-                self.audit.log(
-                    tool,
-                    target,
-                    action,
+                self.audit.result(
+                    &ticket,
                     "error",
-                    &json!({"args": audit_details, "error": err.to_string()}),
+                    &json!({"object": target, "old": audit_details, "new": Value::Null, "error": err.to_string()}),
                 );
                 Err(err)
             }

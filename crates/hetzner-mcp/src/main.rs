@@ -347,16 +347,18 @@ mod tests {
         assert_eq!(mock.delete_calls.load(Ordering::SeqCst), 1);
 
         let events = read_audit_events(&audit_path);
-        assert_eq!(events.len(), 4);
-        assert_eq!(events[0]["outcome"], "blocked");
-        assert_eq!(events[1]["outcome"], "blocked");
-        assert_eq!(events[2]["outcome"], "blocked");
-        assert_eq!(events[3]["tool"], "delete_server");
-        assert_eq!(events[3]["action"], "delete_server");
-        assert_eq!(events[3]["outcome"], "ok");
-        assert_eq!(events[3]["details"]["server_id"], 101);
-        assert_eq!(events[3]["details"]["server_name"], "edge-01");
-        assert!(events[3]["timestamp"].as_str().unwrap().ends_with('Z'));
+        let done: Vec<_> = events.iter().filter(|e| e["phase"] != "intent").collect();
+        assert_eq!(done.len(), 4);
+        assert_eq!(done[0]["outcome"], "blocked");
+        assert_eq!(done[1]["outcome"], "blocked");
+        assert_eq!(done[2]["outcome"], "blocked");
+        assert_eq!(done[3]["tool"], "delete_server");
+        assert_eq!(done[3]["action"], "delete_server");
+        assert_eq!(done[3]["outcome"], "ok");
+        assert_eq!(done[3]["details"]["server_id"], 101);
+        assert_eq!(done[3]["details"]["server_name"], "edge-01");
+        assert!(done[3]["timestamp"].as_str().unwrap().ends_with('Z'));
+        assert_eq!(events.iter().filter(|e| e["phase"] == "intent").count(), 1);
 
         let _ = std::fs::remove_file(&audit_path);
     }
@@ -403,10 +405,12 @@ mod tests {
 
         assert_eq!(mock.power_calls.lock().await.len(), 4);
         let events = read_audit_events(&audit_path);
-        assert_eq!(events.len(), 4);
-        assert_eq!(events[2]["tool"], "power_action_server");
-        assert_eq!(events[2]["action"], "reboot");
-        assert_eq!(events[2]["outcome"], "ok");
+        let done: Vec<_> = events.iter().filter(|e| e["phase"] != "intent").collect();
+        assert_eq!(done.len(), 4);
+        assert_eq!(done[2]["tool"], "power_action_server");
+        assert_eq!(done[2]["action"], "reboot");
+        assert_eq!(done[2]["outcome"], "ok");
+        assert_eq!(events.iter().filter(|e| e["phase"] == "intent").count(), 4);
 
         let _ = std::fs::remove_file(&audit_path);
     }
@@ -478,11 +482,12 @@ mod tests {
         assert_eq!(calls[0].1["upgrade_disk"], false);
 
         let events = read_audit_events(&audit_path);
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0]["outcome"], "blocked");
-        assert_eq!(events[1]["tool"], "change_server_type");
-        assert_eq!(events[1]["outcome"], "ok");
-        assert_eq!(events[1]["details"]["server_type"], "cx22");
+        let done: Vec<_> = events.iter().filter(|e| e["phase"] != "intent").collect();
+        assert_eq!(done.len(), 2);
+        assert_eq!(done[0]["outcome"], "blocked");
+        assert_eq!(done[1]["tool"], "change_server_type");
+        assert_eq!(done[1]["outcome"], "ok");
+        assert_eq!(done[1]["details"]["server_type"], "cx22");
 
         let _ = std::fs::remove_file(&audit_path);
     }
@@ -537,13 +542,11 @@ mod tests {
         assert_eq!(calls[0].1["description"], "pre-upgrade-2026-12-22");
 
         let events = read_audit_events(&audit_path);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["tool"], "create_server_snapshot");
-        assert_eq!(events[0]["outcome"], "ok");
-        assert_eq!(
-            events[0]["details"]["description"],
-            "pre-upgrade-2026-12-22"
-        );
+        let done: Vec<_> = events.iter().filter(|e| e["phase"] != "intent").collect();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0]["tool"], "create_server_snapshot");
+        assert_eq!(done[0]["outcome"], "ok");
+        assert_eq!(done[0]["details"]["description"], "pre-upgrade-2026-12-22");
 
         let _ = std::fs::remove_file(&audit_path);
     }
@@ -627,14 +630,15 @@ mod tests {
         }
 
         let events = read_audit_events(&audit_path);
-        assert_eq!(events.len(), 3);
-        assert_eq!(events[0]["tool"], "change_server_protection");
-        assert_eq!(events[0]["outcome"], "blocked");
-        assert_eq!(events[1]["outcome"], "ok");
-        assert_eq!(events[1]["details"]["server_name"], "hel1");
-        assert_eq!(events[1]["details"]["delete"], true);
-        assert_eq!(events[2]["outcome"], "ok");
-        assert_eq!(events[2]["details"]["rebuild"], false);
+        let done: Vec<_> = events.iter().filter(|e| e["phase"] != "intent").collect();
+        assert_eq!(done.len(), 3);
+        assert_eq!(done[0]["tool"], "change_server_protection");
+        assert_eq!(done[0]["outcome"], "blocked");
+        assert_eq!(done[1]["outcome"], "ok");
+        assert_eq!(done[1]["details"]["server_name"], "hel1");
+        assert_eq!(done[1]["details"]["delete"], true);
+        assert_eq!(done[2]["outcome"], "ok");
+        assert_eq!(done[2]["details"]["rebuild"], false);
 
         let _ = std::fs::remove_file(&audit_path);
     }

@@ -23,7 +23,7 @@ mod tests {
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
-    use crate::audit::AuditLogger;
+    use crate::audit::{change_details, AuditLogger};
     use crate::error::McpError;
     use crate::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
     use crate::security::{
@@ -559,5 +559,160 @@ mod tests {
             statuses.contains(&StatusCode::OK) && statuses.contains(&StatusCode::REQUEST_TIMEOUT),
             "expected one 200 and one 408 under max_concurrency=1, got {statuses:?}"
         );
+    }
+
+    struct SlowWriteTool {
+        audit: AuditLogger,
+        started: Arc<std::sync::atomic::AtomicBool>,
+        finished: Arc<std::sync::atomic::AtomicBool>,
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl ToolHandler for SlowWriteTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "slow_write".to_string(),
+                description: "Write that waits on a slow upstream".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+                annotations: ToolAnnotations::control(),
+            }
+        }
+
+        async fn call(&self, _args: Value) -> Result<Value, McpError> {
+            let details = change_details(
+                json!("lab"),
+                json!({"enabled": false}),
+                json!({"enabled": true}),
+            );
+            let ticket = self.audit.intent("slow_write", "lab", "set", &details)?;
+            self.started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            self.audit.result(&ticket, "ok", &details);
+            self.finished
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    fn test_audit_file(label: &str) -> std::path::PathBuf {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-audit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("mcp-core-{label}-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn read_audit_events(path: &std::path::Path) -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn timeout_during_slow_write_still_leaves_the_intent_line() {
+        let path = test_audit_file("timeout-intent");
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut reg = ToolRegistry::new();
+        reg.register(SlowWriteTool {
+            audit: AuditLogger::with_file("test-mcp", path.clone()),
+            started: Arc::clone(&started),
+            finished: Arc::clone(&finished),
+            delay: Duration::from_millis(250),
+        });
+        let mut cfg = test_config();
+        cfg.request_timeout = Duration::from_millis(80);
+        let app = build_router(cfg, reg, Arc::new(StaticHealth(true, true)));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .header(header::AUTHORIZATION, "Bearer example-secret-token-value-123456")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow_write","arguments":{}}})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+        let events = read_audit_events(&path);
+        assert!(
+            events
+                .iter()
+                .any(|e| e["phase"] == "intent" && e["tool"] == "slow_write"),
+            "timeout must still leave the intent line, got {events:?}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn cutting_the_client_during_a_slow_write_still_finds_the_intent_line() {
+        use tokio::io::AsyncWriteExt;
+
+        let path = test_audit_file("disconnect-intent");
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut reg = ToolRegistry::new();
+        reg.register(SlowWriteTool {
+            audit: AuditLogger::with_file("test-mcp", path.clone()),
+            started: Arc::clone(&started),
+            finished: Arc::clone(&finished),
+            delay: Duration::from_millis(800),
+        });
+        let mut cfg = test_config();
+        cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.request_timeout = Duration::from_secs(5);
+        let app = build_router(cfg, reg, Arc::new(StaticHealth(true, true)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow_write","arguments":{}}})
+            .to_string();
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer example-secret-token-value-123456\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            addr.port(),
+            body.len()
+        );
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            if tokio::time::Instant::now() > deadline {
+                panic!("slow write never started");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(stream);
+
+        assert!(
+            !finished.load(std::sync::atomic::Ordering::SeqCst),
+            "the slow upstream must still be running when the client leaves"
+        );
+        let events = read_audit_events(&path);
+        assert!(
+            events
+                .iter()
+                .any(|e| e["phase"] == "intent" && e["tool"] == "slow_write"),
+            "cut connection must still leave the intent line, got {events:?}"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

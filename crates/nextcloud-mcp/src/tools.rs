@@ -362,25 +362,26 @@ impl ToolHandler for CreateFolderTool {
 
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let path = normalize_webdav_path(req_str(&args, "path")?)?;
+        let intent = json!({ "object": path, "old": Value::Null, "new": { "path": path } });
+        let ticket = self
+            .0
+            .audit()
+            .intent("create_folder", &path, "webdav_mkcol", &intent)?;
         let res = self.0.mkcol(&path).await;
         match res {
             Ok(status) => {
-                self.0.audit().log(
-                    "create_folder",
-                    &path,
-                    "webdav_mkcol",
+                self.0.audit().result(
+                    &ticket,
                     "ok",
-                    &json!({ "status": status }),
+                    &json!({ "object": path, "old": Value::Null, "new": { "path": path }, "status": status }),
                 );
                 Ok(json!({ "created": true, "path": path, "status": status }))
             }
             Err(e) => {
-                self.0.audit().log(
-                    "create_folder",
-                    &path,
-                    "webdav_mkcol",
+                self.0.audit().result(
+                    &ticket,
                     "error",
-                    &json!({ "error": e.to_string() }),
+                    &json!({ "object": path, "old": Value::Null, "new": { "path": path }, "error": e.to_string() }),
                 );
                 Err(e)
             }
@@ -479,6 +480,16 @@ impl ToolHandler for CreateShareTool {
             ));
         }
 
+        let intent = json!({
+            "object": path,
+            "old": Value::Null,
+            "new": { "path": path, "share_type": share_type, "form": form },
+            "share_type": share_type,
+        });
+        let ticket = self
+            .0
+            .audit()
+            .intent("create_share", &path, "ocs_create_share", &intent)?;
         let res = self
             .0
             .ocs_request(
@@ -491,22 +502,29 @@ impl ToolHandler for CreateShareTool {
 
         match res {
             Ok(data) => {
-                self.0.audit().log(
-                    "create_share",
-                    &path,
-                    "ocs_create_share",
+                self.0.audit().result(
+                    &ticket,
                     "ok",
-                    &json!({ "share_type": share_type }),
+                    &json!({
+                        "object": path,
+                        "old": Value::Null,
+                        "new": { "path": path, "share_type": share_type },
+                        "share_type": share_type,
+                    }),
                 );
                 Ok(data)
             }
             Err(e) => {
-                self.0.audit().log(
-                    "create_share",
-                    &path,
-                    "ocs_create_share",
+                self.0.audit().result(
+                    &ticket,
                     "error",
-                    &json!({ "share_type": share_type, "error": e.to_string() }),
+                    &json!({
+                        "object": path,
+                        "old": Value::Null,
+                        "new": { "path": path, "share_type": share_type },
+                        "share_type": share_type,
+                        "error": e.to_string(),
+                    }),
                 );
                 Err(e)
             }
@@ -539,25 +557,34 @@ impl ToolHandler for DeleteShareTool {
             .ok_or_else(|| McpError::Validation("share_id is required".to_string()))?;
         let share_id = validate_positive_i64(share_id, "share_id")?;
         let path = format!("/ocs/v2.php/apps/files_sharing/api/v1/shares/{share_id}");
+        let target = share_id.to_string();
+        let intent = json!({
+            "object": share_id,
+            "old": { "share_id": share_id },
+            "new": Value::Null,
+            "share_id": share_id,
+        });
+        let ticket = self
+            .0
+            .audit()
+            .intent("delete_share", &target, "ocs_delete_share", &intent)?;
         let res = self.0.ocs_request(Method::DELETE, &path, &[], None).await;
         match res {
             Ok(data) => {
-                self.0.audit().log(
-                    "delete_share",
-                    &share_id.to_string(),
-                    "ocs_delete_share",
-                    "ok",
-                    &json!({ "share_id": share_id }),
-                );
+                self.0.audit().result(&ticket, "ok", &intent);
                 Ok(data)
             }
             Err(e) => {
-                self.0.audit().log(
-                    "delete_share",
-                    &share_id.to_string(),
-                    "ocs_delete_share",
+                self.0.audit().result(
+                    &ticket,
                     "error",
-                    &json!({ "share_id": share_id, "error": e.to_string() }),
+                    &json!({
+                        "object": share_id,
+                        "old": { "share_id": share_id },
+                        "new": Value::Null,
+                        "share_id": share_id,
+                        "error": e.to_string(),
+                    }),
                 );
                 Err(e)
             }
@@ -592,15 +619,33 @@ impl ToolHandler for MovePathTool {
         let src = normalize_webdav_path(req_str(&args, "source_path")?)?;
         let dst = normalize_webdav_path(req_str(&args, "destination_path")?)?;
         let overwrite = opt_bool_or(&args, "overwrite", false)?;
+        let intent = json!({
+            "object": src,
+            "old": { "path": src },
+            "new": { "path": dst, "overwrite": overwrite },
+            "source": src,
+            "destination": dst,
+            "overwrite": overwrite,
+        });
+        let ticket = self
+            .0
+            .audit()
+            .intent("move_path", &src, "webdav_move", &intent)?;
         let res = self.0.move_path(&src, &dst, overwrite).await;
         match res {
             Ok(status) => {
-                self.0.audit().log(
-                    "move_path",
-                    &src,
-                    "webdav_move",
+                self.0.audit().result(
+                    &ticket,
                     "ok",
-                    &json!({ "source": src, "destination": dst, "overwrite": overwrite, "status": status }),
+                    &json!({
+                        "object": src,
+                        "old": { "path": src },
+                        "new": { "path": dst, "overwrite": overwrite },
+                        "source": src,
+                        "destination": dst,
+                        "overwrite": overwrite,
+                        "status": status
+                    }),
                 );
                 Ok(json!({
                     "moved": true,
@@ -611,12 +656,17 @@ impl ToolHandler for MovePathTool {
                 }))
             }
             Err(e) => {
-                self.0.audit().log(
-                    "move_path",
-                    &src,
-                    "webdav_move",
+                self.0.audit().result(
+                    &ticket,
                     "error",
-                    &json!({ "source": src, "destination": dst, "error": e.to_string() }),
+                    &json!({
+                        "object": src,
+                        "old": { "path": src },
+                        "new": { "path": dst, "overwrite": overwrite },
+                        "source": src,
+                        "destination": dst,
+                        "error": e.to_string()
+                    }),
                 );
                 Err(e)
             }

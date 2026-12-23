@@ -305,6 +305,9 @@ pub fn build_router(
             rate_limit_middleware,
         ))
         .layer(ConcurrencyLimitLayer::new(max_concurrency))
+        // A timeout (or a client that leaves) drops this future. Write tools
+        // therefore store an `intent` line before the upstream call, so a cut
+        // request still leaves a trace even when the `result` line never comes.
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             request_timeout,

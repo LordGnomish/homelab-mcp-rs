@@ -120,6 +120,17 @@ impl ProtonClient {
 
         let rfc5322 = build_rfc5322_draft(from, to, cc, subject, body, in_reply_to)?;
         let audit_details = json!({
+            "object": drafts_mailbox,
+            "old": Value::Null,
+            "new": {
+                "mailbox": drafts_mailbox,
+                "from": from,
+                "to": to,
+                "cc": cc,
+                "subject_len": subject.len(),
+                "body_bytes": body.len(),
+                "has_in_reply_to": in_reply_to.is_some(),
+            },
             "mailbox": drafts_mailbox,
             "from": from,
             "to": to,
@@ -128,14 +139,18 @@ impl ProtonClient {
             "body_bytes": body.len(),
             "has_in_reply_to": in_reply_to.is_some(),
         });
+        let ticket = self.audit.intent(
+            "proton_create_draft",
+            drafts_mailbox,
+            "append_draft",
+            &audit_details,
+        )?;
 
         let mut session = match self.connect().await {
             Ok(s) => s,
             Err(e) => {
-                self.audit.log(
-                    "proton_create_draft",
-                    drafts_mailbox,
-                    "append_draft",
+                self.audit.result(
+                    &ticket,
                     "error",
                     &json!({ "request": audit_details, "error": e.to_string() }),
                 );
@@ -147,10 +162,8 @@ impl ProtonClient {
         session.logout().await;
 
         match &res {
-            Ok(r) => self.audit.log(
-                "proton_create_draft",
-                drafts_mailbox,
-                "append_draft",
+            Ok(r) => self.audit.result(
+                &ticket,
                 "success",
                 &json!({
                     "request": audit_details,
@@ -158,10 +171,8 @@ impl ProtonClient {
                     "uid_validity": r.uid_validity,
                 }),
             ),
-            Err(e) => self.audit.log(
-                "proton_create_draft",
-                drafts_mailbox,
-                "append_draft",
+            Err(e) => self.audit.result(
+                &ticket,
                 "error",
                 &json!({ "request": audit_details, "error": e.to_string() }),
             ),
@@ -185,19 +196,23 @@ impl ProtonClient {
 
         let target = format!("{source_mailbox}:{uid}");
         let audit_details = json!({
+            "object": target,
+            "old": { "mailbox": source_mailbox, "uid": uid },
+            "new": { "mailbox": destination_mailbox, "uid": uid },
             "source_mailbox": source_mailbox,
             "destination_mailbox": destination_mailbox,
             "uid": uid,
             "uid_validity": uid_validity,
         });
+        let ticket =
+            self.audit
+                .intent("proton_move_message", &target, "uid_move", &audit_details)?;
 
         let mut session = match self.connect().await {
             Ok(s) => s,
             Err(e) => {
-                self.audit.log(
-                    "proton_move_message",
-                    &target,
-                    "uid_move",
+                self.audit.result(
+                    &ticket,
                     "error",
                     &json!({ "request": audit_details, "error": e.to_string() }),
                 );
@@ -211,27 +226,17 @@ impl ProtonClient {
         session.logout().await;
 
         match &res {
-            Ok(r) if r.moved => self.audit.log(
-                "proton_move_message",
-                &target,
-                "uid_move",
-                "success",
-                &audit_details,
-            ),
-            Ok(r) => self.audit.log(
-                "proton_move_message",
-                &target,
-                "uid_move",
+            Ok(r) if r.moved => self.audit.result(&ticket, "success", &audit_details),
+            Ok(r) => self.audit.result(
+                &ticket,
                 "error",
                 &json!({
                     "request": audit_details,
                     "error": r.error.as_deref().unwrap_or("the message is still in the source mailbox"),
                 }),
             ),
-            Err(e) => self.audit.log(
-                "proton_move_message",
-                &target,
-                "uid_move",
+            Err(e) => self.audit.result(
+                &ticket,
                 "error",
                 &json!({ "request": audit_details, "error": e.to_string() }),
             ),
@@ -255,20 +260,27 @@ impl ProtonClient {
 
         let target = format!("{source_mailbox}:{}uids", uids.len());
         let audit_details = json!({
+            "object": target,
+            "old": { "mailbox": source_mailbox, "uids": uids },
+            "new": { "mailbox": destination_mailbox, "uids": uids },
             "source_mailbox": source_mailbox,
             "destination_mailbox": destination_mailbox,
             "count": uids.len(),
             "uids": uids,
             "uid_validity": uid_validity,
         });
+        let ticket = self.audit.intent(
+            "proton_move_messages",
+            &target,
+            "uid_move_batch",
+            &audit_details,
+        )?;
 
         let mut session = match self.connect().await {
             Ok(s) => s,
             Err(e) => {
-                self.audit.log(
-                    "proton_move_messages",
-                    &target,
-                    "uid_move_batch",
+                self.audit.result(
+                    &ticket,
                     "error",
                     &json!({ "request": audit_details, "error": e.to_string() }),
                 );
@@ -282,10 +294,8 @@ impl ProtonClient {
         session.logout().await;
 
         match &res {
-            Ok(r) if r.moved => self.audit.log(
-                "proton_move_messages",
-                &target,
-                "uid_move_batch",
+            Ok(r) if r.moved => self.audit.result(
+                &ticket,
                 "success",
                 &json!({
                     "source_mailbox": source_mailbox,
@@ -296,10 +306,8 @@ impl ProtonClient {
                     "unmoved_uids": r.unmoved_uids,
                 }),
             ),
-            Ok(r) => self.audit.log(
-                "proton_move_messages",
-                &target,
-                "uid_move_batch",
+            Ok(r) => self.audit.result(
+                &ticket,
                 "error",
                 &json!({
                     "source_mailbox": source_mailbox,
@@ -312,10 +320,8 @@ impl ProtonClient {
                     "error": r.error,
                 }),
             ),
-            Err(e) => self.audit.log(
-                "proton_move_messages",
-                &target,
-                "uid_move_batch",
+            Err(e) => self.audit.result(
+                &ticket,
                 "error",
                 &json!({ "request": audit_details, "error": e.to_string() }),
             ),
@@ -340,20 +346,24 @@ impl ProtonClient {
 
         let target = format!("{mailbox}:{uid}");
         let audit_details = json!({
+            "object": target,
+            "old": Value::Null,
+            "new": { "seen": seen, "flagged": flagged },
             "mailbox": mailbox,
             "uid": uid,
             "uid_validity": uid_validity,
             "seen": seen,
             "flagged": flagged,
         });
+        let ticket = self
+            .audit
+            .intent("proton_set_flags", &target, "uid_store", &audit_details)?;
 
         let mut session = match self.connect().await {
             Ok(s) => s,
             Err(e) => {
-                self.audit.log(
-                    "proton_set_flags",
-                    &target,
-                    "uid_store",
+                self.audit.result(
+                    &ticket,
                     "error",
                     &json!({ "request": audit_details, "error": e.to_string() }),
                 );
@@ -367,21 +377,20 @@ impl ProtonClient {
         session.logout().await;
 
         match &res {
-            Ok(r) => self.audit.log(
-                "proton_set_flags",
-                &target,
-                "uid_store",
+            Ok(r) => self.audit.result(
+                &ticket,
                 "success",
                 &json!({
+                    "object": target,
+                    "old": Value::Null,
+                    "new": { "seen": r.seen, "flagged": r.flagged },
                     "request": audit_details,
                     "resulting_seen": r.seen,
                     "resulting_flagged": r.flagged,
                 }),
             ),
-            Err(e) => self.audit.log(
-                "proton_set_flags",
-                &target,
-                "uid_store",
+            Err(e) => self.audit.result(
+                &ticket,
                 "error",
                 &json!({ "request": audit_details, "error": e.to_string() }),
             ),

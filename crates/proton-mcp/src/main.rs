@@ -1062,20 +1062,22 @@ mod tests {
 
         // Verify structured JSON audit log captured write operations + failed moves
         let events = read_audit_events(&audit_path);
-        assert_eq!(events.len(), 5);
-        assert_eq!(events[0]["tool"], "proton_create_draft");
-        assert_eq!(events[0]["outcome"], "success");
-        assert_eq!(events[1]["tool"], "proton_set_flags");
-        assert_eq!(events[1]["outcome"], "success");
-        assert_eq!(events[2]["tool"], "proton_move_message");
-        assert_eq!(events[2]["outcome"], "success");
-        assert_eq!(events[3]["tool"], "proton_move_messages");
-        assert_eq!(events[3]["outcome"], "success");
-        assert_eq!(events[3]["details"]["count"], 1);
-        assert_eq!(events[3]["details"]["source_mailbox"], "INBOX");
-        assert_eq!(events[3]["details"]["destination_mailbox"], "Trash");
-        assert_eq!(events[4]["tool"], "proton_move_message");
-        assert_eq!(events[4]["outcome"], "error");
+        let done: Vec<_> = events.iter().filter(|e| e["phase"] != "intent").collect();
+        assert_eq!(done.len(), 5);
+        assert_eq!(done[0]["tool"], "proton_create_draft");
+        assert_eq!(done[0]["outcome"], "success");
+        assert_eq!(done[1]["tool"], "proton_set_flags");
+        assert_eq!(done[1]["outcome"], "success");
+        assert_eq!(done[2]["tool"], "proton_move_message");
+        assert_eq!(done[2]["outcome"], "success");
+        assert_eq!(done[3]["tool"], "proton_move_messages");
+        assert_eq!(done[3]["outcome"], "success");
+        assert_eq!(done[3]["details"]["count"], 1);
+        assert_eq!(done[3]["details"]["source_mailbox"], "INBOX");
+        assert_eq!(done[3]["details"]["destination_mailbox"], "Trash");
+        assert_eq!(done[4]["tool"], "proton_move_message");
+        assert_eq!(done[4]["outcome"], "error");
+        assert_eq!(events.iter().filter(|e| e["phase"] == "intent").count(), 5);
 
         let _ = std::fs::remove_file(&audit_path);
     }
@@ -1264,11 +1266,12 @@ mod tests {
         assert_eq!(batch_res["unmoved_uids"], json!([101]));
 
         let events = read_audit_events(&audit_path);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["tool"], "proton_move_messages");
-        assert_eq!(events[0]["outcome"], "error");
-        assert_eq!(events[0]["details"]["moved_uids"], json!([102]));
-        assert_eq!(events[0]["details"]["unmoved_uids"], json!([101]));
+        let done: Vec<_> = events.iter().filter(|e| e["phase"] != "intent").collect();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0]["tool"], "proton_move_messages");
+        assert_eq!(done[0]["outcome"], "error");
+        assert_eq!(done[0]["details"]["moved_uids"], json!([102]));
+        assert_eq!(done[0]["details"]["unmoved_uids"], json!([101]));
         let _ = std::fs::remove_file(&audit_path);
     }
 
@@ -1286,9 +1289,10 @@ mod tests {
         let result = reg.get("proton_move_messages").unwrap().call(args).await;
         let events = read_audit_events(&audit_path);
         let _ = std::fs::remove_file(&audit_path);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["outcome"], "error");
-        (result.unwrap(), events[0]["details"].clone())
+        let done: Vec<_> = events.iter().filter(|e| e["phase"] != "intent").collect();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0]["outcome"], "error");
+        (result.unwrap(), done[0]["details"].clone())
     }
 
     #[tokio::test]
@@ -1345,8 +1349,9 @@ mod tests {
             .unwrap();
         assert_eq!(single["moved"], false);
         let events = read_audit_events(&audit_path);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["outcome"], "error");
+        let done: Vec<_> = events.iter().filter(|e| e["phase"] != "intent").collect();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0]["outcome"], "error");
         let _ = std::fs::remove_file(&audit_path);
     }
 

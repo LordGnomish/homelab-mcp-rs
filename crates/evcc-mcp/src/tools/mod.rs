@@ -79,13 +79,20 @@ pub(super) async fn audited_control_with_body(
         return Err(err);
     }
 
+    let intent = json!({
+        "object": target,
+        "old": Value::Null,
+        "new": args_summary,
+        "args": args_summary,
+    });
+    let ticket = audit.intent(tool, target, &action, &intent)?;
     match client
         .request_with_json(method, path, &[], body, false)
         .await
     {
         Ok(result) => {
             let res_val = result.unwrap_or_else(|| json!({ "ok": true }));
-            audit.log(tool, target, &action, "ok", &args_summary);
+            audit.result(&ticket, "ok", &intent);
             Ok(json!({
                 "status": "ok",
                 "tool": tool,
@@ -95,10 +102,13 @@ pub(super) async fn audited_control_with_body(
         }
         Err(err) => {
             let err_details = json!({
+                "object": target,
+                "old": Value::Null,
+                "new": args_summary,
                 "args": args_summary,
                 "error": err.to_string(),
             });
-            audit.log(tool, target, &action, "error", &err_details);
+            audit.result(&ticket, "error", &err_details);
             Err(err)
         }
     }

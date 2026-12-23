@@ -403,6 +403,15 @@ impl ToolHandler for CreateAlbumTool {
         }
 
         let payload = Value::Object(body);
+        let intent = json!({
+            "object": name,
+            "old": Value::Null,
+            "new": payload,
+        });
+        let ticket = self
+            .0
+            .audit()
+            .intent("create_album", &name, "post_album", &intent)?;
         let res = self
             .0
             .request(Method::POST, "/api/albums", &[], Some(&payload))
@@ -410,18 +419,19 @@ impl ToolHandler for CreateAlbumTool {
 
         match res {
             Ok(data) => {
-                self.0
-                    .audit()
-                    .log("create_album", &name, "post_album", "ok", &payload);
+                self.0.audit().result(&ticket, "ok", &intent);
                 Ok(data)
             }
             Err(e) => {
-                self.0.audit().log(
-                    "create_album",
-                    &name,
-                    "post_album",
+                self.0.audit().result(
+                    &ticket,
                     "error",
-                    &json!({ "error": e.to_string() }),
+                    &json!({
+                        "object": name,
+                        "old": Value::Null,
+                        "new": payload,
+                        "error": e.to_string(),
+                    }),
                 );
                 Err(e)
             }
@@ -455,6 +465,18 @@ impl ToolHandler for AddAssetsToAlbumTool {
         let asset_ids = validate_uuid_array(&args, "asset_ids", 500)?;
         let payload = json!({ "ids": asset_ids });
         let path = format!("/api/albums/{album_id}/assets");
+        let intent = json!({
+            "object": album_id,
+            "old": Value::Null,
+            "new": { "ids": asset_ids, "count": asset_ids.len() },
+            "count": asset_ids.len(),
+        });
+        let ticket = self.0.audit().intent(
+            "add_assets_to_album",
+            &album_id,
+            "put_album_assets",
+            &intent,
+        )?;
         let res = self
             .0
             .request(Method::PUT, &path, &[], Some(&payload))
@@ -462,22 +484,19 @@ impl ToolHandler for AddAssetsToAlbumTool {
 
         match res {
             Ok(data) => {
-                self.0.audit().log(
-                    "add_assets_to_album",
-                    &album_id,
-                    "put_album_assets",
-                    "ok",
-                    &json!({ "count": asset_ids.len() }),
-                );
+                self.0.audit().result(&ticket, "ok", &intent);
                 Ok(data)
             }
             Err(e) => {
-                self.0.audit().log(
-                    "add_assets_to_album",
-                    &album_id,
-                    "put_album_assets",
+                self.0.audit().result(
+                    &ticket,
                     "error",
-                    &json!({ "error": e.to_string() }),
+                    &json!({
+                        "object": album_id,
+                        "old": Value::Null,
+                        "new": { "ids": asset_ids, "count": asset_ids.len() },
+                        "error": e.to_string(),
+                    }),
                 );
                 Err(e)
             }

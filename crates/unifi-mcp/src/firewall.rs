@@ -854,15 +854,28 @@ pub async fn create(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
         )));
     }
     let mut id = None;
+    let intent = json!({
+        "site_id": site,
+        "object": request.name,
+        "old": Value::Null,
+        "new": wanted,
+        "sent": wanted,
+        "reason": reason,
+    });
+    let ticket =
+        client
+            .audit()
+            .intent("create_firewall_policy", &request.name, "create", &intent)?;
     let res = store_then_enable(&client, &site, &wanted, &mut id).await;
-    client.audit().log(
-        "create_firewall_policy",
-        &request.name,
-        "create",
+    client.audit().result(
+        &ticket,
         if res.is_ok() { "ok" } else { "error" },
         &json!({
             "site_id": site,
             "policy_id": id,
+            "object": request.name,
+            "old": Value::Null,
+            "new": wanted,
             "sent": wanted,
             "error": res.as_ref().err().map(McpError::to_string),
             "reason": reason,
@@ -1000,7 +1013,6 @@ pub async fn update(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
             "nothing to change: policy {id} already is as asked"
         )));
     }
-    let res = replace(&client, &site, &id, &before, &wanted).await;
     let changed: Map<String, Value> = wanted
         .as_object()
         .into_iter()
@@ -1011,14 +1023,28 @@ pub async fn update(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
             (key.clone(), change)
         })
         .collect();
-    client.audit().log(
-        "update_firewall_policy",
-        &id,
-        "update",
+    let intent = json!({
+        "site_id": site,
+        "policy_name": before["name"],
+        "object": id,
+        "old": before,
+        "new": wanted,
+        "changed": changed,
+        "reason": reason,
+    });
+    let ticket = client
+        .audit()
+        .intent("update_firewall_policy", &id, "update", &intent)?;
+    let res = replace(&client, &site, &id, &before, &wanted).await;
+    client.audit().result(
+        &ticket,
         if res.is_ok() { "ok" } else { "error" },
         &json!({
             "site_id": site,
             "policy_name": before["name"],
+            "object": id,
+            "old": before,
+            "new": wanted,
             "changed": changed,
             "error": res.as_ref().err().map(McpError::to_string),
             "reason": reason,
@@ -1067,6 +1093,17 @@ pub async fn delete(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
     require_supported_network_version(&client).await?;
     let site = client.resolve_site_id(opt_str(&args, "site_id")?).await?;
     let before = guarded(&client, &args, &site, &id, "delete").await?;
+    let intent = json!({
+        "site_id": site,
+        "object": id,
+        "old": before,
+        "new": Value::Null,
+        "deleted": before,
+        "reason": reason,
+    });
+    let ticket = client
+        .audit()
+        .intent("delete_firewall_policy", &id, "delete", &intent)?;
     let write = client
         .local_request(Method::DELETE, &policy_path(&site, Some(&id)), None, None)
         .await;
@@ -1095,13 +1132,14 @@ pub async fn delete(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
             answer_of(&write)
         ))),
     };
-    client.audit().log(
-        "delete_firewall_policy",
-        &id,
-        "delete",
+    client.audit().result(
+        &ticket,
         if res.is_ok() { "ok" } else { "error" },
         &json!({
             "site_id": site,
+            "object": id,
+            "old": before,
+            "new": Value::Null,
             "deleted": before,
             "error": res.as_ref().err().map(McpError::to_string),
             "reason": reason,

@@ -278,8 +278,23 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     }
                     entry["poe_mode"] = json!(poe);
                 }
+                let new_entry = entry.clone();
                 overrides.push(entry);
 
+                let old_entry = port_entry.cloned().unwrap_or(Value::Null);
+                let intent = json!({
+                    "object": target_label,
+                    "old": old_entry,
+                    "new": new_entry,
+                    "confirm_uplink": confirm_uplink,
+                    "reason": reason,
+                });
+                let ticket = c.audit().intent(
+                    "update_switch_port",
+                    &target_label,
+                    "update_port",
+                    &intent,
+                )?;
                 let put_path = format!("/proxy/network/api/s/{s}/rest/device/{}", encode(dev_id));
                 let res = c
                     .local_request(
@@ -290,12 +305,17 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     )
                     .await;
                 let outcome = if res.is_ok() { "ok" } else { "error" };
-                c.audit().log(
-                    "update_switch_port",
-                    &target_label,
-                    "update_port",
+                c.audit().result(
+                    &ticket,
                     outcome,
-                    &json!({ "confirm_uplink": confirm_uplink, "reason": reason }),
+                    &json!({
+                        "object": target_label,
+                        "old": old_entry,
+                        "new": new_entry,
+                        "confirm_uplink": confirm_uplink,
+                        "reason": reason,
+                        "error": res.as_ref().err().map(McpError::to_string),
+                    }),
                 );
                 res
             })
@@ -384,14 +404,35 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
 
                 let put_path = format!("/proxy/network/api/s/{s}/rest/user/{}", encode(user_id));
                 let body = Value::Object(payload);
+                let old = json!({
+                    "use_fixedip": user.get("use_fixedip"),
+                    "fixed_ip": user.get("fixed_ip"),
+                    "network_id": user.get("network_id"),
+                    "name": user.get("name"),
+                    "local_dns_record": user.get("local_dns_record"),
+                });
+                let action = if clear { "clear_fixed_ip" } else { "set_fixed_ip" };
+                let intent = json!({
+                    "object": mac,
+                    "old": old,
+                    "new": body,
+                    "clear": clear,
+                    "reason": reason,
+                });
+                let ticket = c.audit().intent("set_client_fixed_ip", &mac, action, &intent)?;
                 let res = c.local_request(Method::PUT, &put_path, None, Some(&body)).await;
                 let outcome = if res.is_ok() { "ok" } else { "error" };
-                c.audit().log(
-                    "set_client_fixed_ip",
-                    &mac,
-                    if clear { "clear_fixed_ip" } else { "set_fixed_ip" },
+                c.audit().result(
+                    &ticket,
                     outcome,
-                    &json!({ "clear": clear, "reason": reason }),
+                    &json!({
+                        "object": mac,
+                        "old": old,
+                        "new": body,
+                        "clear": clear,
+                        "reason": reason,
+                        "error": res.as_ref().err().map(McpError::to_string),
+                    }),
                 );
                 res
             })
