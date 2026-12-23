@@ -613,7 +613,6 @@ mod tests {
         ProtonConfig {
             bridge_host: "127.0.0.1".to_string(),
             bridge_imap_port: port,
-            bridge_smtp_port: 1025,
             allow_non_loopback: false,
             tls_mode: TlsMode::StartTls,
             tls_server_name: "127.0.0.1".to_string(),
@@ -1200,5 +1199,110 @@ mod tests {
         assert_eq!(events[0]["details"]["moved_uids"], json!([102]));
         assert_eq!(events[0]["details"]["unmoved_uids"], json!([101]));
         let _ = std::fs::remove_file(&audit_path);
+    }
+
+    #[tokio::test]
+    async fn every_tool_is_named_and_cannot_send_to_a_person() {
+        let state = Arc::new(Mutex::new(MockBridgeState::sample()));
+        let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
+        let debug = format!("{cfg:?}");
+        assert!(
+            !debug.to_lowercase().contains("smtp"),
+            "unused SMTP setting must be gone"
+        );
+        let client =
+            Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+
+        let listed: Vec<String> = reg.list().into_iter().map(|d| d.name).collect();
+        let table = [
+            ("proton_list_mailboxes", json!({}), false),
+            (
+                "proton_list_messages",
+                json!({ "mailbox": "INBOX", "limit": 10 }),
+                false,
+            ),
+            (
+                "proton_search_messages",
+                json!({ "mailbox": "INBOX", "from": "alice@example.com" }),
+                false,
+            ),
+            (
+                "proton_get_message",
+                json!({ "mailbox": "INBOX", "uid": 101 }),
+                false,
+            ),
+            (
+                "proton_create_draft",
+                json!({
+                    "to": ["alice@example.com"],
+                    "subject": "Draft only",
+                    "body": "The owner sends this."
+                }),
+                false,
+            ),
+            (
+                "proton_move_message",
+                json!({
+                    "uid": 101,
+                    "uid_validity": 1,
+                    "destination_mailbox": "Archive"
+                }),
+                false,
+            ),
+            (
+                "proton_set_flags",
+                json!({ "uid": 102, "uid_validity": 1, "seen": true }),
+                false,
+            ),
+            (
+                "proton_move_messages",
+                json!({
+                    "uids": [102],
+                    "uid_validity": 1,
+                    "destination_mailbox": "Trash"
+                }),
+                false,
+            ),
+        ];
+
+        assert_eq!(listed.len(), 8);
+        assert_eq!(table.len(), 8);
+        for name in &listed {
+            assert!(
+                table.iter().any(|(tool, _, _)| tool == name),
+                "table must name tool {name}"
+            );
+            assert!(!name.contains("send"), "{name} must not be a send tool");
+        }
+
+        for (tool, args, refused) in table {
+            assert!(!refused, "{tool} is not a refused send path");
+            let handler = reg
+                .get(tool)
+                .unwrap_or_else(|| panic!("missing tool {tool}"));
+            let def = handler.definition();
+            let desc = def.description.to_lowercase();
+            assert!(
+                !desc.contains("smtp") && !desc.contains("send email"),
+                "{tool} must not send to a person"
+            );
+            let result = handler.call(args).await.unwrap_or_else(|e| {
+                panic!("{tool} should run without sending mail, got {e}");
+            });
+            if tool == "proton_create_draft" {
+                assert_eq!(result["appended"], true);
+                assert_eq!(result["mailbox"], "Drafts");
+                assert!(
+                    desc.contains("never sends") || desc.contains("draft"),
+                    "proton_create_draft must stay draft-only"
+                );
+            }
+        }
+
+        assert!(reg.get("proton_send").is_none());
+        assert!(reg.get("proton_send_message").is_none());
     }
 }

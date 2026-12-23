@@ -122,6 +122,14 @@ impl HomeAssistantClient {
             .await
             .is_ok()
     }
+
+    pub fn owner_devices(&self) -> &[String] {
+        &self.config.owner_devices
+    }
+
+    pub fn allowed_actions(&self) -> &[String] {
+        &self.config.allowed_actions
+    }
 }
 
 fn sanitize_error_body(body: &str) -> String {
