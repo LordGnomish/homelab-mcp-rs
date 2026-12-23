@@ -45,7 +45,8 @@ The owner's rule of 23 December 2026. This item comes before all other open item
   - After a create or update, read the rule back and compare it with the request. Report a difference as an error.
   - If a BLOCK rule covers IPv4 only, say so in the answer.
   - Update and delete accept only policies whose origin is `USER_DEFINED`. Anything else, or no origin, is refused.
-- **Done when:** each body is checked in tests against the stored OpenAPI file (see R14), and there is one test per input field that proves the field is in the body.
+  - A new policy is stored switched off, compared, and only then switched on. After an unclear answer the tool looks at the gateway and says what is there. An update keeps every field that it does not know.
+- **Done when:** each body is checked in tests against the published format (see R14), and there is one test per input field that proves the field is in the body.
 
 ### R3. One write switch for all servers (run)
 
@@ -132,7 +133,7 @@ The owner's rule of 23 December 2026. This item comes before all other open item
 ### R14. Test against the vendor's API file (read)
 
 - **Why:** this is the reason R2, R8 and R12 were not noticed. The fake upstreams accept any body.
-- **Must:** store the published OpenAPI file, with its version, for each vendor that has one. In tests, the fake upstream checks path, query and body against it. For Postgres (teslamate-mcp) run the queries against a real database in CI.
+- **Must:** keep an extract of the published OpenAPI file for each vendor that has one: paths, field names, types and limits, made by a script from the file with a pinned SHA-256. Store the vendor's own file or its texts only if its licence allows it. In tests, the fake upstream checks path, query and body against the extract. `crates/unifi-mcp/openapi/` is the example. For Postgres (teslamate-mcp) run the queries against a real database in CI.
 - **Do this together with R2,** then add the other vendors one by one.
 
 ### R22. Proton Mail: addresses, folder names and size (run, except where noted)
@@ -167,6 +168,7 @@ The owner's decision of 23 December 2026: sending is fine, but always with the o
 - **R16. teslamate-mcp** (read): `get_vampire_drain` returns hours per state but no battery loss. Values that cannot be decoded become `null` without a hint (`src/client.rs`).
 - **R17. evcc-mcp** (read): in `set_battery_grid_charge_limit` and `set_loadpoint_vehicle` a missing argument means "delete". Ask for an explicit `clear: true`.
 - **R18. unifi-mcp** (run): `get_isp_metrics` calls a path that no longer exists, the current one is `/v1/isp-metrics/...` (`read.rs:460`). `console_id` is offered by many tools and never used. The published maximum for `limit` is 200, not 500 (`tools/mod.rs:17`).
+- **R24. unifi-mcp** (read): an input `connection_states` for firewall policies. Without it a BLOCK or REJECT policy covers every state and can also stop replies.
 - **R19. Protocol** (run): `notifications/cancelled` must be answered with 202 and no body (`protocol.rs:187`).
 - **R20. Builds and documents** (read): build with `--locked`. Pin the scanner images in `ci.yml` and `security.yml`, they use `latest`. `SECURITY.md` names a different base image than the Dockerfile.
 

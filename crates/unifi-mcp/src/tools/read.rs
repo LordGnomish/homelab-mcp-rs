@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use mcp_core::args::{opt_bool_or, opt_str, req_str};
+use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
 use mcp_core::validate::{validate_id, validate_no_control_chars};
@@ -10,6 +10,7 @@ use urlencoding::encode;
 
 use super::{find_device, page_params, paged_site_schema, site_ref_param};
 use crate::client::UniFiClient;
+use crate::firewall::all_policies;
 
 pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
     // 1. list_consoles
@@ -262,29 +263,29 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             Box::pin(async move {
                 let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
                 let params = page_params(&args)?;
-                let user_only = opt_bool_or(&args, "user_defined_only", false)?;
-                let mut data = c
-                    .integration_get(
-                        &format!("/sites/{}/firewall/policies", encode(&sid)),
-                        Some(&params),
-                    )
-                    .await?;
-                if user_only {
-                    if let Some(arr) = data.get("data").and_then(|v| v.as_array()) {
-                        let filtered: Vec<Value> = arr
-                            .iter()
-                            .filter(|p| {
-                                p.get("metadata")
-                                    .and_then(|m| m.get("origin"))
-                                    .and_then(|o| o.as_str())
-                                    == Some("USER_DEFINED")
-                            })
-                            .cloned()
-                            .collect();
-                        data["data"] = Value::Array(filtered);
-                    }
+                if !opt_bool_or(&args, "user_defined_only", false)? {
+                    return c
+                        .integration_get(
+                            &format!("/sites/{}/firewall/policies", encode(&sid)),
+                            Some(&params),
+                        )
+                        .await;
                 }
-                Ok(data)
+                // Filter first, then cut the page. Otherwise a policy on a later page looks missing.
+                let own = |p: &Value| p["metadata"]["origin"] == "USER_DEFINED";
+                let all = all_policies(&c, &sid, own).await?;
+                let number = |key: &str, default: i64| -> Result<usize, McpError> {
+                    Ok(opt_i64(&args, key)?.unwrap_or(default) as usize)
+                };
+                let (offset, limit) = (number("offset", 0)?, number("limit", 100)?);
+                let data: Vec<&Value> = all.iter().skip(offset).take(limit).collect();
+                Ok(json!({
+                    "offset": offset,
+                    "limit": limit,
+                    "count": data.len(),
+                    "totalCount": all.len(),
+                    "data": data
+                }))
             })
         },
     );

@@ -3,6 +3,8 @@ mod write;
 
 use std::sync::Arc;
 
+pub use write::finish_writes;
+
 use mcp_core::args::{opt_i64, opt_str};
 use mcp_core::error::McpError;
 use mcp_core::protocol::ToolRegistry;
@@ -35,7 +37,7 @@ pub(super) fn site_ref_param(c: &UniFiClient, args: &Value) -> Result<String, Mc
     }
 }
 
-pub(super) fn validate_action_type(val: &str) -> Result<&'static str, McpError> {
+pub(crate) fn validate_action_type(val: &str) -> Result<&'static str, McpError> {
     match val {
         "ALLOW" => Ok("ALLOW"),
         "BLOCK" => Ok("BLOCK"),
@@ -46,7 +48,7 @@ pub(super) fn validate_action_type(val: &str) -> Result<&'static str, McpError> 
     }
 }
 
-pub(super) fn validate_ip_protocol(val: &str) -> Result<&'static str, McpError> {
+pub(crate) fn validate_ip_protocol(val: &str) -> Result<&'static str, McpError> {
     match val {
         "ALL" => Ok("ALL"),
         "TCP" => Ok("TCP"),
@@ -59,7 +61,7 @@ pub(super) fn validate_ip_protocol(val: &str) -> Result<&'static str, McpError> 
     }
 }
 
-pub(super) fn validate_ip_version(val: &str) -> Result<&'static str, McpError> {
+pub(crate) fn validate_ip_version(val: &str) -> Result<&'static str, McpError> {
     match val {
         "IPV4" => Ok("IPV4"),
         "IPV6" => Ok("IPV6"),
