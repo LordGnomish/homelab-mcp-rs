@@ -1,0 +1,7 @@
+vendor: Ubiquiti
+product: UniFi Network
+api: Integration API
+version: 10.2.105
+source: https://developer.ui.com/network/v10.2.105/openapi.json
+file: unifi-network-10.2.105.openapi.json
+note: Documentation example addresses in the stored copy use 192.0.2.0/24.

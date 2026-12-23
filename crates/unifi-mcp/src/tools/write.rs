@@ -1,20 +1,20 @@
 use std::sync::Arc;
 
-use mcp_core::args::{opt_bool, opt_bool_or, opt_i64, opt_str, opt_str_list, req_str};
+use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
-use mcp_core::validate::{
-    validate_id, validate_ipv4, validate_ipv4_or_cidr, validate_mac, validate_no_control_chars,
-    validate_port_spec,
-};
+use mcp_core::validate::{validate_id, validate_ipv4, validate_mac, validate_no_control_chars};
 use reqwest::Method;
 use serde_json::{json, Map, Value};
 use urlencoding::encode;
 
-use super::{
-    find_device, site_ref_param, validate_action_type, validate_ip_protocol, validate_ip_version,
-};
+use super::{find_device, site_ref_param};
 use crate::client::UniFiClient;
+use crate::firewall::{
+    apply_update_fields, build_create_body, compare_policy_to_request, created_policy_id,
+    parse_create_request, policy_path, policy_to_write_body, read_policy,
+    require_supported_network_version, require_user_defined_origin, with_block_note,
+};
 
 pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
     // 21. create_firewall_policy (v2 audited write)
@@ -34,15 +34,14 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 "destination_ips": { "type": "array", "items": { "type": "string" } },
                 "source_network_ids": { "type": "array", "items": { "type": "string" } },
                 "destination_network_ids": { "type": "array", "items": { "type": "string" } },
-                "source_ports": { "type": "array" },
-                "destination_ports": { "type": "array" },
+                "source_ports": { "type": "array", "items": { "type": ["string", "integer"] } },
+                "destination_ports": { "type": "array", "items": { "type": ["string", "integer"] } },
                 "ip_protocol": { "type": "string", "enum": ["ALL", "TCP", "UDP", "TCP_UDP", "ICMP"], "default": "ALL" },
                 "ip_version": { "type": "string", "enum": ["IPV4", "IPV6", "IPV4_AND_IPV6"], "default": "IPV4" },
                 "allow_return_traffic": { "type": "boolean", "default": true },
                 "enabled": { "type": "boolean", "default": true },
                 "logging_enabled": { "type": "boolean", "default": true },
                 "description": { "type": "string", "default": "" },
-                "index": { "type": "integer" },
                 "site_id": { "type": "string" },
                 "reason": { "type": "string", "default": "" }
             },
@@ -52,84 +51,39 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
         |c, args| {
             Box::pin(async move {
                 c.require_local("create_firewall_policy")?;
-                let name = validate_no_control_chars(req_str(&args, "name")?, "name", 128)?;
-                if name.is_empty() {
-                    return Err(McpError::Validation("name must not be empty".to_string()));
-                }
-                let action_type = validate_action_type(req_str(&args, "action_type")?)?;
-                let src_zone = validate_id(req_str(&args, "source_zone_id")?, "source_zone_id")?;
-                let dst_zone = validate_id(
-                    req_str(&args, "destination_zone_id")?,
-                    "destination_zone_id",
-                )?;
-                let ip_proto =
-                    validate_ip_protocol(opt_str(&args, "ip_protocol")?.unwrap_or("ALL"))?;
-                let ip_ver = validate_ip_version(opt_str(&args, "ip_version")?.unwrap_or("IPV4"))?;
-                let allow_return = opt_bool_or(&args, "allow_return_traffic", true)?;
-                let enabled = opt_bool_or(&args, "enabled", true)?;
-                let logging = opt_bool_or(&args, "logging_enabled", true)?;
-                let desc = validate_no_control_chars(
-                    opt_str(&args, "description")?.unwrap_or(""),
-                    "description",
-                    512,
-                )?;
+                require_supported_network_version(&c).await?;
+                let req = parse_create_request(&args)?;
+                let payload = build_create_body(&req)?;
                 let reason = validate_no_control_chars(
                     opt_str(&args, "reason")?.unwrap_or(""),
                     "reason",
                     256,
                 )?;
-
-                let mut src_obj = json!({ "zoneId": src_zone });
-                if let Some(ips) = opt_str_list(&args, "source_ips")? {
-                    let validated: Result<Vec<String>, McpError> = ips
-                        .iter()
-                        .map(|i| validate_ipv4_or_cidr(i, "source_ips"))
-                        .collect();
-                    src_obj["trafficFilter"] = json!({ "type": "IP_ADDRESS", "ipAddressFilter": { "type": "IP_ADDRESSES", "items": validated? } });
-                }
-                let mut dst_obj = json!({ "zoneId": dst_zone });
-                if let Some(ips) = opt_str_list(&args, "destination_ips")? {
-                    let validated: Result<Vec<String>, McpError> = ips
-                        .iter()
-                        .map(|i| validate_ipv4_or_cidr(i, "destination_ips"))
-                        .collect();
-                    dst_obj["trafficFilter"] = json!({ "type": "IP_ADDRESS", "ipAddressFilter": { "type": "IP_ADDRESSES", "items": validated? } });
-                }
-                if let Some(ports) = opt_str_list(&args, "destination_ports")? {
-                    let validated: Result<Vec<String>, McpError> =
-                        ports.iter().map(|p| validate_port_spec(p)).collect();
-                    dst_obj["portFilter"] = json!({ "items": validated? });
-                }
-
-                let mut payload = json!({
-                    "name": name,
-                    "enabled": enabled,
-                    "description": desc,
-                    "loggingEnabled": logging,
-                    "action": { "type": action_type, "allowReturnTraffic": allow_return },
-                    "source": src_obj,
-                    "destination": dst_obj,
-                    "ipProtocolScope": { "ipVersion": ip_ver, "protocolFilter": { "type": ip_proto } }
-                });
-                if let Some(idx) = opt_i64(&args, "index")? {
-                    payload["index"] = json!(idx);
-                }
-
                 let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
-                let path = format!(
-                    "/proxy/network/integration/v1/sites/{}/firewall/policies",
-                    encode(&sid)
-                );
-                let res = c
+                let path = policy_path(&sid, None);
+                let created = c
                     .local_request(Method::POST, &path, None, Some(&payload))
                     .await;
+                let res = match created {
+                    Ok(created) => match created_policy_id(&created) {
+                        Ok(pid) => match read_policy(&c, &sid, &pid).await {
+                            Ok(stored) => match compare_policy_to_request(&payload, &stored) {
+                                Ok(()) => Ok(with_block_note(stored)),
+                                Err(e) => Err(e),
+                            },
+                            Err(e) => Err(e),
+                        },
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                };
                 let outcome = if res.is_ok() { "ok" } else { "error" };
                 c.audit().log(
                     "create_firewall_policy",
-                    &name,
+                    &req.name,
                     "create",
                     outcome,
-                    &json!({ "site_id": sid, "action_type": action_type, "reason": reason }),
+                    &json!({ "site_id": sid, "action_type": req.action_type, "reason": reason }),
                 );
                 res
             })
@@ -152,7 +106,6 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 "logging_enabled": { "type": "boolean" },
                 "action_type": { "type": "string", "enum": ["ALLOW", "BLOCK", "REJECT"] },
                 "allow_return_traffic": { "type": "boolean" },
-                "index": { "type": "integer" },
                 "site_id": { "type": "string" },
                 "confirm_protected": { "type": "boolean", "default": false },
                 "reason": { "type": "string", "default": "" }
@@ -163,33 +116,23 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
         |c, args| {
             Box::pin(async move {
                 c.require_local("update_firewall_policy")?;
+                require_supported_network_version(&c).await?;
                 let pid = validate_id(req_str(&args, "policy_id")?, "policy_id")?;
                 let confirm_protected = opt_bool_or(&args, "confirm_protected", false)?;
                 let reason = validate_no_control_chars(opt_str(&args, "reason")?.unwrap_or(""), "reason", 256)?;
                 let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
-                let path = format!(
-                    "/proxy/network/integration/v1/sites/{}/firewall/policies/{}",
-                    encode(&sid),
-                    encode(&pid)
-                );
+                let path = policy_path(&sid, Some(&pid));
 
-                let mut current = c.local_request(Method::GET, &path, None, None).await?;
-                let origin = current
-                    .get("metadata")
-                    .and_then(|m| m.get("origin"))
-                    .and_then(|o| o.as_str())
-                    .unwrap_or("");
-                if origin == "SYSTEM_DEFINED" {
+                let current = read_policy(&c, &sid, &pid).await?;
+                if let Err(err) = require_user_defined_origin(&current, "update") {
                     c.audit().log(
                         "update_firewall_policy",
                         &pid,
                         "update",
                         "blocked",
-                        &json!({ "reason": "SYSTEM_DEFINED policy cannot be modified" }),
+                        &json!({ "reason": "only USER_DEFINED policies can be updated" }),
                     );
-                    return Err(McpError::Forbidden(
-                        "Refused to modify SYSTEM_DEFINED firewall policy".to_string(),
-                    ));
+                    return Err(err);
                 }
 
                 let cur_name = current
@@ -210,29 +153,20 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     )));
                 }
 
-                if let Some(en) = opt_bool(&args, "enabled")? {
-                    current["enabled"] = json!(en);
-                }
-                if let Some(n) = opt_str(&args, "name")? {
-                    current["name"] = json!(validate_no_control_chars(n, "name", 128)?);
-                }
-                if let Some(d) = opt_str(&args, "description")? {
-                    current["description"] = json!(validate_no_control_chars(d, "description", 512)?);
-                }
-                if let Some(log_en) = opt_bool(&args, "logging_enabled")? {
-                    current["loggingEnabled"] = json!(log_en);
-                }
-                if let Some(at) = opt_str(&args, "action_type")? {
-                    current["action"]["type"] = json!(validate_action_type(at)?);
-                }
-                if let Some(ret) = opt_bool(&args, "allow_return_traffic")? {
-                    current["action"]["allowReturnTraffic"] = json!(ret);
-                }
-                if let Some(idx) = opt_i64(&args, "index")? {
-                    current["index"] = json!(idx);
-                }
+                let mut payload = policy_to_write_body(&current)?;
+                apply_update_fields(&mut payload, &args)?;
 
-                let res = c.local_request(Method::PUT, &path, None, Some(&current)).await;
+                let put = c.local_request(Method::PUT, &path, None, Some(&payload)).await;
+                let res = match put {
+                    Ok(_) => match read_policy(&c, &sid, &pid).await {
+                        Ok(stored) => match compare_policy_to_request(&payload, &stored) {
+                            Ok(()) => Ok(with_block_note(stored)),
+                            Err(e) => Err(e),
+                        },
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                };
                 let outcome = if res.is_ok() { "ok" } else { "error" };
                 c.audit().log(
                     "update_firewall_policy",
@@ -266,33 +200,23 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
         |c, args| {
             Box::pin(async move {
                 c.require_local("delete_firewall_policy")?;
+                require_supported_network_version(&c).await?;
                 let pid = validate_id(req_str(&args, "policy_id")?, "policy_id")?;
                 let confirm_protected = opt_bool_or(&args, "confirm_protected", false)?;
                 let reason = validate_no_control_chars(opt_str(&args, "reason")?.unwrap_or(""), "reason", 256)?;
                 let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
-                let path = format!(
-                    "/proxy/network/integration/v1/sites/{}/firewall/policies/{}",
-                    encode(&sid),
-                    encode(&pid)
-                );
+                let path = policy_path(&sid, Some(&pid));
 
-                let current = c.local_request(Method::GET, &path, None, None).await?;
-                let origin = current
-                    .get("metadata")
-                    .and_then(|m| m.get("origin"))
-                    .and_then(|o| o.as_str())
-                    .unwrap_or("");
-                if origin == "SYSTEM_DEFINED" {
+                let current = read_policy(&c, &sid, &pid).await?;
+                if let Err(err) = require_user_defined_origin(&current, "delete") {
                     c.audit().log(
                         "delete_firewall_policy",
                         &pid,
                         "delete",
                         "blocked",
-                        &json!({ "reason": "SYSTEM_DEFINED policy cannot be deleted" }),
+                        &json!({ "reason": "only USER_DEFINED policies can be deleted" }),
                     );
-                    return Err(McpError::Forbidden(
-                        "Refused to delete SYSTEM_DEFINED firewall policy".to_string(),
-                    ));
+                    return Err(err);
                 }
 
                 let cur_name = current
@@ -313,7 +237,21 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     )));
                 }
 
-                let res = c.local_request(Method::DELETE, &path, None, None).await;
+                let deleted = c.local_request(Method::DELETE, &path, None, None).await;
+                let res = match deleted {
+                    Ok(_) => match read_policy(&c, &sid, &pid).await {
+                        Err(McpError::Upstream { status: 404, .. }) => {
+                            Ok(json!({ "deleted": true, "id": pid }))
+                        }
+                        Ok(_) => Err(McpError::Upstream {
+                            status: 502,
+                            message: "UniFi still returned the firewall policy after delete"
+                                .to_string(),
+                        }),
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                };
                 let outcome = if res.is_ok() { "ok" } else { "error" };
                 c.audit().log(
                     "delete_firewall_policy",
