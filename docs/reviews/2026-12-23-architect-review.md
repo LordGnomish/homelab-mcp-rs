@@ -148,19 +148,25 @@ The owner's rule of 23 December 2026. This item comes before all other open item
 
 ### R23. Send after the owner's approval
 
-The owner's decision of 23 December 2026: sending is fine, but always with the owner's approval. W13 in `whatsapp-mcp` follows the same rules.
+The owner's decision of 23 December 2026: sending is fine, but always with the owner's approval. This text became more precise on the same day, after the first page of this kind was built and tried in a real browser.
 
 - **Where:** `crates/mcp-core` for the queue and the page, `crates/proton-mcp` as the first server that uses them.
-- **How it feels:** the assistant prepares a mail and gives the owner a link. The owner opens a small page, sees who gets what, and presses send. Nothing else can send.
-- **Must:**
-  - A tool that wants to reach a person stores the message in the server and answers with an id and the address of the page. It sends nothing. Receivers, subject, text and attachments cannot be changed afterwards. An entry expires, and the number of waiting entries is limited.
-  - The page belongs to the server that sends and has its own address. It shows all receivers, the subject and the full text as plain text, and the buttons send and reject.
-  - Only the owner gets in. The server checks the Cloudflare Access token itself: signature, audience, issuer, time, and the owner's e-mail address from the settings. A service token carries no e-mail address and is refused. The MCP token does not work there. Without these settings nothing can be approved.
-  - A button works only with a one-time value from the page. The page cannot be shown inside another page.
-  - Send means exactly the stored message, once. Two clicks at the same time send one message.
+- **How it feels:** the assistant prepares a mail and gives the owner a link. The owner opens a small page, sees who gets what, presses send and confirms once. Nothing else can send.
+- **Must, the tool:** a tool that wants to reach a person stores the message in the server and answers with an id and the address of the page. It sends nothing. Receivers, subject, text and attachments cannot be changed afterwards. An entry expires after 30 minutes, and at most ten are waiting, also with many requests at once. The limit is checked before anything goes upstream.
+- **Must, who gets in:**
+  - The page belongs to the server that sends. It has its own host name and its own Cloudflare Access application, and it answers only there. `/mcp` never answers there and refuses a token that carries the audience of the page.
+  - The server checks the Access token itself: signature, audience, issuer, time, and the owner's e-mail address from the settings. A service token, the MCP token and every request with an `Authorization` header are refused. Without complete settings nothing can be approved, and settings that cannot work stop the start.
+  - Signing keys that are withdrawn end within the hour. A failed download of the keys does not lock the owner out, and the page says that the login cannot be checked right now.
+- **Must, what the owner sees:**
+  - All receivers with name and address, the subject, the full text and the names and sizes of the attachments, as plain text and wrapped on a phone. Long gaps and characters that a screen does not show are marked, in names too.
+  - Two steps, and a No in both. The button of the second step stands at another place. The buttons rest for a second after the page came up, and again after a press on a resting button. The page cannot be shown inside another page.
+  - The page is true at every moment: what is missing, what is on its way, and one of three results: sent, nothing was sent (only if that is certain), or not certain. It says the same after a second press, a reload and a restart.
+- **Must, sending:**
+  - Both steps need a one-time value from the page. Send means exactly the stored message, once, also with two presses at the same time.
+  - From the last press on it does not matter what the browser does. The send has its own time limit, and the result is always written down.
   - "The owner said yes" in a tool call is not an approval, because the server cannot know who said it.
-  - Every step is in the audit log, without the text.
-- **Done when:** tests show that nothing goes out without the page, with a service token, with the MCP token, with another e-mail address, with a bad signature, without the one-time value and after the time limit. An approved message goes out once.
+- **Must, traces:** the audit log has the request, a decision that counted, and the result, with the id and without the text. Text, receivers and attachments are deleted after the decision or the time limit, and after one day for "not certain".
+- **Done when:** tests run login, page and queue together and replace only the calls upstream. Nothing goes out without the page, with a service token, with the MCP token, with another e-mail address, with a bad signature, without the one-time value and after the time limit. An approved message goes out once. CI counts every step from the button to the call that sends, so a tool that approves by itself turns it red. Both buttons were tried in a real browser at phone size.
 
 ## Later
 
