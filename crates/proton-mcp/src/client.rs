@@ -215,12 +215,22 @@ impl ProtonClient {
         session.logout().await;
 
         match &res {
-            Ok(_) => self.audit.log(
+            Ok(r) if r.moved => self.audit.log(
                 "proton_move_message",
                 &target,
                 "uid_move",
                 "success",
                 &audit_details,
+            ),
+            Ok(r) => self.audit.log(
+                "proton_move_message",
+                &target,
+                "uid_move",
+                "error",
+                &json!({
+                    "request": audit_details,
+                    "error": r.error.as_deref().unwrap_or("the message is still in the source mailbox"),
+                }),
             ),
             Err(e) => self.audit.log(
                 "proton_move_message",
@@ -302,6 +312,8 @@ impl ProtonClient {
                     "count": r.moved_count,
                     "moved_uids": r.moved_uids,
                     "unmoved_uids": r.unmoved_uids,
+                    "unknown_uids": r.unknown_uids,
+                    "error": r.error,
                 }),
             ),
             Err(e) => self.audit.log(

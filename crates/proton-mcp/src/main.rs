@@ -49,13 +49,13 @@ mod tests {
 
     use crate::client::ProtonClient;
     use crate::config::{build_tls_client_config, validate_bridge_host, ProtonConfig, TlsMode};
-    use crate::imap::{chunk_uids, format_uid_set, newest_sequence_range};
+    use crate::imap::{chunk_uids, format_uid_set};
     use crate::tools;
     use crate::validate::{
         build_rfc5322_draft, format_imap_quoted, strip_html_to_text, validate_email_address,
         validate_header_value, validate_iso_date_to_imap, validate_limit, validate_mailbox,
         validate_message_id, validate_offset, validate_search_term, validate_uid,
-        validate_uid_batch,
+        validate_uid_batch, validate_uid_validity,
     };
     use crate::SERVICE_NAME;
 
@@ -94,6 +94,22 @@ mod tests {
         uid_validity: u32,
         commands: Vec<String>,
         partial_move: bool,
+        /// Like Bridge after its first sync, which runs from the newest message to the oldest.
+        newest_has_lowest_uid: bool,
+        move_answer: MoveAnswer,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum MoveAnswer {
+        Ok,
+        /// From this `UID MOVE` on (1 = the first) the answer is NO and the source
+        /// still shows everything. Bridge does this when a call to Proton fails, also
+        /// if Proton has moved a part: it shows that only after its next sync.
+        NoFrom(usize),
+        ConnectionLost,
+        /// Bridge does this for a target under `Labels/`: it adds the label and
+        /// answers OK, and the message stays in the source.
+        OnlyLabelled,
     }
 
     fn parse_imap_id_set(spec: &str) -> Vec<u32> {
@@ -190,6 +206,8 @@ mod tests {
                 uid_validity: 1,
                 commands: Vec::new(),
                 partial_move: false,
+                newest_has_lowest_uid: false,
+                move_answer: MoveAnswer::Ok,
             }
         }
 
@@ -399,11 +417,14 @@ mod tests {
                             let _ = reader.get_mut().write_all(out.as_bytes()).await;
                         } else if upper.starts_with("EXAMINE ") || upper.starts_with("SELECT ") {
                             let mb = rest.split('"').nth(1).unwrap_or("INBOX").to_string();
-                            let (exists, uid_validity) = {
+                            let (exists, code) = {
                                 let st = state.lock().await;
                                 (
                                     st.mailboxes.get(&mb).map(Vec::len).unwrap_or(0),
-                                    st.uid_validity,
+                                    match st.uid_validity {
+                                        0 => String::new(),
+                                        n => format!("* OK [UIDVALIDITY {n}] UIDs valid\r\n"),
+                                    },
                                 )
                             };
                             selected = Some(mb);
@@ -411,7 +432,7 @@ mod tests {
                                 .get_mut()
                                 .write_all(
                                     format!(
-                                        "* {exists} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY {uid_validity}] UIDs valid\r\n{tag} OK selected\r\n"
+                                        "* {exists} EXISTS\r\n* 0 RECENT\r\n{code}{tag} OK selected\r\n"
                                     )
                                     .as_bytes(),
                                 )
@@ -452,6 +473,13 @@ mod tests {
                             let wanted = parse_imap_id_set(id_part);
                             let wants_body =
                                 upper.contains("BODY.PEEK[]") || upper.contains("HEADER.FIELDS");
+                            if upper.ends_with("(UID)") {
+                                // A server may report other messages at any time.
+                                let _ = reader
+                                    .get_mut()
+                                    .write_all(b"* 99 FETCH (UID 999 FLAGS (\\Seen))\r\n")
+                                    .await;
+                            }
                             for (idx, m) in msgs.iter().enumerate() {
                                 let seq = (idx as u32) + 1;
                                 let matched = if by_uid {
@@ -463,9 +491,11 @@ mod tests {
                                     continue;
                                 }
                                 let flags_str = m.flags.join(" ");
+                                let older = u32::from(st.newest_has_lowest_uid) * m.uid;
+                                let year = 2026 - older;
                                 if wants_body {
                                     let head = format!(
-                                        "* {} FETCH (UID {} FLAGS ({flags_str}) INTERNALDATE \"22-Dec-2026 10:00:00 +0000\" RFC822.SIZE {} BODY[] {{{}}}\r\n",
+                                        "* {} FETCH (UID {} FLAGS ({flags_str}) INTERNALDATE \"22-Dec-{year} 10:00:00 +0000\" RFC822.SIZE {} BODY[] {{{}}}\r\n",
                                         idx + 1,
                                         m.uid,
                                         m.raw.len(),
@@ -476,7 +506,7 @@ mod tests {
                                     let _ = reader.get_mut().write_all(b")\r\n").await;
                                 } else {
                                     let line = format!(
-                                        "* {} FETCH (UID {} FLAGS ({flags_str}))\r\n",
+                                        "* {} FETCH (UID {} FLAGS ({flags_str}) INTERNALDATE \"22-Dec-{year} 10:00:00 +0000\")\r\n",
                                         idx + 1,
                                         m.uid
                                     );
@@ -487,6 +517,8 @@ mod tests {
                                 .get_mut()
                                 .write_all(format!("{tag} OK FETCH completed\r\n").as_bytes())
                                 .await;
+                            // Without this, more than about 128 lines stay in the TLS buffer.
+                            let _ = reader.get_mut().flush().await;
                         } else if upper.starts_with("APPEND ") {
                             let lit_len: usize = trimmed
                                 .rsplit('{')
@@ -525,13 +557,23 @@ mod tests {
                             let mut st = state.lock().await;
                             let mut moved_any = false;
                             let partial = st.partial_move;
+                            let answer = st.move_answer;
+                            let moves = st.commands.iter();
+                            let nth = moves.filter(|c| c.starts_with("UID MOVE ")).count();
+                            if matches!(answer, MoveAnswer::NoFrom(first) if nth >= first) {
+                                let line = format!("{tag} NO labeling messages failed\r\n");
+                                let _ = reader.get_mut().write_all(line.as_bytes()).await;
+                                continue;
+                            }
                             if let Some(src_msgs) = st.mailboxes.get_mut(&src) {
                                 let mut kept = Vec::new();
                                 let mut moved = Vec::new();
                                 let mut skipped_partial = false;
                                 for m in src_msgs.drain(..) {
                                     if wanted.contains(&m.uid) {
-                                        if partial && !skipped_partial {
+                                        if answer == MoveAnswer::OnlyLabelled {
+                                            kept.push(m);
+                                        } else if partial && !skipped_partial {
                                             skipped_partial = true;
                                             kept.push(m);
                                         } else {
@@ -545,7 +587,10 @@ mod tests {
                                 moved_any = !moved.is_empty();
                                 st.mailboxes.entry(dest).or_default().extend(moved);
                             }
-                            if moved_any {
+                            if answer == MoveAnswer::ConnectionLost {
+                                return;
+                            }
+                            if answer == MoveAnswer::OnlyLabelled || moved_any {
                                 let _ = reader
                                     .get_mut()
                                     .write_all(format!("{tag} OK MOVE completed\r\n").as_bytes())
@@ -709,6 +754,8 @@ mod tests {
         assert!(validate_uid(0).is_err());
         assert!(validate_uid(-5).is_err());
         assert!(validate_uid((u32::MAX as i64) + 1).is_err());
+        let too_large = validate_uid_validity((u32::MAX as i64) + 1).unwrap_err();
+        assert!(too_large.to_string().contains("uid_validity"));
 
         assert_eq!(validate_limit(None, 20, 50).unwrap(), 20);
         assert_eq!(validate_limit(Some(50), 20, 50).unwrap(), 50);
@@ -727,10 +774,7 @@ mod tests {
     }
 
     #[test]
-    fn sequence_range_and_uid_set_helpers() {
-        assert_eq!(newest_sequence_range(0, 20, 0), None);
-        assert_eq!(newest_sequence_range(8, 20, 0), Some((1, 8)));
-        assert_eq!(newest_sequence_range(40_000, 25, 0), Some((39_976, 40_000)));
+    fn uid_set_helpers() {
         assert_eq!(format_uid_set(&[10, 11, 12, 20]), "10:12,20");
         assert_eq!(chunk_uids(&(1..=3).collect::<Vec<_>>(), 500).len(), 1);
     }
@@ -1092,6 +1136,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn newest_first_goes_by_date_not_by_number() {
+        let mut state = MockBridgeState::with_inbox_count(20);
+        state.newest_has_lowest_uid = true;
+        let bridge = spawn_mock_starttls_bridge(Arc::new(Mutex::new(state))).await;
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
+        let client = ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap();
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, Arc::new(client));
+        let list = "proton_list_messages";
+        for (tool, args, newest) in [
+            (list, json!({ "limit": 3 }), [1, 2, 3]),
+            (list, json!({ "limit": 3, "offset": 2 }), [3, 4, 5]),
+            (list, json!({ "limit": 3, "unseen_only": true }), [1, 3, 5]),
+            (
+                "proton_search_messages",
+                json!({ "from": "notices", "limit": 3 }),
+                [1, 2, 3],
+            ),
+        ] {
+            let result = reg.get(tool).unwrap().call(args.clone()).await.unwrap();
+            let messages = result["messages"].as_array().unwrap().iter();
+            let uids: Vec<u64> = messages.map(|m| m["uid"].as_u64().unwrap()).collect();
+            assert_eq!(uids, newest, "{tool} {args}");
+        }
+    }
+
+    #[tokio::test]
     async fn stale_uid_validity_refuses_move_and_flag_without_write() {
         let state = Arc::new(Mutex::new(MockBridgeState::sample()));
         let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
@@ -1199,6 +1270,121 @@ mod tests {
         assert_eq!(events[0]["details"]["moved_uids"], json!([102]));
         assert_eq!(events[0]["details"]["unmoved_uids"], json!([101]));
         let _ = std::fs::remove_file(&audit_path);
+    }
+
+    /// Moves `uids` to Trash with a Bridge that behaves as `state` says.
+    /// Returns the answer and the details of the audit line.
+    async fn move_with(state: MockBridgeState, uids: &[u32], name: &str) -> (Value, Value) {
+        let bridge = spawn_mock_starttls_bridge(Arc::new(Mutex::new(state))).await;
+        let audit_path = test_audit_path(name);
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
+        let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
+        let client = Arc::new(ProtonClient::from_config(cfg, audit).unwrap());
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        let args = json!({ "uids": uids, "uid_validity": 1, "destination_mailbox": "Trash" });
+        let result = reg.get("proton_move_messages").unwrap().call(args).await;
+        let events = read_audit_events(&audit_path);
+        let _ = std::fs::remove_file(&audit_path);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["outcome"], "error");
+        (result.unwrap(), events[0]["details"].clone())
+    }
+
+    #[tokio::test]
+    async fn failed_move_is_reported_as_unknown_not_as_unmoved() {
+        for answer in [MoveAnswer::NoFrom(1), MoveAnswer::ConnectionLost] {
+            let mut state = MockBridgeState::sample();
+            state.move_answer = answer;
+            let (result, audit) = move_with(state, &[101, 102], "failed-move").await;
+            assert_eq!(result["moved"], false);
+            assert!(result["error"].as_str().unwrap().contains("not certain"));
+            for told in [result, audit] {
+                assert_eq!(told["moved_uids"], json!([]), "{told}");
+                assert_eq!(told["unmoved_uids"], json!([]), "{told}");
+                assert_eq!(told["unknown_uids"], json!([101, 102]), "{told}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failure_in_the_middle_leaves_only_one_command_in_doubt() {
+        let mut state = MockBridgeState::with_inbox_count(400);
+        state.move_answer = MoveAnswer::NoFrom(2);
+        let uids: Vec<u32> = (1..=400).collect();
+        let (result, audit) = move_with(state, &uids, "failed-second").await;
+        for told in [result, audit] {
+            assert_eq!(told["moved_uids"], json!(uids[..150]));
+            assert_eq!(told["unknown_uids"], json!(uids[150..300]));
+            assert_eq!(told["unmoved_uids"], json!(uids[300..]));
+        }
+    }
+
+    #[tokio::test]
+    async fn message_that_stays_is_never_reported_as_moved() {
+        let mut state = MockBridgeState::sample();
+        state.move_answer = MoveAnswer::OnlyLabelled;
+        let (batch, _) = move_with(state, &[101, 102], "label-batch").await;
+        assert_eq!(batch["moved"], false);
+        assert_eq!(batch["unmoved_uids"], json!([101, 102]));
+
+        let state = Arc::new(Mutex::new(MockBridgeState::sample()));
+        state.lock().await.move_answer = MoveAnswer::OnlyLabelled;
+        let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
+        let audit_path = test_audit_path("label-single");
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
+        let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
+        let client = Arc::new(ProtonClient::from_config(cfg, audit).unwrap());
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        let single = reg
+            .get("proton_move_message")
+            .unwrap()
+            .call(json!({ "uid": 101, "uid_validity": 1, "destination_mailbox": "Archive" }))
+            .await
+            .unwrap();
+        assert_eq!(single["moved"], false);
+        let events = read_audit_events(&audit_path);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["outcome"], "error");
+        let _ = std::fs::remove_file(&audit_path);
+    }
+
+    #[tokio::test]
+    async fn missing_uid_validity_refuses_every_write() {
+        let state = Arc::new(Mutex::new(MockBridgeState::sample()));
+        state.lock().await.uid_validity = 0;
+        let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
+        let client =
+            Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        for (tool, args) in [
+            (
+                "proton_move_message",
+                json!({ "uid": 101, "uid_validity": 1, "destination_mailbox": "Archive" }),
+            ),
+            (
+                "proton_move_messages",
+                json!({ "uids": [101], "uid_validity": 1, "destination_mailbox": "Archive" }),
+            ),
+            (
+                "proton_set_flags",
+                json!({ "uid": 101, "uid_validity": 1, "seen": true }),
+            ),
+        ] {
+            let result = reg.get(tool).unwrap().call(args).await;
+            let text = result.unwrap_err().to_string();
+            assert!(text.contains("UIDVALIDITY"), "{tool}: {text}");
+        }
+        let commands = state.lock().await.commands.clone();
+        assert!(
+            !commands
+                .iter()
+                .any(|c| c.starts_with("UID MOVE ") || c.starts_with("UID STORE ")),
+            "{commands:?}"
+        );
     }
 
     #[tokio::test]

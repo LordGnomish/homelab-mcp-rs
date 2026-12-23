@@ -71,6 +71,13 @@ pub fn validate_uid(uid: i64) -> Result<u32, McpError> {
     Ok(uid as u32)
 }
 
+/// The UIDVALIDITY that came with a listed message, 1..=u32::MAX.
+pub fn validate_uid_validity(value: i64) -> Result<u32, McpError> {
+    validate_uid(value).map_err(|_| {
+        McpError::Validation(format!("uid_validity must be between 1 and {}", u32::MAX))
+    })
+}
+
 /// Validate bounded pagination limit (1..=max).
 pub fn validate_limit(limit: Option<i64>, default: usize, max: usize) -> Result<usize, McpError> {
     match limit {

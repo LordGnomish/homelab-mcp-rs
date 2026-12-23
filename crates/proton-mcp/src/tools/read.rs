@@ -40,7 +40,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
         reg,
         client,
         "proton_list_messages",
-        "List recent messages in a Proton Mail mailbox (newest first, bounded limit 1..50).",
+        "List recent messages in a Proton Mail mailbox (newest first by arrival date, bounded limit 1..50).",
         json!({
             "type": "object",
             "properties": {
@@ -93,7 +93,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
         reg,
         client,
         "proton_search_messages",
-        "Search messages in a Proton Mail mailbox by sender, subject, text, and/or ISO date range (YYYY-MM-DD).",
+        "Search messages in a Proton Mail mailbox by sender, subject, text, and/or ISO date range (YYYY-MM-DD). Returns the newest matches by arrival date.",
         json!({
             "type": "object",
             "properties": {

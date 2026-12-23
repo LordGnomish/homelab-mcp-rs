@@ -9,7 +9,8 @@ use serde_json::Value;
 use crate::client::{to_json_value, DraftRequest, ProtonClient};
 use crate::validate::{
     validate_email_address, validate_email_list, validate_header_value, validate_mailbox,
-    validate_message_id, validate_uid, validate_uid_batch, MAX_MOVE_UIDS, MAX_SUBJECT_LEN,
+    validate_message_id, validate_uid, validate_uid_batch, validate_uid_validity, MAX_MOVE_UIDS,
+    MAX_SUBJECT_LEN,
 };
 
 pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
@@ -141,7 +142,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
             Box::pin(async move {
                 let source = validate_mailbox(opt_str(&args, "source_mailbox")?.unwrap_or("INBOX"))?;
                 let uid = validate_uid(req_i64(&args, "uid")?)?;
-                let uid_validity = validate_uid(req_i64(&args, "uid_validity")?)?;
+                let uid_validity = validate_uid_validity(req_i64(&args, "uid_validity")?)?;
                 let dest = validate_mailbox(req_str(&args, "destination_mailbox")?)?;
                 let result = c.move_message(&source, uid, uid_validity, &dest).await?;
                 to_json_value(result)
@@ -154,7 +155,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
         reg,
         client,
         "proton_move_messages",
-        "Move up to 500 messages by UID from source_mailbox to an existing destination_mailbox. Requires uid_validity from the listing that produced the UIDs. Uses RFC 6851 UID MOVE and never performs permanent EXPUNGE.",
+        "Move up to 500 messages by UID from source_mailbox to an existing destination_mailbox. Requires uid_validity from the listing that produced the UIDs. If a part fails, unknown_uids names the messages whose outcome is not certain: list the source again after a minute before you repeat or report anything about them. Uses RFC 6851 UID MOVE and never performs permanent EXPUNGE.",
         json!({
             "type": "object",
             "properties": {
@@ -186,7 +187,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
             Box::pin(async move {
                 let source = validate_mailbox(opt_str(&args, "source_mailbox")?.unwrap_or("INBOX"))?;
                 let uids = validate_uid_batch(&req_uid_list(&args, "uids")?)?;
-                let uid_validity = validate_uid(req_i64(&args, "uid_validity")?)?;
+                let uid_validity = validate_uid_validity(req_i64(&args, "uid_validity")?)?;
                 let dest = validate_mailbox(req_str(&args, "destination_mailbox")?)?;
                 let result = c
                     .move_messages(&source, &uids, uid_validity, &dest)
@@ -235,7 +236,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
             Box::pin(async move {
                 let mailbox = validate_mailbox(opt_str(&args, "mailbox")?.unwrap_or("INBOX"))?;
                 let uid = validate_uid(req_i64(&args, "uid")?)?;
-                let uid_validity = validate_uid(req_i64(&args, "uid_validity")?)?;
+                let uid_validity = validate_uid_validity(req_i64(&args, "uid_validity")?)?;
                 let seen = opt_bool(&args, "seen")?;
                 let flagged = opt_bool(&args, "flagged")?;
                 if seen.is_none() && flagged.is_none() {
