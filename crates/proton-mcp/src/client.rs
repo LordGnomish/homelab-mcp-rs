@@ -9,8 +9,8 @@ use serde_json::{json, Value};
 
 use crate::config::{build_tls_client_config, ProtonConfig};
 use crate::imap::{
-    DraftResult, FlagsResult, FullMessage, ImapSession, MailboxInfo, MessageSummary, MoveResult,
-    SearchCriteria,
+    DraftResult, FlagsResult, FullMessage, ImapSession, MailboxInfo, MessageSummary,
+    MoveManyResult, MoveResult, SearchCriteria,
 };
 use crate::validate::build_rfc5322_draft;
 
@@ -75,9 +75,12 @@ impl ProtonClient {
         mailbox: &str,
         limit: usize,
         unseen_only: bool,
+        offset: usize,
     ) -> Result<Vec<MessageSummary>, McpError> {
         let mut session = self.connect().await?;
-        let res = session.list_messages(mailbox, limit, unseen_only).await;
+        let res = session
+            .list_messages(mailbox, limit, unseen_only, offset)
+            .await;
         session.logout().await;
         res
     }
@@ -221,6 +224,70 @@ impl ProtonClient {
                 "proton_move_message",
                 &target,
                 "uid_move",
+                "error",
+                &json!({ "request": audit_details, "error": e.to_string() }),
+            ),
+        }
+
+        res
+    }
+
+    pub async fn move_messages(
+        &self,
+        source_mailbox: &str,
+        uids: &[u32],
+        destination_mailbox: &str,
+    ) -> Result<MoveManyResult, McpError> {
+        if self.config.read_only {
+            return Err(McpError::Forbidden(
+                "PROTON_READ_ONLY=true disables all write tools".to_string(),
+            ));
+        }
+
+        let target = format!("{source_mailbox}:{}uids", uids.len());
+        let audit_details = json!({
+            "source_mailbox": source_mailbox,
+            "destination_mailbox": destination_mailbox,
+            "count": uids.len(),
+            "uids": uids,
+        });
+
+        let mut session = match self.connect().await {
+            Ok(s) => s,
+            Err(e) => {
+                self.audit.log(
+                    "proton_move_messages",
+                    &target,
+                    "uid_move_batch",
+                    "error",
+                    &json!({ "request": audit_details, "error": e.to_string() }),
+                );
+                return Err(e);
+            }
+        };
+
+        let res = session
+            .move_messages(source_mailbox, uids, destination_mailbox)
+            .await;
+        session.logout().await;
+
+        match &res {
+            Ok(r) => self.audit.log(
+                "proton_move_messages",
+                &target,
+                "uid_move_batch",
+                "success",
+                &json!({
+                    "source_mailbox": source_mailbox,
+                    "destination_mailbox": destination_mailbox,
+                    "count": r.moved_count,
+                    "uids": r.uids,
+                }),
+            ),
+            Err(e) => self.audit.log(
+                "proton_move_messages",
+                &target,
+                "uid_move_batch",
                 "error",
                 &json!({ "request": audit_details, "error": e.to_string() }),
             ),

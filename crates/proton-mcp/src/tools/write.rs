@@ -4,11 +4,12 @@ use mcp_core::args::{opt_bool, opt_str, opt_str_list, req_i64, req_str};
 use mcp_core::error::McpError;
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
 use serde_json::json;
+use serde_json::Value;
 
 use crate::client::{to_json_value, DraftRequest, ProtonClient};
 use crate::validate::{
     validate_email_address, validate_email_list, validate_header_value, validate_mailbox,
-    validate_message_id, validate_uid, MAX_SUBJECT_LEN,
+    validate_message_id, validate_uid, validate_uid_batch, MAX_MOVE_UIDS, MAX_SUBJECT_LEN,
 };
 
 pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
@@ -142,7 +143,46 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
         },
     );
 
-    // 7. proton_set_flags (audited idempotent write)
+    // 7. proton_move_messages (audited safe batch write — uses UID MOVE, never permanent EXPUNGE)
+    register_tool(
+        reg,
+        client,
+        "proton_move_messages",
+        "Move up to 500 messages by UID from source_mailbox to an existing destination_mailbox. Uses RFC 6851 UID MOVE and never performs permanent EXPUNGE.",
+        json!({
+            "type": "object",
+            "properties": {
+                "source_mailbox": {
+                    "type": "string",
+                    "description": "Current mailbox containing the messages (default: INBOX)"
+                },
+                "uids": {
+                    "type": "array",
+                    "items": { "type": "integer", "minimum": 1 },
+                    "minItems": 1,
+                    "maxItems": 500,
+                    "description": "IMAP UIDs of the messages to move (1..500, duplicates ignored)"
+                },
+                "destination_mailbox": {
+                    "type": "string",
+                    "description": "Target existing mailbox name (e.g. Archive, Trash, Folders/Work)"
+                }
+            },
+            "required": ["uids", "destination_mailbox"]
+        }),
+        ToolAnnotations::control(),
+        |c, args| {
+            Box::pin(async move {
+                let source = validate_mailbox(opt_str(&args, "source_mailbox")?.unwrap_or("INBOX"))?;
+                let uids = validate_uid_batch(&req_uid_list(&args, "uids")?)?;
+                let dest = validate_mailbox(req_str(&args, "destination_mailbox")?)?;
+                let result = c.move_messages(&source, &uids, &dest).await?;
+                to_json_value(result)
+            })
+        },
+    );
+
+    // 8. proton_set_flags (audited idempotent write)
     register_tool(
         reg,
         client,
@@ -188,4 +228,27 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
             })
         },
     );
+}
+
+fn req_uid_list(args: &Value, key: &str) -> Result<Vec<i64>, McpError> {
+    let Some(Value::Array(items)) = args.get(key) else {
+        return Err(McpError::Validation(format!(
+            "Missing required integer array '{key}'"
+        )));
+    };
+    if items.len() > MAX_MOVE_UIDS {
+        return Err(McpError::Validation(format!(
+            "'{key}' cannot exceed {MAX_MOVE_UIDS} messages per call"
+        )));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(n) = item.as_i64() else {
+            return Err(McpError::Validation(format!(
+                "'{key}' items must be integers"
+            )));
+        };
+        out.push(n);
+    }
+    Ok(out)
 }

@@ -8,8 +8,8 @@ use serde_json::json;
 use crate::client::{to_json_value, ProtonClient};
 use crate::imap::SearchCriteria;
 use crate::validate::{
-    validate_iso_date_to_imap, validate_limit, validate_mailbox, validate_search_term,
-    validate_uid, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT,
+    validate_iso_date_to_imap, validate_limit, validate_mailbox, validate_offset,
+    validate_search_term, validate_uid, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT,
 };
 
 pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
@@ -57,6 +57,11 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
                 "unseen_only": {
                     "type": "boolean",
                     "description": "If true, return only unread messages (default: false)"
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Skip this many newest matching messages before applying limit (default: 0)"
                 }
             }
         }),
@@ -67,10 +72,14 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
                 let limit =
                     validate_limit(opt_i64(&args, "limit")?, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT)?;
                 let unseen_only = opt_bool_or(&args, "unseen_only", false)?;
-                let messages = c.list_messages(&mailbox, limit, unseen_only).await?;
+                let offset = validate_offset(opt_i64(&args, "offset")?)?;
+                let messages = c
+                    .list_messages(&mailbox, limit, unseen_only, offset)
+                    .await?;
                 Ok(json!({
                     "mailbox": mailbox,
                     "unseen_only": unseen_only,
+                    "offset": offset,
                     "count": messages.len(),
                     "messages": to_json_value(messages)?
                 }))

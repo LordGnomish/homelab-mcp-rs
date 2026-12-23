@@ -21,8 +21,13 @@ fn upstream_err(message: impl Into<String>) -> McpError {
 }
 
 const MAX_LINE_BYTES: usize = 64 * 1024;
+/// SEARCH responses list matching UIDs on one line. A large mailbox can exceed
+/// `MAX_LINE_BYTES`; keep a higher bounded cap so listing/search stay usable
+/// without accepting unbounded IMAP lines.
+const MAX_SEARCH_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LITERAL_BYTES: usize = 25 * 1024 * 1024;
 const MAX_UNTAGGED_ITEMS: usize = 10_000;
+const MAX_MOVE_CHUNK: usize = 500;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MailboxInfo {
@@ -106,6 +111,15 @@ pub struct MoveResult {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct MoveManyResult {
+    pub source_mailbox: String,
+    pub destination_mailbox: String,
+    pub uids: Vec<u32>,
+    pub moved_count: usize,
+    pub moved: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct FlagsResult {
     pub mailbox: String,
     pub uid: u32,
@@ -166,23 +180,48 @@ async fn read_raw_line(stream: &mut TcpStream, timeout: Duration) -> Result<Stri
     .map_err(|_| upstream_err("Timed out waiting for IMAP server handshake".to_string()))?
 }
 
+fn line_limit_for_prefix(buf: &[u8]) -> usize {
+    if buf.starts_with(b"* SEARCH") {
+        MAX_SEARCH_LINE_BYTES
+    } else {
+        MAX_LINE_BYTES
+    }
+}
+
 async fn read_buffered_line<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     timeout: Duration,
 ) -> Result<String, McpError> {
     tokio::time::timeout(timeout, async {
         let mut buf = Vec::with_capacity(256);
-        let mut limited = reader.take((MAX_LINE_BYTES + 1) as u64);
-        let n = limited
-            .read_until(b'\n', &mut buf)
-            .await
-            .map_err(|e| upstream_err(format!("IMAP read error: {e}")))?;
-        if n == 0 {
-            return Err(upstream_err(
-                "IMAP server closed connection unexpectedly".to_string(),
-            ));
+        loop {
+            let available = reader
+                .fill_buf()
+                .await
+                .map_err(|e| upstream_err(format!("IMAP read error: {e}")))?;
+            if available.is_empty() {
+                if buf.is_empty() {
+                    return Err(upstream_err(
+                        "IMAP server closed connection unexpectedly".to_string(),
+                    ));
+                }
+                break;
+            }
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                buf.extend_from_slice(&available[..=pos]);
+                reader.consume(pos + 1);
+                break;
+            }
+            buf.extend_from_slice(available);
+            let consumed = available.len();
+            reader.consume(consumed);
+            if buf.len() > line_limit_for_prefix(&buf) {
+                return Err(upstream_err(
+                    "IMAP response line exceeded maximum allowed size".to_string(),
+                ));
+            }
         }
-        if buf.len() > MAX_LINE_BYTES {
+        if buf.len() > line_limit_for_prefix(&buf) {
             return Err(upstream_err(
                 "IMAP response line exceeded maximum allowed size".to_string(),
             ));
@@ -193,6 +232,81 @@ async fn read_buffered_line<R: AsyncRead + Unpin>(
     })
     .await
     .map_err(|_| upstream_err("Timed out reading IMAP response".to_string()))?
+}
+
+/// Newest-first IMAP sequence window for a mailbox with `exists` messages.
+///
+/// `offset` skips that many of the newest messages. Returns `None` when the
+/// mailbox is empty or `offset` is past the last message.
+pub fn newest_sequence_range(exists: u32, limit: usize, offset: usize) -> Option<(u32, u32)> {
+    if exists == 0 || limit == 0 {
+        return None;
+    }
+    let offset_u32 = u32::try_from(offset).unwrap_or(u32::MAX);
+    if offset_u32 >= exists {
+        return None;
+    }
+    let end = exists - offset_u32;
+    let limit_u32 = u32::try_from(limit).unwrap_or(u32::MAX);
+    let start = end.saturating_sub(limit_u32.saturating_sub(1)).max(1);
+    Some((start, end))
+}
+
+/// Format a UID set for IMAP commands, compressing consecutive runs as ranges.
+pub fn format_uid_set(uids: &[u32]) -> String {
+    if uids.is_empty() {
+        return String::new();
+    }
+    let mut sorted = uids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut parts = Vec::new();
+    let mut range_start = sorted[0];
+    let mut prev = sorted[0];
+    for &uid in &sorted[1..] {
+        if uid == prev.saturating_add(1) {
+            prev = uid;
+            continue;
+        }
+        parts.push(format_uid_range(range_start, prev));
+        range_start = uid;
+        prev = uid;
+    }
+    parts.push(format_uid_range(range_start, prev));
+    parts.join(",")
+}
+
+fn format_uid_range(start: u32, end: u32) -> String {
+    if start == end {
+        start.to_string()
+    } else {
+        format!("{start}:{end}")
+    }
+}
+
+/// Split UIDs into IMAP command chunks of at most `chunk_size`.
+pub fn chunk_uids(uids: &[u32], chunk_size: usize) -> Vec<Vec<u32>> {
+    if uids.is_empty() || chunk_size == 0 {
+        return Vec::new();
+    }
+    uids.chunks(chunk_size).map(|c| c.to_vec()).collect()
+}
+
+pub fn parse_exists_count(lines: &[String]) -> Option<u32> {
+    for line in lines {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("* ") else {
+            continue;
+        };
+        let Some(num) = rest.strip_suffix(" EXISTS") else {
+            continue;
+        };
+        if let Ok(n) = num.parse::<u32>() {
+            return Some(n);
+        }
+    }
+    None
 }
 
 fn parse_trailing_literal_len(line: &str) -> Option<usize> {
@@ -519,21 +633,31 @@ impl ImapSession {
         mailbox: &str,
         limit: usize,
         unseen_only: bool,
+        offset: usize,
     ) -> Result<Vec<MessageSummary>, McpError> {
-        self.mailbox_command("EXAMINE", mailbox).await?;
-        let search_cmd = if unseen_only {
-            "UID SEARCH UNSEEN"
-        } else {
-            "UID SEARCH ALL"
-        };
-        let search_resp = self.command(search_cmd).await?;
-        let mut uids = parse_search_uids(&search_resp);
-        if uids.is_empty() {
-            return Ok(Vec::new());
+        let examine = self.mailbox_command("EXAMINE", mailbox).await?;
+        let exists = parse_exists_from_response(&examine).ok_or_else(|| {
+            upstream_err("IMAP EXAMINE did not report a mailbox EXISTS count".to_string())
+        })?;
+
+        if unseen_only {
+            let search_resp = self.command("UID SEARCH UNSEEN").await?;
+            let mut uids = parse_search_uids(&search_resp);
+            if uids.is_empty() {
+                return Ok(Vec::new());
+            }
+            uids.sort_unstable_by(|a, b| b.cmp(a));
+            if offset >= uids.len() {
+                return Ok(Vec::new());
+            }
+            let uids: Vec<u32> = uids.into_iter().skip(offset).take(limit).collect();
+            return self.fetch_summaries(mailbox, &uids).await;
         }
-        uids.sort_unstable_by(|a, b| b.cmp(a));
-        uids.truncate(limit);
-        self.fetch_summaries(mailbox, &uids).await
+
+        let Some((start, end)) = newest_sequence_range(exists, limit, offset) else {
+            return Ok(Vec::new());
+        };
+        self.fetch_summaries_by_sequence(mailbox, start, end).await
     }
 
     pub async fn search_messages(
@@ -644,6 +768,26 @@ impl ImapSession {
         Ok(summaries)
     }
 
+    async fn fetch_summaries_by_sequence(
+        &mut self,
+        mailbox: &str,
+        start: u32,
+        end: u32,
+    ) -> Result<Vec<MessageSummary>, McpError> {
+        let cmd = format!(
+            "FETCH {start}:{end} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)])"
+        );
+        let resp = self.command(&cmd).await?;
+        let mut summaries = Vec::new();
+        for item in &resp.untagged {
+            if let Some(s) = parse_fetch_summary(mailbox, item) {
+                summaries.push(s);
+            }
+        }
+        summaries.sort_unstable_by_key(|a| std::cmp::Reverse(a.uid));
+        Ok(summaries)
+    }
+
     pub async fn get_message(
         &mut self,
         mailbox: &str,
@@ -740,6 +884,87 @@ impl ImapSession {
             source_mailbox: source_mailbox.to_string(),
             destination_mailbox: destination_mailbox.to_string(),
             uid,
+            moved: true,
+        })
+    }
+
+    pub async fn move_messages(
+        &mut self,
+        source_mailbox: &str,
+        uids: &[u32],
+        destination_mailbox: &str,
+    ) -> Result<MoveManyResult, McpError> {
+        if source_mailbox == destination_mailbox {
+            return Err(McpError::Validation(
+                "destination_mailbox must differ from source_mailbox".to_string(),
+            ));
+        }
+        if uids.is_empty() {
+            return Err(McpError::Validation(
+                "uids must contain at least one UID".to_string(),
+            ));
+        }
+        if uids.len() > MAX_MOVE_CHUNK {
+            return Err(McpError::Validation(format!(
+                "uids cannot exceed {MAX_MOVE_CHUNK} messages per call"
+            )));
+        }
+        if !self.mailbox_exists(destination_mailbox).await? {
+            return Err(McpError::Validation(format!(
+                "Destination mailbox '{destination_mailbox}' does not exist"
+            )));
+        }
+
+        self.mailbox_command("SELECT", source_mailbox).await?;
+        let uid_set = format_uid_set(uids);
+        let exists = self.command(&format!("UID FETCH {uid_set} (UID)")).await?;
+        let mut found: Vec<u32> = exists
+            .untagged
+            .iter()
+            .filter_map(|item| parse_fetch_uid(&item.lines.join(" ")))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        let mut wanted = uids.to_vec();
+        wanted.sort_unstable();
+        wanted.dedup();
+        if found != wanted {
+            return Err(McpError::Validation(format!(
+                "One or more UIDs were not found in mailbox '{source_mailbox}'"
+            )));
+        }
+
+        for chunk in chunk_uids(&wanted, MAX_MOVE_CHUNK) {
+            let chunk_set = format_uid_set(&chunk);
+            if let Ok(dest_quoted) = Self::encode_mailbox_arg(destination_mailbox) {
+                self.command(&format!("UID MOVE {chunk_set} {dest_quoted}"))
+                    .await?;
+            } else {
+                self.command_with_literals(
+                    &[format!("UID MOVE {chunk_set} "), String::new()],
+                    &[destination_mailbox.as_bytes()],
+                )
+                .await?;
+            }
+        }
+
+        let after = self.command(&format!("UID FETCH {uid_set} (UID)")).await?;
+        let still_present = after
+            .untagged
+            .iter()
+            .any(|item| parse_fetch_uid(&item.lines.join(" ")).is_some());
+        if still_present {
+            return Err(upstream_err(
+                "UID MOVE completed but one or more messages are still in the source mailbox"
+                    .to_string(),
+            ));
+        }
+
+        Ok(MoveManyResult {
+            source_mailbox: source_mailbox.to_string(),
+            destination_mailbox: destination_mailbox.to_string(),
+            moved_count: wanted.len(),
+            uids: wanted,
             moved: true,
         })
     }
@@ -891,6 +1116,14 @@ fn parse_status_counts(line: &str) -> Option<(u64, u64)> {
         i += 2;
     }
     Some((messages?, unseen?))
+}
+
+fn parse_exists_from_response(resp: &CommandResponse) -> Option<u32> {
+    let mut lines = Vec::new();
+    for item in &resp.untagged {
+        lines.extend(item.lines.iter().cloned());
+    }
+    parse_exists_count(&lines)
 }
 
 fn parse_search_uids(resp: &CommandResponse) -> Vec<u32> {
@@ -1122,4 +1355,57 @@ fn parse_fetch_full(
         body_truncated,
         attachments,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newest_sequence_range_covers_empty_small_and_large_mailboxes() {
+        assert_eq!(newest_sequence_range(0, 20, 0), None);
+        assert_eq!(newest_sequence_range(10, 0, 0), None);
+        assert_eq!(newest_sequence_range(10, 20, 0), Some((1, 10)));
+        assert_eq!(newest_sequence_range(10, 5, 0), Some((6, 10)));
+        assert_eq!(newest_sequence_range(10, 5, 5), Some((1, 5)));
+        assert_eq!(newest_sequence_range(10, 5, 8), Some((1, 2)));
+        assert_eq!(newest_sequence_range(10, 5, 10), None);
+        assert_eq!(newest_sequence_range(39_714, 20, 0), Some((39_695, 39_714)));
+        assert_eq!(
+            newest_sequence_range(39_714, 20, 20),
+            Some((39_675, 39_694))
+        );
+        assert_eq!(newest_sequence_range(13_000, 50, 0), Some((12_951, 13_000)));
+    }
+
+    #[test]
+    fn format_uid_set_compresses_consecutive_ranges() {
+        assert_eq!(format_uid_set(&[]), "");
+        assert_eq!(format_uid_set(&[7]), "7");
+        assert_eq!(format_uid_set(&[3, 1, 2]), "1:3");
+        assert_eq!(format_uid_set(&[1, 2, 3, 5, 8, 9, 10]), "1:3,5,8:10");
+        assert_eq!(format_uid_set(&[4, 4, 5]), "4:5");
+    }
+
+    #[test]
+    fn chunk_uids_respects_batch_bounds() {
+        assert!(chunk_uids(&[], 500).is_empty());
+        assert!(chunk_uids(&[1, 2, 3], 0).is_empty());
+        assert_eq!(chunk_uids(&[1, 2, 3], 500), vec![vec![1, 2, 3]]);
+        let many: Vec<u32> = (1..=501).collect();
+        let chunks = chunk_uids(&many, 500);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 500);
+        assert_eq!(chunks[1], vec![501]);
+    }
+
+    #[test]
+    fn parse_exists_count_reads_untagged_exists() {
+        assert_eq!(
+            parse_exists_count(&["* 39714 EXISTS".to_string(), "* 0 RECENT".to_string()]),
+            Some(39_714)
+        );
+        assert_eq!(parse_exists_count(&["* 0 EXISTS".to_string()]), Some(0));
+        assert_eq!(parse_exists_count(&["* OK ready".to_string()]), None);
+    }
 }

@@ -32,6 +32,7 @@ async fn main() {
 mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -48,11 +49,13 @@ mod tests {
 
     use crate::client::ProtonClient;
     use crate::config::{build_tls_client_config, validate_bridge_host, ProtonConfig, TlsMode};
+    use crate::imap::{chunk_uids, format_uid_set, newest_sequence_range};
     use crate::tools;
     use crate::validate::{
         build_rfc5322_draft, format_imap_quoted, strip_html_to_text, validate_email_address,
         validate_header_value, validate_iso_date_to_imap, validate_limit, validate_mailbox,
-        validate_message_id, validate_search_term, validate_uid,
+        validate_message_id, validate_offset, validate_search_term, validate_uid,
+        validate_uid_batch,
     };
     use crate::SERVICE_NAME;
 
@@ -88,6 +91,42 @@ mod tests {
     struct MockBridgeState {
         mailboxes: BTreeMap<String, Vec<MockMessage>>,
         next_uid: u32,
+    }
+
+    fn parse_imap_id_set(spec: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        for part in spec.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some((a, b)) = part.split_once(':') {
+                let start: u32 = a.parse().unwrap_or(0);
+                let end: u32 = if b == "*" {
+                    u32::MAX
+                } else {
+                    b.parse().unwrap_or(0)
+                };
+                if start == 0 || end == 0 {
+                    continue;
+                }
+                let (lo, hi) = if start <= end {
+                    (start, end)
+                } else {
+                    (end, start)
+                };
+                for n in lo..=hi {
+                    if n != u32::MAX {
+                        out.push(n);
+                    }
+                }
+            } else if let Ok(n) = part.parse::<u32>() {
+                if n > 0 {
+                    out.push(n);
+                }
+            }
+        }
+        out
     }
 
     impl MockBridgeState {
@@ -147,6 +186,38 @@ mod tests {
                 next_uid: 200,
             }
         }
+
+        fn with_inbox_count(count: u32) -> Self {
+            let mut state = Self::sample();
+            let raw = concat!(
+                "From: Notices <notices@example.com>\r\n",
+                "To: user@example.com\r\n",
+                "Subject: Bulk notice\r\n",
+                "Date: Tue, 22 Dec 2026 10:00:00 +0000\r\n",
+                "Message-ID: <bulk@example.com>\r\n",
+                "MIME-Version: 1.0\r\n",
+                r#"Content-Type: text/plain; charset="utf-8""#,
+                "\r\n\r\n",
+                "Notice body.\r\n"
+            )
+            .as_bytes()
+            .to_vec();
+            let mut inbox = Vec::with_capacity(count as usize);
+            for uid in 1..=count {
+                inbox.push(MockMessage {
+                    uid,
+                    flags: if uid % 2 == 0 {
+                        vec!["\\Seen".to_string()]
+                    } else {
+                        vec![]
+                    },
+                    raw: raw.clone(),
+                });
+            }
+            state.mailboxes.insert("INBOX".to_string(), inbox);
+            state.next_uid = count + 1;
+            state
+        }
     }
 
     struct SpawnedBridge {
@@ -157,10 +228,12 @@ mod tests {
 
     async fn spawn_mock_starttls_bridge(state: Arc<Mutex<MockBridgeState>>) -> SpawnedBridge {
         use rustls::pki_types::pem::PemObject;
+        static CERT_SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = test_artifact_dir();
         let pid = std::process::id();
-        let key_path = dir.join(format!("mock-bridge-key-{pid}.pem"));
-        let cert_path = dir.join(format!("mock-bridge-cert-{pid}.pem"));
+        let seq = CERT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let key_path = dir.join(format!("mock-bridge-key-{pid}-{seq}.pem"));
+        let cert_path = dir.join(format!("mock-bridge-cert-{pid}-{seq}.pem"));
         let status = std::process::Command::new("openssl")
             .args([
                 "req",
@@ -317,10 +390,19 @@ mod tests {
                             let _ = reader.get_mut().write_all(out.as_bytes()).await;
                         } else if upper.starts_with("EXAMINE ") || upper.starts_with("SELECT ") {
                             let mb = rest.split('"').nth(1).unwrap_or("INBOX").to_string();
+                            let exists = {
+                                let st = state.lock().await;
+                                st.mailboxes.get(&mb).map(Vec::len).unwrap_or(0)
+                            };
                             selected = Some(mb);
                             let _ = reader
                                 .get_mut()
-                                .write_all(format!("{tag} OK selected\r\n").as_bytes())
+                                .write_all(
+                                    format!(
+                                        "* {exists} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 1] UIDs valid\r\n{tag} OK selected\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
                                 .await;
                         } else if upper.starts_with("UID SEARCH") {
                             let st = state.lock().await;
@@ -345,19 +427,27 @@ mod tests {
                                 matched_uids.join(" ")
                             );
                             let _ = reader.get_mut().write_all(out.as_bytes()).await;
-                        } else if upper.starts_with("UID FETCH ") {
+                        } else if upper.starts_with("UID FETCH ") || upper.starts_with("FETCH ") {
                             let st = state.lock().await;
                             let mb = selected.as_deref().unwrap_or("INBOX");
                             let msgs = st.mailboxes.get(mb).map(Vec::as_slice).unwrap_or(&[]);
-                            let uid_part = rest.split_whitespace().nth(2).unwrap_or("");
-                            let wanted: Vec<u32> = uid_part
-                                .split(',')
-                                .filter_map(|s| s.parse::<u32>().ok())
-                                .collect();
+                            let by_uid = upper.starts_with("UID FETCH ");
+                            let id_part = if by_uid {
+                                rest.split_whitespace().nth(2).unwrap_or("")
+                            } else {
+                                rest.split_whitespace().nth(1).unwrap_or("")
+                            };
+                            let wanted = parse_imap_id_set(id_part);
                             let wants_body =
                                 upper.contains("BODY.PEEK[]") || upper.contains("HEADER.FIELDS");
                             for (idx, m) in msgs.iter().enumerate() {
-                                if !wanted.contains(&m.uid) {
+                                let seq = (idx as u32) + 1;
+                                let matched = if by_uid {
+                                    wanted.contains(&m.uid)
+                                } else {
+                                    wanted.contains(&seq)
+                                };
+                                if !matched {
                                     continue;
                                 }
                                 let flags_str = m.flags.join(" ");
@@ -416,19 +506,27 @@ mod tests {
                                 )
                                 .await;
                         } else if upper.starts_with("UID MOVE ") {
-                            let uid: u32 = rest
-                                .split_whitespace()
-                                .nth(2)
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(0);
+                            let uid_part = rest.split_whitespace().nth(2).unwrap_or("");
+                            let wanted = parse_imap_id_set(uid_part);
                             let dest = rest.split('"').nth(1).unwrap_or("Archive").to_string();
                             let src = selected.clone().unwrap_or_else(|| "INBOX".to_string());
                             let mut st = state.lock().await;
-                            let moved_msg = st.mailboxes.get_mut(&src).and_then(|v| {
-                                v.iter().position(|m| m.uid == uid).map(|i| v.remove(i))
-                            });
-                            if let Some(m) = moved_msg {
-                                st.mailboxes.entry(dest).or_default().push(m);
+                            let mut moved_any = false;
+                            if let Some(src_msgs) = st.mailboxes.get_mut(&src) {
+                                let mut kept = Vec::new();
+                                let mut moved = Vec::new();
+                                for m in src_msgs.drain(..) {
+                                    if wanted.contains(&m.uid) {
+                                        moved.push(m);
+                                    } else {
+                                        kept.push(m);
+                                    }
+                                }
+                                *src_msgs = kept;
+                                moved_any = !moved.is_empty();
+                                st.mailboxes.entry(dest).or_default().extend(moved);
+                            }
+                            if moved_any {
                                 let _ = reader
                                     .get_mut()
                                     .write_all(format!("{tag} OK MOVE completed\r\n").as_bytes())
@@ -598,6 +696,25 @@ mod tests {
         assert_eq!(validate_limit(Some(50), 20, 50).unwrap(), 50);
         assert!(validate_limit(Some(0), 20, 50).is_err());
         assert!(validate_limit(Some(51), 20, 50).is_err());
+
+        assert_eq!(validate_offset(None).unwrap(), 0);
+        assert_eq!(validate_offset(Some(0)).unwrap(), 0);
+        assert!(validate_offset(Some(-1)).is_err());
+
+        assert_eq!(validate_uid_batch(&[3, 1, 3, 2]).unwrap(), vec![3, 1, 2]);
+        assert!(validate_uid_batch(&[]).is_err());
+        assert!(validate_uid_batch(&[0]).is_err());
+        let too_many: Vec<i64> = (1..=501).collect();
+        assert!(validate_uid_batch(&too_many).is_err());
+    }
+
+    #[test]
+    fn sequence_range_and_uid_set_helpers() {
+        assert_eq!(newest_sequence_range(0, 20, 0), None);
+        assert_eq!(newest_sequence_range(8, 20, 0), Some((1, 8)));
+        assert_eq!(newest_sequence_range(40_000, 25, 0), Some((39_976, 40_000)));
+        assert_eq!(format_uid_set(&[10, 11, 12, 20]), "10:12,20");
+        assert_eq!(chunk_uids(&(1..=3).collect::<Vec<_>>(), 500).len(), 1);
     }
 
     #[test]
@@ -659,7 +776,7 @@ mod tests {
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
 
-        assert_eq!(reg.len(), 7);
+        assert_eq!(reg.len(), 8);
         let defs = reg.list();
         let ro_count = defs
             .iter()
@@ -674,7 +791,7 @@ mod tests {
             .filter(|d| d.annotations.destructive_hint)
             .count();
         assert_eq!(ro_count, 4);
-        assert_eq!(write_safe_count, 3);
+        assert_eq!(write_safe_count, 4);
         assert_eq!(destructive_count, 0);
 
         // PROTON_READ_ONLY=true registers only the 4 read-only tools
@@ -721,7 +838,7 @@ mod tests {
         assert_eq!(pem_client.check().await, (true, true));
         let _ = std::fs::remove_file(&pem_path);
 
-        // 4. Register all 7 tools and exercise every single one
+        // 4. Register all 8 tools and exercise every single one
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, Arc::clone(&client));
 
@@ -743,6 +860,15 @@ mod tests {
             .unwrap();
         assert_eq!(list_res["count"], 2);
         assert_eq!(list_res["messages"][0]["uid"], 102);
+
+        let page_res = reg
+            .get("proton_list_messages")
+            .unwrap()
+            .call(json!({ "mailbox": "INBOX", "limit": 1, "offset": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(page_res["count"], 1);
+        assert_eq!(page_res["messages"][0]["uid"], 101);
 
         // proton_search_messages
         let search_res = reg
@@ -823,6 +949,32 @@ mod tests {
         assert_eq!(move_res["moved"], true);
         assert_eq!(move_res["destination_mailbox"], "Archive");
 
+        // proton_move_messages (batch). UID 102 is still in INBOX; draft UID 200 is in Drafts.
+        let batch_res = reg
+            .get("proton_move_messages")
+            .unwrap()
+            .call(json!({
+                "source_mailbox": "INBOX",
+                "uids": [102, 102],
+                "destination_mailbox": "Trash"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(batch_res["moved"], true);
+        assert_eq!(batch_res["moved_count"], 1);
+        assert_eq!(batch_res["destination_mailbox"], "Trash");
+
+        let empty_batch = reg
+            .get("proton_move_messages")
+            .unwrap()
+            .call(json!({
+                "source_mailbox": "INBOX",
+                "uids": [],
+                "destination_mailbox": "Trash"
+            }))
+            .await;
+        assert!(empty_batch.is_err());
+
         // Verify nonexistent destination mailbox is rejected
         let bad_move = reg
             .get("proton_move_message")
@@ -835,17 +987,22 @@ mod tests {
             .await;
         assert!(bad_move.is_err());
 
-        // Verify structured JSON audit log captured all 3 write operations + failed move
+        // Verify structured JSON audit log captured write operations + failed moves
         let events = read_audit_events(&audit_path);
-        assert_eq!(events.len(), 4);
+        assert_eq!(events.len(), 5);
         assert_eq!(events[0]["tool"], "proton_create_draft");
         assert_eq!(events[0]["outcome"], "success");
         assert_eq!(events[1]["tool"], "proton_set_flags");
         assert_eq!(events[1]["outcome"], "success");
         assert_eq!(events[2]["tool"], "proton_move_message");
         assert_eq!(events[2]["outcome"], "success");
-        assert_eq!(events[3]["tool"], "proton_move_message");
-        assert_eq!(events[3]["outcome"], "error");
+        assert_eq!(events[3]["tool"], "proton_move_messages");
+        assert_eq!(events[3]["outcome"], "success");
+        assert_eq!(events[3]["details"]["count"], 1);
+        assert_eq!(events[3]["details"]["source_mailbox"], "INBOX");
+        assert_eq!(events[3]["details"]["destination_mailbox"], "Trash");
+        assert_eq!(events[4]["tool"], "proton_move_message");
+        assert_eq!(events[4]["outcome"], "error");
 
         let _ = std::fs::remove_file(&audit_path);
     }
@@ -860,5 +1017,46 @@ mod tests {
         tools::register_all(&mut reg, client);
         mcp_core::test_support::assert_all_tools_enforce_schema(crate::SERVICE_NAME, &reg, &hits)
             .await;
+    }
+
+    #[tokio::test]
+    async fn list_and_search_survive_mailbox_larger_than_imap_line_cap() {
+        // 13,000 UIDs on one SEARCH line exceeds the 64 KiB IMAP line cap that
+        // previously made proton_list_messages fail with HTTP 502.
+        let state = Arc::new(Mutex::new(MockBridgeState::with_inbox_count(13_000)));
+        let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
+        let client =
+            Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+
+        let list_res = reg
+            .get("proton_list_messages")
+            .unwrap()
+            .call(json!({ "mailbox": "INBOX", "limit": 20 }))
+            .await
+            .unwrap();
+        assert_eq!(list_res["count"], 20);
+        assert_eq!(list_res["messages"][0]["uid"], 13_000);
+        assert_eq!(list_res["messages"][19]["uid"], 12_981);
+
+        let unseen_res = reg
+            .get("proton_list_messages")
+            .unwrap()
+            .call(json!({ "mailbox": "INBOX", "limit": 5, "unseen_only": true }))
+            .await
+            .unwrap();
+        assert_eq!(unseen_res["count"], 5);
+        assert_eq!(unseen_res["messages"][0]["uid"], 12_999);
+
+        let search_res = reg
+            .get("proton_search_messages")
+            .unwrap()
+            .call(json!({ "mailbox": "INBOX", "from": "notices@example.com", "limit": 10 }))
+            .await
+            .unwrap();
+        assert_eq!(search_res["count"], 10);
+        assert_eq!(search_res["messages"][0]["uid"], 13_000);
     }
 }
