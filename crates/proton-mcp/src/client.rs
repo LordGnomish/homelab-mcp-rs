@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::config::{build_tls_client_config, ProtonConfig};
 use crate::imap::{
-    DraftResult, FlagsResult, FullMessage, ImapSession, MailboxInfo, MessageSummary,
+    DraftResult, FlagsResult, FullMessage, ImapSession, ListedMessages, MailboxInfo,
     MoveManyResult, MoveResult, SearchCriteria,
 };
 use crate::validate::build_rfc5322_draft;
@@ -76,7 +76,7 @@ impl ProtonClient {
         limit: usize,
         unseen_only: bool,
         offset: usize,
-    ) -> Result<Vec<MessageSummary>, McpError> {
+    ) -> Result<ListedMessages, McpError> {
         let mut session = self.connect().await?;
         let res = session
             .list_messages(mailbox, limit, unseen_only, offset)
@@ -90,7 +90,7 @@ impl ProtonClient {
         mailbox: &str,
         criteria: &SearchCriteria,
         limit: usize,
-    ) -> Result<Vec<MessageSummary>, McpError> {
+    ) -> Result<ListedMessages, McpError> {
         let mut session = self.connect().await?;
         let res = session.search_messages(mailbox, criteria, limit).await;
         session.logout().await;
@@ -178,6 +178,7 @@ impl ProtonClient {
         &self,
         source_mailbox: &str,
         uid: u32,
+        uid_validity: u32,
         destination_mailbox: &str,
     ) -> Result<MoveResult, McpError> {
         if self.config.read_only {
@@ -191,6 +192,7 @@ impl ProtonClient {
             "source_mailbox": source_mailbox,
             "destination_mailbox": destination_mailbox,
             "uid": uid,
+            "uid_validity": uid_validity,
         });
 
         let mut session = match self.connect().await {
@@ -208,7 +210,7 @@ impl ProtonClient {
         };
 
         let res = session
-            .move_message(source_mailbox, uid, destination_mailbox)
+            .move_message(source_mailbox, uid, uid_validity, destination_mailbox)
             .await;
         session.logout().await;
 
@@ -236,6 +238,7 @@ impl ProtonClient {
         &self,
         source_mailbox: &str,
         uids: &[u32],
+        uid_validity: u32,
         destination_mailbox: &str,
     ) -> Result<MoveManyResult, McpError> {
         if self.config.read_only {
@@ -250,6 +253,7 @@ impl ProtonClient {
             "destination_mailbox": destination_mailbox,
             "count": uids.len(),
             "uids": uids,
+            "uid_validity": uid_validity,
         });
 
         let mut session = match self.connect().await {
@@ -267,12 +271,12 @@ impl ProtonClient {
         };
 
         let res = session
-            .move_messages(source_mailbox, uids, destination_mailbox)
+            .move_messages(source_mailbox, uids, uid_validity, destination_mailbox)
             .await;
         session.logout().await;
 
         match &res {
-            Ok(r) => self.audit.log(
+            Ok(r) if r.moved => self.audit.log(
                 "proton_move_messages",
                 &target,
                 "uid_move_batch",
@@ -280,8 +284,24 @@ impl ProtonClient {
                 &json!({
                     "source_mailbox": source_mailbox,
                     "destination_mailbox": destination_mailbox,
+                    "uid_validity": uid_validity,
                     "count": r.moved_count,
-                    "uids": r.uids,
+                    "moved_uids": r.moved_uids,
+                    "unmoved_uids": r.unmoved_uids,
+                }),
+            ),
+            Ok(r) => self.audit.log(
+                "proton_move_messages",
+                &target,
+                "uid_move_batch",
+                "error",
+                &json!({
+                    "source_mailbox": source_mailbox,
+                    "destination_mailbox": destination_mailbox,
+                    "uid_validity": uid_validity,
+                    "count": r.moved_count,
+                    "moved_uids": r.moved_uids,
+                    "unmoved_uids": r.unmoved_uids,
                 }),
             ),
             Err(e) => self.audit.log(
@@ -300,6 +320,7 @@ impl ProtonClient {
         &self,
         mailbox: &str,
         uid: u32,
+        uid_validity: u32,
         seen: Option<bool>,
         flagged: Option<bool>,
     ) -> Result<FlagsResult, McpError> {
@@ -313,6 +334,7 @@ impl ProtonClient {
         let audit_details = json!({
             "mailbox": mailbox,
             "uid": uid,
+            "uid_validity": uid_validity,
             "seen": seen,
             "flagged": flagged,
         });
@@ -331,7 +353,9 @@ impl ProtonClient {
             }
         };
 
-        let res = session.set_flags(mailbox, uid, seen, flagged).await;
+        let res = session
+            .set_flags(mailbox, uid, uid_validity, seen, flagged)
+            .await;
         session.logout().await;
 
         match &res {

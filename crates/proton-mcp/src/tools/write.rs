@@ -124,31 +124,37 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
                     "minimum": 1,
                     "description": "IMAP UID of the message to move"
                 },
+                "uid_validity": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "UIDVALIDITY returned with the message; the move is refused if the mailbox value differs"
+                },
                 "destination_mailbox": {
                     "type": "string",
                     "description": "Target existing mailbox name (e.g. Archive, Trash, Folders/Work)"
                 }
             },
-            "required": ["uid", "destination_mailbox"]
+            "required": ["uid", "uid_validity", "destination_mailbox"]
         }),
         ToolAnnotations::control(),
         |c, args| {
             Box::pin(async move {
                 let source = validate_mailbox(opt_str(&args, "source_mailbox")?.unwrap_or("INBOX"))?;
                 let uid = validate_uid(req_i64(&args, "uid")?)?;
+                let uid_validity = validate_uid(req_i64(&args, "uid_validity")?)?;
                 let dest = validate_mailbox(req_str(&args, "destination_mailbox")?)?;
-                let result = c.move_message(&source, uid, &dest).await?;
+                let result = c.move_message(&source, uid, uid_validity, &dest).await?;
                 to_json_value(result)
             })
         },
     );
 
-    // 7. proton_move_messages (audited safe batch write — uses UID MOVE, never permanent EXPUNGE)
+    // 7. proton_move_messages (audited batch write — uses UID MOVE, never permanent EXPUNGE)
     register_tool(
         reg,
         client,
         "proton_move_messages",
-        "Move up to 500 messages by UID from source_mailbox to an existing destination_mailbox. Uses RFC 6851 UID MOVE and never performs permanent EXPUNGE.",
+        "Move up to 500 messages by UID from source_mailbox to an existing destination_mailbox. Requires uid_validity from the listing that produced the UIDs. Uses RFC 6851 UID MOVE and never performs permanent EXPUNGE.",
         json!({
             "type": "object",
             "properties": {
@@ -163,20 +169,28 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
                     "maxItems": 500,
                     "description": "IMAP UIDs of the messages to move (1..500, duplicates ignored)"
                 },
+                "uid_validity": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "UIDVALIDITY returned with the listed messages; the move is refused if the mailbox value differs"
+                },
                 "destination_mailbox": {
                     "type": "string",
                     "description": "Target existing mailbox name (e.g. Archive, Trash, Folders/Work)"
                 }
             },
-            "required": ["uids", "destination_mailbox"]
+            "required": ["uids", "uid_validity", "destination_mailbox"]
         }),
-        ToolAnnotations::control(),
+        ToolAnnotations::destructive(),
         |c, args| {
             Box::pin(async move {
                 let source = validate_mailbox(opt_str(&args, "source_mailbox")?.unwrap_or("INBOX"))?;
                 let uids = validate_uid_batch(&req_uid_list(&args, "uids")?)?;
+                let uid_validity = validate_uid(req_i64(&args, "uid_validity")?)?;
                 let dest = validate_mailbox(req_str(&args, "destination_mailbox")?)?;
-                let result = c.move_messages(&source, &uids, &dest).await?;
+                let result = c
+                    .move_messages(&source, &uids, uid_validity, &dest)
+                    .await?;
                 to_json_value(result)
             })
         },
@@ -200,6 +214,11 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
                     "minimum": 1,
                     "description": "IMAP UID of the message"
                 },
+                "uid_validity": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "UIDVALIDITY returned with the message; the flag change is refused if the mailbox value differs"
+                },
                 "seen": {
                     "type": "boolean",
                     "description": "Set true to mark read (\\Seen), false to mark unread"
@@ -209,13 +228,14 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
                     "description": "Set true to star (\\Flagged), false to unstar"
                 }
             },
-            "required": ["uid"]
+            "required": ["uid", "uid_validity"]
         }),
         ToolAnnotations::write_idempotent(),
         |c, args| {
             Box::pin(async move {
                 let mailbox = validate_mailbox(opt_str(&args, "mailbox")?.unwrap_or("INBOX"))?;
                 let uid = validate_uid(req_i64(&args, "uid")?)?;
+                let uid_validity = validate_uid(req_i64(&args, "uid_validity")?)?;
                 let seen = opt_bool(&args, "seen")?;
                 let flagged = opt_bool(&args, "flagged")?;
                 if seen.is_none() && flagged.is_none() {
@@ -223,7 +243,9 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
                         "At least one of 'seen' or 'flagged' must be provided".to_string(),
                     ));
                 }
-                let result = c.set_flags(&mailbox, uid, seen, flagged).await?;
+                let result = c
+                    .set_flags(&mailbox, uid, uid_validity, seen, flagged)
+                    .await?;
                 to_json_value(result)
             })
         },

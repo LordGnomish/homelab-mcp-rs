@@ -73,15 +73,16 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
                     validate_limit(opt_i64(&args, "limit")?, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT)?;
                 let unseen_only = opt_bool_or(&args, "unseen_only", false)?;
                 let offset = validate_offset(opt_i64(&args, "offset")?)?;
-                let messages = c
+                let listed = c
                     .list_messages(&mailbox, limit, unseen_only, offset)
                     .await?;
                 Ok(json!({
                     "mailbox": mailbox,
+                    "uid_validity": listed.uid_validity,
                     "unseen_only": unseen_only,
                     "offset": offset,
-                    "count": messages.len(),
-                    "messages": to_json_value(messages)?
+                    "count": listed.messages.len(),
+                    "messages": to_json_value(listed.messages)?
                 }))
             })
         },
@@ -181,11 +182,12 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
                     before_imap,
                     unseen_only,
                 };
-                let messages = c.search_messages(&mailbox, &criteria, limit).await?;
+                let listed = c.search_messages(&mailbox, &criteria, limit).await?;
                 Ok(json!({
                     "mailbox": mailbox,
-                    "count": messages.len(),
-                    "messages": to_json_value(messages)?
+                    "uid_validity": listed.uid_validity,
+                    "count": listed.messages.len(),
+                    "messages": to_json_value(listed.messages)?
                 }))
             })
         },

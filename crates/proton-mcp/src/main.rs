@@ -91,6 +91,9 @@ mod tests {
     struct MockBridgeState {
         mailboxes: BTreeMap<String, Vec<MockMessage>>,
         next_uid: u32,
+        uid_validity: u32,
+        commands: Vec<String>,
+        partial_move: bool,
     }
 
     fn parse_imap_id_set(spec: &str) -> Vec<u32> {
@@ -184,6 +187,9 @@ mod tests {
             Self {
                 mailboxes,
                 next_uid: 200,
+                uid_validity: 1,
+                commands: Vec::new(),
+                partial_move: false,
             }
         }
 
@@ -338,6 +344,9 @@ mod tests {
                         let tag = parts.next().unwrap_or("");
                         let rest = parts.next().unwrap_or("").trim();
                         let upper = rest.to_ascii_uppercase();
+                        if !upper.starts_with("LOGIN ") {
+                            state.lock().await.commands.push(upper.clone());
+                        }
 
                         if upper.starts_with("LOGIN ") {
                             let _ = reader
@@ -390,16 +399,19 @@ mod tests {
                             let _ = reader.get_mut().write_all(out.as_bytes()).await;
                         } else if upper.starts_with("EXAMINE ") || upper.starts_with("SELECT ") {
                             let mb = rest.split('"').nth(1).unwrap_or("INBOX").to_string();
-                            let exists = {
+                            let (exists, uid_validity) = {
                                 let st = state.lock().await;
-                                st.mailboxes.get(&mb).map(Vec::len).unwrap_or(0)
+                                (
+                                    st.mailboxes.get(&mb).map(Vec::len).unwrap_or(0),
+                                    st.uid_validity,
+                                )
                             };
                             selected = Some(mb);
                             let _ = reader
                                 .get_mut()
                                 .write_all(
                                     format!(
-                                        "* {exists} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 1] UIDs valid\r\n{tag} OK selected\r\n"
+                                        "* {exists} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY {uid_validity}] UIDs valid\r\n{tag} OK selected\r\n"
                                     )
                                     .as_bytes(),
                                 )
@@ -512,12 +524,19 @@ mod tests {
                             let src = selected.clone().unwrap_or_else(|| "INBOX".to_string());
                             let mut st = state.lock().await;
                             let mut moved_any = false;
+                            let partial = st.partial_move;
                             if let Some(src_msgs) = st.mailboxes.get_mut(&src) {
                                 let mut kept = Vec::new();
                                 let mut moved = Vec::new();
+                                let mut skipped_partial = false;
                                 for m in src_msgs.drain(..) {
                                     if wanted.contains(&m.uid) {
-                                        moved.push(m);
+                                        if partial && !skipped_partial {
+                                            skipped_partial = true;
+                                            kept.push(m);
+                                        } else {
+                                            moved.push(m);
+                                        }
                                     } else {
                                         kept.push(m);
                                     }
@@ -791,8 +810,11 @@ mod tests {
             .filter(|d| d.annotations.destructive_hint)
             .count();
         assert_eq!(ro_count, 4);
-        assert_eq!(write_safe_count, 4);
-        assert_eq!(destructive_count, 0);
+        assert_eq!(write_safe_count, 3);
+        assert_eq!(destructive_count, 1);
+        assert!(defs
+            .iter()
+            .any(|d| { d.name == "proton_move_messages" && d.annotations.destructive_hint }));
 
         // PROTON_READ_ONLY=true registers only the 4 read-only tools
         let ro_cfg = make_test_config(1143, Some([0x11; 32]), None, true);
@@ -859,7 +881,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(list_res["count"], 2);
+        assert_eq!(list_res["uid_validity"], 1);
         assert_eq!(list_res["messages"][0]["uid"], 102);
+        assert_eq!(list_res["messages"][0]["uid_validity"], 1);
 
         let page_res = reg
             .get("proton_list_messages")
@@ -878,6 +902,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(search_res["count"], 1);
+        assert_eq!(search_res["uid_validity"], 1);
         assert_eq!(search_res["messages"][0]["uid"], 101);
 
         // proton_get_message (multipart + attachment metadata)
@@ -887,6 +912,7 @@ mod tests {
             .call(json!({ "mailbox": "INBOX", "uid": 101 }))
             .await
             .unwrap();
+        assert_eq!(msg_res["uid_validity"], 1);
         assert_eq!(msg_res["subject"], "Quarterly Invoice");
         assert!(msg_res["body_text"]
             .as_str()
@@ -929,7 +955,7 @@ mod tests {
         let flags_res = reg
             .get("proton_set_flags")
             .unwrap()
-            .call(json!({ "mailbox": "INBOX", "uid": 102, "seen": true, "flagged": true }))
+            .call(json!({ "mailbox": "INBOX", "uid": 102, "uid_validity": 1, "seen": true, "flagged": true }))
             .await
             .unwrap();
         assert_eq!(flags_res["seen"], true);
@@ -942,6 +968,7 @@ mod tests {
             .call(json!({
                 "source_mailbox": "INBOX",
                 "uid": 101,
+                "uid_validity": 1,
                 "destination_mailbox": "Archive"
             }))
             .await
@@ -956,6 +983,7 @@ mod tests {
             .call(json!({
                 "source_mailbox": "INBOX",
                 "uids": [102, 102],
+                "uid_validity": 1,
                 "destination_mailbox": "Trash"
             }))
             .await
@@ -970,6 +998,7 @@ mod tests {
             .call(json!({
                 "source_mailbox": "INBOX",
                 "uids": [],
+                "uid_validity": 1,
                 "destination_mailbox": "Trash"
             }))
             .await;
@@ -982,6 +1011,7 @@ mod tests {
             .call(json!({
                 "source_mailbox": "INBOX",
                 "uid": 102,
+                "uid_validity": 1,
                 "destination_mailbox": "DoesNotExist"
             }))
             .await;
@@ -1038,6 +1068,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(list_res["count"], 20);
+        assert_eq!(list_res["uid_validity"], 1);
         assert_eq!(list_res["messages"][0]["uid"], 13_000);
         assert_eq!(list_res["messages"][19]["uid"], 12_981);
 
@@ -1057,6 +1088,117 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(search_res["count"], 10);
+        assert_eq!(search_res["uid_validity"], 1);
         assert_eq!(search_res["messages"][0]["uid"], 13_000);
+    }
+
+    #[tokio::test]
+    async fn stale_uid_validity_refuses_move_and_flag_without_write() {
+        let state = Arc::new(Mutex::new(MockBridgeState::sample()));
+        let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
+        let client =
+            Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+
+        let list_res = reg
+            .get("proton_list_messages")
+            .unwrap()
+            .call(json!({ "mailbox": "INBOX", "limit": 10 }))
+            .await
+            .unwrap();
+        let listed_validity = list_res["uid_validity"].as_u64().unwrap();
+        assert_eq!(listed_validity, 1);
+
+        state.lock().await.uid_validity = 2;
+        state.lock().await.commands.clear();
+
+        let stale_move = reg
+            .get("proton_move_message")
+            .unwrap()
+            .call(json!({
+                "source_mailbox": "INBOX",
+                "uid": 101,
+                "uid_validity": listed_validity,
+                "destination_mailbox": "Archive"
+            }))
+            .await;
+        assert!(stale_move.is_err());
+
+        let stale_batch = reg
+            .get("proton_move_messages")
+            .unwrap()
+            .call(json!({
+                "source_mailbox": "INBOX",
+                "uids": [101, 102],
+                "uid_validity": listed_validity,
+                "destination_mailbox": "Trash"
+            }))
+            .await;
+        assert!(stale_batch.is_err());
+
+        let stale_flags = reg
+            .get("proton_set_flags")
+            .unwrap()
+            .call(json!({
+                "mailbox": "INBOX",
+                "uid": 102,
+                "uid_validity": listed_validity,
+                "seen": true
+            }))
+            .await;
+        assert!(stale_flags.is_err());
+
+        let commands = state.lock().await.commands.clone();
+        assert!(
+            commands.iter().all(|c| !c.starts_with("UID MOVE ")),
+            "stale uid_validity must not issue UID MOVE: {commands:?}"
+        );
+        assert!(
+            commands.iter().all(|c| !c.starts_with("UID STORE ")),
+            "stale uid_validity must not issue UID STORE: {commands:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_batch_move_reports_moved_and_unmoved_uids() {
+        let state = Arc::new(Mutex::new(MockBridgeState::sample()));
+        state.lock().await.partial_move = true;
+        let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
+        let audit_path = test_audit_path("partial-move");
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
+        let client = Arc::new(
+            ProtonClient::from_config(
+                cfg,
+                AuditLogger::with_file(SERVICE_NAME, audit_path.clone()),
+            )
+            .unwrap(),
+        );
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+
+        let batch_res = reg
+            .get("proton_move_messages")
+            .unwrap()
+            .call(json!({
+                "source_mailbox": "INBOX",
+                "uids": [101, 102],
+                "uid_validity": 1,
+                "destination_mailbox": "Trash"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(batch_res["moved"], false);
+        assert_eq!(batch_res["moved_uids"], json!([102]));
+        assert_eq!(batch_res["unmoved_uids"], json!([101]));
+
+        let events = read_audit_events(&audit_path);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["tool"], "proton_move_messages");
+        assert_eq!(events[0]["outcome"], "error");
+        assert_eq!(events[0]["details"]["moved_uids"], json!([102]));
+        assert_eq!(events[0]["details"]["unmoved_uids"], json!([101]));
+        let _ = std::fs::remove_file(&audit_path);
     }
 }
