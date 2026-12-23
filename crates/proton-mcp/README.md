@@ -34,7 +34,6 @@ Production-grade Streamable HTTP MCP server for **Proton Mail Bridge** over pinn
 | `MCP_ALLOWED_HOSTS` | No | `127.0.0.1:*,localhost:*` | DNS rebinding `Host` allowlist |
 | `PROTON_BRIDGE_HOST` | No | `127.0.0.1` | Proton Mail Bridge IMAP host (loopback enforced by default) |
 | `PROTON_BRIDGE_IMAP_PORT` | No | `1143` | Proton Mail Bridge IMAP port |
-| `PROTON_BRIDGE_SMTP_PORT` | No | `1025` | Reserved SMTP port (not used for auto-send) |
 | `PROTON_BRIDGE_ALLOW_NON_LOOPBACK` | No | `false` | Allow non-loopback Bridge host on isolated container networks |
 | `PROTON_BRIDGE_TLS_MODE` | No | `starttls` | `starttls` (default) or `tls` (implicit IMAPS) |
 | `PROTON_BRIDGE_TLS_SERVER_NAME` | No | `PROTON_BRIDGE_HOST` | TLS SNI server name |
