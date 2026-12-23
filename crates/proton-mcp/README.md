@@ -1,0 +1,49 @@
+# proton-mcp
+
+Production-grade Streamable HTTP MCP server for **Proton Mail Bridge** over pinned loopback IMAP (`127.0.0.1:1143`).
+
+## Security Model
+
+- **Pinned TLS only**: Requires either `PROTON_BRIDGE_CERT_PATH` (PEM CA/cert exported from Proton Mail Bridge) or `PROTON_BRIDGE_CERT_SHA256` (64-hex leaf SHA-256 fingerprint). Plaintext mode and arbitrary TLS certificate bypass are strictly refused.
+- **Strict loopback enforcement**: Rejects non-loopback `PROTON_BRIDGE_HOST` values unless `PROTON_BRIDGE_ALLOW_NON_LOOPBACK=true` is explicitly set for an isolated container bridge network.
+- **Draft-only composition (never auto-sends)**: `proton_create_draft` validates all RFC 5322 headers (zero CR/LF header injection) and `APPEND`s to `Drafts`. SMTP sending is not exposed.
+- **Non-destructive organization**: `proton_move_message` verifies destination mailbox existence and uses RFC 6851 `UID MOVE` — never permanent `EXPUNGE`.
+- **Structured JSON audit logs**: Every write tool call (`proton_create_draft`, `proton_move_message`, `proton_set_flags`) emits a single-line JSON audit event with automatic secret redaction.
+- **Optional read-only mode**: Set `PROTON_READ_ONLY=true` to expose only the 4 read-only tools.
+
+## Tools (7 total)
+
+### Read-Only (`readOnlyHint: true, destructiveHint: false`)
+1. `proton_list_mailboxes` — List folders and labels with message & unseen counts.
+2. `proton_list_messages` — List recent messages in a mailbox (bounded `limit` 1..50, optional `unseen_only`).
+3. `proton_search_messages` — Search by `from`, `subject`, `text`, `since` / `before` (`YYYY-MM-DD`), `unseen_only` (strictly sanitized IMAP search).
+4. `proton_get_message` — Fetch headers, bounded plain-text body (or stripped HTML fallback), and attachment metadata using `BODY.PEEK[]` (preserves unread state).
+
+### Audited Safe Writes (`readOnlyHint: false, destructiveHint: false`)
+5. `proton_create_draft` — Create validated RFC 5322 draft and `APPEND` to `Drafts`.
+6. `proton_move_message` — Move message by UID to an existing mailbox (e.g. `Archive`, `Trash`, or a folder).
+7. `proton_set_flags` — Update `\Seen` (read/unread) and/or `\Flagged` (starred/unstarred) flags.
+
+## Environment Variables
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `MCP_BIND_HOST` | No | `127.0.0.1` | HTTP bind address |
+| `MCP_PORT` | No | `8776` | HTTP listen port |
+| `MCP_BEARER_TOKEN` | Yes | — | Constant-time Bearer token for `POST /mcp` |
+| `MCP_ALLOWED_HOSTS` | No | `127.0.0.1:*,localhost:*` | DNS rebinding `Host` allowlist |
+| `PROTON_BRIDGE_HOST` | No | `127.0.0.1` | Proton Mail Bridge IMAP host (loopback enforced by default) |
+| `PROTON_BRIDGE_IMAP_PORT` | No | `1143` | Proton Mail Bridge IMAP port |
+| `PROTON_BRIDGE_SMTP_PORT` | No | `1025` | Reserved SMTP port (not used for auto-send) |
+| `PROTON_BRIDGE_ALLOW_NON_LOOPBACK` | No | `false` | Allow non-loopback Bridge host on isolated container networks |
+| `PROTON_BRIDGE_TLS_MODE` | No | `starttls` | `starttls` (default) or `tls` (implicit IMAPS) |
+| `PROTON_BRIDGE_TLS_SERVER_NAME` | No | `PROTON_BRIDGE_HOST` | TLS SNI server name |
+| `PROTON_BRIDGE_CERT_PATH` | One of cert/sha256 | — | Path to Proton Mail Bridge PEM certificate |
+| `PROTON_BRIDGE_CERT_SHA256` | One of cert/sha256 | — | 64-hex SHA-256 leaf certificate fingerprint |
+| `PROTON_BRIDGE_USERNAME` | Yes | — | Proton Mail Bridge IMAP username |
+| `PROTON_BRIDGE_PASSWORD` | Yes | — | Proton Mail Bridge generated IMAP password |
+| `PROTON_BRIDGE_FROM_ADDRESS` | No | `PROTON_BRIDGE_USERNAME` | Default `From:` address for `proton_create_draft` |
+| `PROTON_DRAFTS_MAILBOX` | No | `Drafts` | Target Drafts mailbox name |
+| `PROTON_READ_ONLY` | No | `false` | Expose only the 4 read-only tools when `true` |
+| `PROTON_BRIDGE_TIMEOUT_SECS` | No | `15` | Per-operation IMAP/TLS timeout (1..120s) |
+| `PROTON_MAX_BODY_BYTES` | No | `65536` | Max plain-text body size returned by `proton_get_message` |

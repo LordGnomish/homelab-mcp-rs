@@ -12,6 +12,7 @@ members = [
     "crates/adguard-mcp",
     "crates/immich-mcp",
     "crates/metrics-mcp",
+    "crates/proton-mcp",
 ]
 resolver = "2"
 
