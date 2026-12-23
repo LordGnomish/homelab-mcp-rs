@@ -20,7 +20,7 @@ The owner's rule of 23 December 2026. This item comes before all other open item
 
 - **Where:** `crates/home-assistant-mcp/src/validate.rs`, `crates/home-assistant-mcp/src/tools.rs` (`call_service`), `crates/nextcloud-mcp/src/tools.rs` (`create_share`), `crates/proton-mcp/src/config.rs`.
 - **Must:**
-  - No tool sends a mail, a message, an invitation or a share notice to a person. The server prepares it, the owner sends it.
+  - No tool sends a mail, a message, an invitation or a share notice to a person. The server prepares it, the owner sends it. Once R23 exists, the server may also send exactly what the owner has approved there.
   - A `confirm_*` field is not an approval, because the model fills it in.
   - Home Assistant: a list of allowed domains decides what `call_service` can call at all. The confirm for sensitive domains stays on top of it. Services that send text to people are not on the list, and text that is read out loud counts as text. A setting may name the owner's own devices, it is empty by default. Such a device never opens the way for another receiver.
   - Scenes cannot carry a text, so `scene.turn_on` stays possible, with the confirm until R6. Scripts and automations can send, so only those that the owner names in a setting on the machine can be started. That list is empty by default, and a tool that could never succeed is not listed.
@@ -144,6 +144,19 @@ The owner's rule of 23 December 2026. This item comes before all other open item
   - Only the text part of a message is loaded, not the whole message with its attachments. (read)
   - Read-only by default (R3). The README says that mail text is written by strangers and that this server should not share a client profile with tools that change things.
 - **Done when:** there is one test for each of the first three points, and the README has the note.
+
+### R23. Send after the owner's approval
+
+The owner's decision of 23 December 2026: sending is fine, but always with the owner's approval.
+
+- **Where:** `crates/mcp-core` for the queue, `crates/proton-mcp` as the first server that uses it.
+- **Must:**
+  - A tool that wants to reach a person stores the message in the server and answers "waiting for the owner". It sends nothing. Receivers, subject and text cannot be changed afterwards. An entry expires, and the number of waiting entries is limited.
+  - Approving is not an MCP tool. It is a separate address with its own token. That token differs from the MCP token, otherwise the server does not start. Without the token nothing can be approved or sent.
+  - An approval names the entry and a checksum of what the owner saw. The server sends exactly the stored message, once. Two approvals at the same time send one message.
+  - "The owner said yes" in a tool call is not an approval, because the server cannot know who said it.
+  - Every step is in the audit log, without the text.
+- **Done when:** tests show that nothing goes out without an approval, with a wrong token, with the MCP token, with a changed text and after the time limit. An approved message goes out once.
 
 ## Later
 
