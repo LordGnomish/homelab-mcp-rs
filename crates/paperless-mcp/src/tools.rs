@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mcp_core::args::{opt_i64, opt_str, req_str};
+use mcp_core::audit::old_value;
 use mcp_core::error::McpError;
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::{validate_no_control_chars, validate_positive_i64};
@@ -336,44 +337,36 @@ impl ToolHandler for UpdateDocumentMetadataTool {
             ));
         }
 
-        let payload = Value::Object(patch);
         let path = format!("/api/documents/{doc_id}/");
         let target = doc_id.to_string();
-        let intent = json!({
-            "object": doc_id,
-            "old": Value::Null,
-            "new": payload,
-        });
-        let ticket = self.0.audit().intent(
-            "update_document_metadata",
-            &target,
-            "patch_document",
-            &intent,
-        )?;
+        let old = old_value(async {
+            let now = self.0.request(Method::GET, &path, &[], None).await.ok()?;
+            let field = |key: &String| Some((key.clone(), now.get(key)?.clone()));
+            patch
+                .keys()
+                .map(field)
+                .collect::<Option<Map<_, _>>>()
+                .map(Value::Object)
+        })
+        .await;
+        let payload = Value::Object(patch);
+        let change = json!({ "object": doc_id, "old": old, "new": payload });
+        let ticket = self
+            .0
+            .audit()
+            .intent(
+                "update_document_metadata",
+                &target,
+                "patch_document",
+                change,
+            )
+            .await?;
         let res = self
             .0
             .request(Method::PATCH, &path, &[], Some(&payload))
             .await;
-
-        match res {
-            Ok(data) => {
-                self.0.audit().result(&ticket, "ok", &intent);
-                Ok(data)
-            }
-            Err(e) => {
-                self.0.audit().result(
-                    &ticket,
-                    "error",
-                    &json!({
-                        "object": doc_id,
-                        "old": Value::Null,
-                        "new": payload,
-                        "error": e.to_string(),
-                    }),
-                );
-                Err(e)
-            }
-        }
+        ticket.done(&res, Value::Null);
+        res
     }
 }
 
@@ -411,20 +404,24 @@ impl ToolHandler for AssignDocumentTagsTool {
         }
 
         let path = format!("/api/documents/{doc_id}/");
-        let mut old_tags: Option<Vec<i64>> = None;
+        let old_tags: Value;
         let final_tags: Vec<i64> = if mode == "set" {
+            old_tags = old_value(async {
+                let now = self.0.request(Method::GET, &path, &[], None).await.ok()?;
+                now.get("tags").cloned()
+            })
+            .await;
             let mut v = tag_ids.clone();
             v.sort_unstable();
             v.dedup();
             v
         } else {
             let existing = self.0.request(Method::GET, &path, &[], None).await?;
-            let mut current: Vec<i64> = existing
-                .get("tags")
-                .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
-                .unwrap_or_default();
-            old_tags = Some(current.clone());
+            old_tags = existing.get("tags").cloned().unwrap_or_default();
+            // The call below replaces all tags, so it needs the ones that are there.
+            let mut current: Vec<i64> = serde_json::from_value(old_tags.clone()).map_err(|_| {
+                McpError::Internal("the current tags are not readable, nothing was sent".into())
+            })?;
             if mode == "add" {
                 current.extend(tag_ids.iter().copied());
                 current.sort_unstable();
@@ -437,44 +434,28 @@ impl ToolHandler for AssignDocumentTagsTool {
 
         let payload = json!({ "tags": final_tags });
         let target = doc_id.to_string();
-        let intent = json!({
+        let change = json!({
             "object": doc_id,
             "old": { "tags": old_tags },
-            "new": { "tags": final_tags },
+            "new": payload,
             "mode": mode,
-            "tags": final_tags,
         });
-        let ticket = self.0.audit().intent(
-            "assign_document_tags",
-            &target,
-            "patch_document_tags",
-            &intent,
-        )?;
+        let ticket = self
+            .0
+            .audit()
+            .intent(
+                "assign_document_tags",
+                &target,
+                "patch_document_tags",
+                change,
+            )
+            .await?;
         let res = self
             .0
             .request(Method::PATCH, &path, &[], Some(&payload))
             .await;
-
-        match res {
-            Ok(data) => {
-                self.0.audit().result(&ticket, "ok", &intent);
-                Ok(data)
-            }
-            Err(e) => {
-                self.0.audit().result(
-                    &ticket,
-                    "error",
-                    &json!({
-                        "object": doc_id,
-                        "old": { "tags": old_tags },
-                        "new": { "tags": final_tags },
-                        "mode": mode,
-                        "error": e.to_string(),
-                    }),
-                );
-                Err(e)
-            }
-        }
+        ticket.done(&res, Value::Null);
+        res
     }
 }
 
@@ -522,39 +503,18 @@ impl ToolHandler for CreateTagTool {
         }
 
         let payload = Value::Object(body);
-        let intent = json!({
-            "object": name,
-            "old": Value::Null,
-            "new": payload,
-        });
+        let change = json!({ "object": name, "old": Value::Null, "new": payload });
         let ticket = self
             .0
             .audit()
-            .intent("create_tag", &name, "post_tag", &intent)?;
+            .intent("create_tag", &name, "post_tag", change)
+            .await?;
         let res = self
             .0
             .request(Method::POST, "/api/tags/", &[], Some(&payload))
             .await;
-
-        match res {
-            Ok(data) => {
-                self.0.audit().result(&ticket, "ok", &intent);
-                Ok(data)
-            }
-            Err(e) => {
-                self.0.audit().result(
-                    &ticket,
-                    "error",
-                    &json!({
-                        "object": name,
-                        "old": Value::Null,
-                        "new": payload,
-                        "error": e.to_string(),
-                    }),
-                );
-                Err(e)
-            }
-        }
+        ticket.done(&res, Value::Null);
+        res
     }
 }
 

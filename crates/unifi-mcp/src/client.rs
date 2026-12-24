@@ -221,15 +221,7 @@ impl UniFiClient {
 
 /// What to say when no complete answer came. The address of the gateway stays out of it.
 fn no_answer(e: reqwest::Error) -> McpError {
-    let message = if e.is_timeout() {
-        "the gateway did not answer in time".to_string()
-    } else {
-        format!("no complete answer from the gateway: {}", e.without_url())
-    };
-    McpError::Upstream {
-        status: 502,
-        message,
-    }
+    McpError::no_answer("the gateway", &e)
 }
 
 async fn send_json(req: reqwest::RequestBuilder) -> Result<Value, McpError> {
@@ -251,10 +243,18 @@ async fn send_json(req: reqwest::RequestBuilder) -> Result<Value, McpError> {
     if text.trim().is_empty() {
         return Ok(serde_json::json!({ "ok": true }));
     }
-    serde_json::from_str(&text).map_err(|_| McpError::Upstream {
+    let answer: Value = serde_json::from_str(&text).map_err(|_| McpError::Upstream {
         status: 502,
         message: "Invalid JSON response from UniFi API".to_string(),
-    })
+    })?;
+    // The older part of the API can say no inside a 200.
+    if answer.pointer("/meta/rc").and_then(Value::as_str) == Some("error") {
+        return Err(McpError::Upstream {
+            status: status.as_u16(),
+            message: format!("the gateway refused: {}", answer["meta"]["msg"]),
+        });
+    }
+    Ok(answer)
 }
 
 #[async_trait]

@@ -30,7 +30,7 @@ impl HomeAssistantClient {
         let url = format!("{}{}", self.config.base_url, path);
         let mut req = self
             .http
-            .request(method.clone(), &url)
+            .request(method, &url)
             .bearer_auth(&self.config.token)
             .header(reqwest::header::ACCEPT, "application/json");
 
@@ -41,17 +41,8 @@ impl HomeAssistantClient {
             req = req.json(payload);
         }
 
-        let resp = req.send().await.map_err(|e| {
-            let msg = if e.is_timeout() {
-                format!("Home Assistant {method} {path} timed out")
-            } else {
-                format!("Home Assistant {method} {path} connection failed")
-            };
-            McpError::Upstream {
-                status: 502,
-                message: msg,
-            }
-        })?;
+        let sent = req.send().await;
+        let resp = sent.map_err(|e| McpError::no_answer("Home Assistant", &e))?;
 
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
@@ -87,24 +78,15 @@ impl HomeAssistantClient {
         let url = format!("{}{}", self.config.base_url, path);
         let mut req = self
             .http
-            .request(method.clone(), &url)
+            .request(method, &url)
             .bearer_auth(&self.config.token);
 
         if let Some(payload) = body {
             req = req.json(payload);
         }
 
-        let resp = req.send().await.map_err(|e| {
-            let msg = if e.is_timeout() {
-                format!("Home Assistant {method} {path} timed out")
-            } else {
-                format!("Home Assistant {method} {path} connection failed")
-            };
-            McpError::Upstream {
-                status: 502,
-                message: msg,
-            }
-        })?;
+        let sent = req.send().await;
+        let resp = sent.map_err(|e| McpError::no_answer("Home Assistant", &e))?;
 
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();

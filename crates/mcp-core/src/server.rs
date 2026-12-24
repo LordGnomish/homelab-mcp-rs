@@ -14,6 +14,7 @@ use serde::Serialize;
 use tower::limit::ConcurrencyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 
+use crate::audit::AuditLogger;
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse, ToolRegistry};
 use crate::security::{
     constant_time_bearer_check, host_allowed, origin_allowed, parse_allowed_hosts,
@@ -305,9 +306,8 @@ pub fn build_router(
             rate_limit_middleware,
         ))
         .layer(ConcurrencyLimitLayer::new(max_concurrency))
-        // A timeout (or a client that leaves) drops this future. Write tools
-        // therefore store an `intent` line before the upstream call, so a cut
-        // request still leaves a trace even when the `result` line never comes.
+        // A timeout (or a client that leaves) drops this future. A write tool has
+        // stored its `intent` line by then, and its ticket adds `unknown` as the result.
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             request_timeout,
@@ -431,6 +431,10 @@ where
     };
 
     registry.set_read_only(read_only);
+
+    if let Err(err) = AuditLogger::new(service_name).check_file() {
+        tracing::error!(service = service_name, error = %err, "MCP_AUDIT_LOG_FILE cannot be written, every write will be refused");
+    }
 
     let bind = config.bind_addr;
     if let Err(err) = serve(config, registry, health_probe).await {

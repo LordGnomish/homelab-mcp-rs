@@ -238,10 +238,12 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     .cloned()
                     .unwrap_or_default();
 
-                let mut entry = overrides
+                let old_entry = overrides
                     .iter()
                     .position(|o| o.get("port_idx").and_then(|i| i.as_i64()) == Some(port_idx))
-                    .map(|idx| overrides.remove(idx))
+                    .map(|idx| overrides.remove(idx));
+                let mut entry = old_entry
+                    .clone()
                     .unwrap_or_else(|| json!({ "port_idx": port_idx }));
 
                 if let Some(vlan_id) = opt_i64(&args, "native_vlan_id")? {
@@ -278,23 +280,19 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     }
                     entry["poe_mode"] = json!(poe);
                 }
-                let new_entry = entry.clone();
-                overrides.push(entry);
-
-                let old_entry = port_entry.cloned().unwrap_or(Value::Null);
-                let intent = json!({
+                let change = json!({
                     "object": target_label,
                     "old": old_entry,
-                    "new": new_entry,
+                    "new": entry,
                     "confirm_uplink": confirm_uplink,
                     "reason": reason,
                 });
-                let ticket = c.audit().intent(
-                    "update_switch_port",
-                    &target_label,
-                    "update_port",
-                    &intent,
-                )?;
+                overrides.push(entry);
+
+                let ticket = c
+                    .audit()
+                    .intent("update_switch_port", &target_label, "update_port", change)
+                    .await?;
                 let put_path = format!("/proxy/network/api/s/{s}/rest/device/{}", encode(dev_id));
                 let res = c
                     .local_request(
@@ -304,19 +302,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         Some(&json!({ "port_overrides": overrides })),
                     )
                     .await;
-                let outcome = if res.is_ok() { "ok" } else { "error" };
-                c.audit().result(
-                    &ticket,
-                    outcome,
-                    &json!({
-                        "object": target_label,
-                        "old": old_entry,
-                        "new": new_entry,
-                        "confirm_uplink": confirm_uplink,
-                        "reason": reason,
-                        "error": res.as_ref().err().map(McpError::to_string),
-                    }),
-                );
+                ticket.done(&res, Value::Null);
                 res
             })
         },
@@ -404,36 +390,23 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
 
                 let put_path = format!("/proxy/network/api/s/{s}/rest/user/{}", encode(user_id));
                 let body = Value::Object(payload);
-                let old = json!({
-                    "use_fixedip": user.get("use_fixedip"),
-                    "fixed_ip": user.get("fixed_ip"),
-                    "network_id": user.get("network_id"),
-                    "name": user.get("name"),
-                    "local_dns_record": user.get("local_dns_record"),
-                });
-                let action = if clear { "clear_fixed_ip" } else { "set_fixed_ip" };
-                let intent = json!({
+                let change = json!({
                     "object": mac,
-                    "old": old,
+                    "old": {
+                        "use_fixedip": user.get("use_fixedip"),
+                        "fixed_ip": user.get("fixed_ip"),
+                        "network_id": user.get("network_id"),
+                        "name": user.get("name"),
+                        "local_dns_record": user.get("local_dns_record"),
+                        "local_dns_record_enabled": user.get("local_dns_record_enabled"),
+                    },
                     "new": body,
-                    "clear": clear,
                     "reason": reason,
                 });
-                let ticket = c.audit().intent("set_client_fixed_ip", &mac, action, &intent)?;
+                let action = if clear { "clear_fixed_ip" } else { "set_fixed_ip" };
+                let ticket = c.audit().intent("set_client_fixed_ip", &mac, action, change).await?;
                 let res = c.local_request(Method::PUT, &put_path, None, Some(&body)).await;
-                let outcome = if res.is_ok() { "ok" } else { "error" };
-                c.audit().result(
-                    &ticket,
-                    outcome,
-                    &json!({
-                        "object": mac,
-                        "old": old,
-                        "new": body,
-                        "clear": clear,
-                        "reason": reason,
-                        "error": res.as_ref().err().map(McpError::to_string),
-                    }),
-                );
+                ticket.done(&res, Value::Null);
                 res
             })
         },

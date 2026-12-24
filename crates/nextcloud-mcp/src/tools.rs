@@ -2,11 +2,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
+use mcp_core::audit::old_value;
 use mcp_core::error::McpError;
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::{validate_no_control_chars, validate_positive_i64};
 use reqwest::Method;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use urlencoding::encode;
 
 use crate::client::{normalize_webdav_path, NextcloudClient};
@@ -362,30 +363,15 @@ impl ToolHandler for CreateFolderTool {
 
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let path = normalize_webdav_path(req_str(&args, "path")?)?;
-        let intent = json!({ "object": path, "old": Value::Null, "new": { "path": path } });
+        let change = json!({ "object": path, "old": Value::Null, "new": { "path": path } });
         let ticket = self
             .0
             .audit()
-            .intent("create_folder", &path, "webdav_mkcol", &intent)?;
+            .intent("create_folder", &path, "webdav_mkcol", change)
+            .await?;
         let res = self.0.mkcol(&path).await;
-        match res {
-            Ok(status) => {
-                self.0.audit().result(
-                    &ticket,
-                    "ok",
-                    &json!({ "object": path, "old": Value::Null, "new": { "path": path }, "status": status }),
-                );
-                Ok(json!({ "created": true, "path": path, "status": status }))
-            }
-            Err(e) => {
-                self.0.audit().result(
-                    &ticket,
-                    "error",
-                    &json!({ "object": path, "old": Value::Null, "new": { "path": path }, "error": e.to_string() }),
-                );
-                Err(e)
-            }
-        }
+        ticket.done(&res, json!({ "status": res.as_ref().ok() }));
+        res.map(|status| json!({ "created": true, "path": path, "status": status }))
     }
 }
 
@@ -480,16 +466,20 @@ impl ToolHandler for CreateShareTool {
             ));
         }
 
-        let intent = json!({
-            "object": path,
-            "old": Value::Null,
-            "new": { "path": path, "share_type": share_type, "form": form },
-            "share_type": share_type,
-        });
+        let mut new: Map<String, Value> = form
+            .iter()
+            .map(|(key, value)| (key.clone(), json!(value)))
+            .collect();
+        if let Some(note) = new.get_mut("note") {
+            // Text for whoever opens the link, only its length belongs into the log.
+            *note = json!({ "bytes": note.as_str().map(str::len) });
+        }
+        let change = json!({ "object": path, "old": Value::Null, "new": new });
         let ticket = self
             .0
             .audit()
-            .intent("create_share", &path, "ocs_create_share", &intent)?;
+            .intent("create_share", &path, "ocs_create_share", change)
+            .await?;
         let res = self
             .0
             .ocs_request(
@@ -499,36 +489,8 @@ impl ToolHandler for CreateShareTool {
                 Some(&form),
             )
             .await;
-
-        match res {
-            Ok(data) => {
-                self.0.audit().result(
-                    &ticket,
-                    "ok",
-                    &json!({
-                        "object": path,
-                        "old": Value::Null,
-                        "new": { "path": path, "share_type": share_type },
-                        "share_type": share_type,
-                    }),
-                );
-                Ok(data)
-            }
-            Err(e) => {
-                self.0.audit().result(
-                    &ticket,
-                    "error",
-                    &json!({
-                        "object": path,
-                        "old": Value::Null,
-                        "new": { "path": path, "share_type": share_type },
-                        "share_type": share_type,
-                        "error": e.to_string(),
-                    }),
-                );
-                Err(e)
-            }
-        }
+        ticket.done(&res, Value::Null);
+        res
     }
 }
 
@@ -558,37 +520,31 @@ impl ToolHandler for DeleteShareTool {
         let share_id = validate_positive_i64(share_id, "share_id")?;
         let path = format!("/ocs/v2.php/apps/files_sharing/api/v1/shares/{share_id}");
         let target = share_id.to_string();
-        let intent = json!({
-            "object": share_id,
-            "old": { "share_id": share_id },
-            "new": Value::Null,
-            "share_id": share_id,
-        });
+        let old = old_value(async {
+            let answer = self
+                .0
+                .ocs_request(Method::GET, &path, &[], None)
+                .await
+                .ok()?;
+            let share = answer.pointer("/ocs/data/0")?;
+            // The link itself stays out of the log.
+            Some(json!({
+                "path": share.get("path")?,
+                "share_type": share.get("share_type"),
+                "permissions": share.get("permissions"),
+                "expiration": share.get("expiration"),
+            }))
+        })
+        .await;
+        let change = json!({ "object": share_id, "old": old, "new": Value::Null });
         let ticket = self
             .0
             .audit()
-            .intent("delete_share", &target, "ocs_delete_share", &intent)?;
+            .intent("delete_share", &target, "ocs_delete_share", change)
+            .await?;
         let res = self.0.ocs_request(Method::DELETE, &path, &[], None).await;
-        match res {
-            Ok(data) => {
-                self.0.audit().result(&ticket, "ok", &intent);
-                Ok(data)
-            }
-            Err(e) => {
-                self.0.audit().result(
-                    &ticket,
-                    "error",
-                    &json!({
-                        "object": share_id,
-                        "old": { "share_id": share_id },
-                        "new": Value::Null,
-                        "share_id": share_id,
-                        "error": e.to_string(),
-                    }),
-                );
-                Err(e)
-            }
-        }
+        ticket.done(&res, Value::Null);
+        res
     }
 }
 
@@ -619,58 +575,27 @@ impl ToolHandler for MovePathTool {
         let src = normalize_webdav_path(req_str(&args, "source_path")?)?;
         let dst = normalize_webdav_path(req_str(&args, "destination_path")?)?;
         let overwrite = opt_bool_or(&args, "overwrite", false)?;
-        let intent = json!({
+        let change = json!({
             "object": src,
             "old": { "path": src },
             "new": { "path": dst, "overwrite": overwrite },
-            "source": src,
-            "destination": dst,
-            "overwrite": overwrite,
         });
         let ticket = self
             .0
             .audit()
-            .intent("move_path", &src, "webdav_move", &intent)?;
+            .intent("move_path", &src, "webdav_move", change)
+            .await?;
         let res = self.0.move_path(&src, &dst, overwrite).await;
-        match res {
-            Ok(status) => {
-                self.0.audit().result(
-                    &ticket,
-                    "ok",
-                    &json!({
-                        "object": src,
-                        "old": { "path": src },
-                        "new": { "path": dst, "overwrite": overwrite },
-                        "source": src,
-                        "destination": dst,
-                        "overwrite": overwrite,
-                        "status": status
-                    }),
-                );
-                Ok(json!({
-                    "moved": true,
-                    "source_path": src,
-                    "destination_path": dst,
-                    "overwrite": overwrite,
-                    "status": status
-                }))
-            }
-            Err(e) => {
-                self.0.audit().result(
-                    &ticket,
-                    "error",
-                    &json!({
-                        "object": src,
-                        "old": { "path": src },
-                        "new": { "path": dst, "overwrite": overwrite },
-                        "source": src,
-                        "destination": dst,
-                        "error": e.to_string()
-                    }),
-                );
-                Err(e)
-            }
-        }
+        ticket.done(&res, json!({ "status": res.as_ref().ok() }));
+        res.map(|status| {
+            json!({
+                "moved": true,
+                "source_path": src,
+                "destination_path": dst,
+                "overwrite": overwrite,
+                "status": status
+            })
+        })
     }
 }
 

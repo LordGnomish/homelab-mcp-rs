@@ -81,10 +81,8 @@ impl ImmichClient {
             req = req.json(payload);
         }
 
-        let resp = req.send().await.map_err(|e| McpError::Upstream {
-            status: 502,
-            message: format!("Immich request failed: {e}"),
-        })?;
+        let sent = req.send().await;
+        let resp = sent.map_err(|e| McpError::no_answer("Immich", &e))?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {

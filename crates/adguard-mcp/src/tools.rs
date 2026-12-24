@@ -3,6 +3,7 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use mcp_core::args::{opt_i64, opt_str, req_str};
+use mcp_core::audit::old_value;
 use mcp_core::error::McpError;
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::validate_no_control_chars;
@@ -266,39 +267,18 @@ impl ToolHandler for AddRewriteTool {
         let domain = validate_rewrite_domain(req_str(&args, "domain")?)?;
         let answer = validate_rewrite_answer(req_str(&args, "answer")?)?;
         let payload = json!({ "domain": domain, "answer": answer });
-        let intent = json!({
-            "object": domain,
-            "old": Value::Null,
-            "new": payload,
-        });
+        let change = json!({ "object": domain, "old": Value::Null, "new": payload });
         let ticket = self
             .0
             .audit()
-            .intent("add_rewrite", &domain, "post_rewrite_add", &intent)?;
+            .intent("add_rewrite", &domain, "post_rewrite_add", change)
+            .await?;
         let res = self
             .0
             .request(Method::POST, "/control/rewrite/add", &[], Some(&payload))
             .await;
-
-        match res {
-            Ok(data) => {
-                self.0.audit().result(&ticket, "ok", &intent);
-                Ok(data)
-            }
-            Err(e) => {
-                self.0.audit().result(
-                    &ticket,
-                    "error",
-                    &json!({
-                        "object": domain,
-                        "old": Value::Null,
-                        "new": payload,
-                        "error": e.to_string(),
-                    }),
-                );
-                Err(e)
-            }
-        }
+        ticket.done(&res, Value::Null);
+        res
     }
 }
 
@@ -327,39 +307,29 @@ impl ToolHandler for DeleteRewriteTool {
         let domain = validate_rewrite_domain(req_str(&args, "domain")?)?;
         let answer = validate_rewrite_answer(req_str(&args, "answer")?)?;
         let payload = json!({ "domain": domain, "answer": answer });
-        let intent = json!({
-            "object": domain,
-            "old": payload,
-            "new": Value::Null,
-        });
-        let ticket =
-            self.0
-                .audit()
-                .intent("delete_rewrite", &domain, "post_rewrite_delete", &intent)?;
+        // AdGuard Home answers OK also if there is no such rule, then `old` is null.
+        let old = old_value(async {
+            let list = self
+                .0
+                .request(Method::GET, "/control/rewrite/list", &[], None)
+                .await
+                .ok()?;
+            let same = |r: &&Value| r["domain"] == domain && r["answer"] == answer;
+            Some(json!(list.as_array()?.iter().find(same)))
+        })
+        .await;
+        let change = json!({ "object": domain, "old": old, "new": Value::Null, "args": payload });
+        let ticket = self
+            .0
+            .audit()
+            .intent("delete_rewrite", &domain, "post_rewrite_delete", change)
+            .await?;
         let res = self
             .0
             .request(Method::POST, "/control/rewrite/delete", &[], Some(&payload))
             .await;
-
-        match res {
-            Ok(data) => {
-                self.0.audit().result(&ticket, "ok", &intent);
-                Ok(data)
-            }
-            Err(e) => {
-                self.0.audit().result(
-                    &ticket,
-                    "error",
-                    &json!({
-                        "object": domain,
-                        "old": payload,
-                        "new": Value::Null,
-                        "error": e.to_string(),
-                    }),
-                );
-                Err(e)
-            }
-        }
+        ticket.done(&res, Value::Null);
+        res
     }
 }
 
@@ -401,39 +371,30 @@ impl ToolHandler for ToggleProtectionTool {
             json!({ "enabled": false })
         };
 
-        let intent = json!({
-            "object": "global",
-            "old": Value::Null,
-            "new": payload,
-        });
-        let ticket =
-            self.0
-                .audit()
-                .intent("toggle_protection", "global", "post_protection", &intent)?;
+        let old = old_value(async {
+            let now = self
+                .0
+                .request(Method::GET, "/control/status", &[], None)
+                .await
+                .ok()?;
+            Some(json!({
+                "enabled": now.get("protection_enabled")?,
+                "duration": now.get("protection_disabled_duration"),
+            }))
+        })
+        .await;
+        let change = json!({ "object": "global", "old": old, "new": payload });
+        let ticket = self
+            .0
+            .audit()
+            .intent("toggle_protection", "global", "post_protection", change)
+            .await?;
         let res = self
             .0
             .request(Method::POST, "/control/protection", &[], Some(&payload))
             .await;
-
-        match res {
-            Ok(data) => {
-                self.0.audit().result(&ticket, "ok", &intent);
-                Ok(data)
-            }
-            Err(e) => {
-                self.0.audit().result(
-                    &ticket,
-                    "error",
-                    &json!({
-                        "object": "global",
-                        "old": Value::Null,
-                        "new": payload,
-                        "error": e.to_string(),
-                    }),
-                );
-                Err(e)
-            }
-        }
+        ticket.done(&res, Value::Null);
+        res
     }
 }
 
@@ -468,17 +429,26 @@ impl ToolHandler for ToggleFilteringTool {
             ));
         }
         let payload = json!({ "enabled": enabled, "interval": interval });
-        let intent = json!({
-            "object": "filtering",
-            "old": Value::Null,
-            "new": payload,
-        });
-        let ticket = self.0.audit().intent(
-            "toggle_filtering",
-            "filtering",
-            "post_filtering_config",
-            &intent,
-        )?;
+        let old = old_value(async {
+            let now = self
+                .0
+                .request(Method::GET, "/control/filtering/status", &[], None)
+                .await
+                .ok()?;
+            Some(json!({ "enabled": now.get("enabled")?, "interval": now.get("interval") }))
+        })
+        .await;
+        let change = json!({ "object": "filtering", "old": old, "new": payload });
+        let ticket = self
+            .0
+            .audit()
+            .intent(
+                "toggle_filtering",
+                "filtering",
+                "post_filtering_config",
+                change,
+            )
+            .await?;
         let res = self
             .0
             .request(
@@ -488,26 +458,8 @@ impl ToolHandler for ToggleFilteringTool {
                 Some(&payload),
             )
             .await;
-
-        match res {
-            Ok(data) => {
-                self.0.audit().result(&ticket, "ok", &intent);
-                Ok(data)
-            }
-            Err(e) => {
-                self.0.audit().result(
-                    &ticket,
-                    "error",
-                    &json!({
-                        "object": "filtering",
-                        "old": Value::Null,
-                        "new": payload,
-                        "error": e.to_string(),
-                    }),
-                );
-                Err(e)
-            }
-        }
+        ticket.done(&res, Value::Null);
+        res
     }
 }
 
@@ -543,35 +495,32 @@ impl ToolHandler for AddCustomRuleTool {
             .0
             .request(Method::GET, "/control/filtering/status", &[], None)
             .await?;
-        let mut rules: Vec<String> = status
-            .get("user_rules")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            })
+        // The call below replaces the whole list. `null` is an empty one, anything else is unknown.
+        let listed = status.get("user_rules").cloned();
+        let mut rules = listed
+            .and_then(|list| serde_json::from_value::<Option<Vec<String>>>(list).ok())
+            .ok_or_else(|| {
+                McpError::Internal("the current rules are not readable, nothing was sent".into())
+            })?
             .unwrap_or_default();
 
-        let old_rules = rules.clone();
+        let total_before = rules.len();
         let already_present = rules.iter().any(|r| r == &rule);
         if !already_present {
             rules.push(rule.clone());
         }
 
         let payload = json!({ "rules": rules });
-        let intent = json!({
+        let change = json!({
             "object": rule,
-            "old": { "rules": old_rules },
-            "new": { "rules": rules, "rule": rule },
-            "rule": rule,
-            "already_present": already_present,
-            "total_rules": rules.len(),
+            "old": { "already_present": already_present, "total_rules": total_before },
+            "new": { "rule": rule, "total_rules": rules.len() },
         });
         let ticket = self
             .0
             .audit()
-            .intent("add_custom_rule", &rule, "post_set_rules", &intent)?;
+            .intent("add_custom_rule", &rule, "post_set_rules", change)
+            .await?;
         let res = self
             .0
             .request(
@@ -582,30 +531,15 @@ impl ToolHandler for AddCustomRuleTool {
             )
             .await;
 
-        match res {
-            Ok(_) => {
-                self.0.audit().result(&ticket, "ok", &intent);
-                Ok(json!({
-                    "ok": true,
-                    "rule": rule,
-                    "already_present": already_present,
-                    "total_rules": rules.len()
-                }))
-            }
-            Err(e) => {
-                self.0.audit().result(
-                    &ticket,
-                    "error",
-                    &json!({
-                        "object": rule,
-                        "old": { "rules": old_rules },
-                        "new": { "rules": rules, "rule": rule },
-                        "error": e.to_string(),
-                    }),
-                );
-                Err(e)
-            }
-        }
+        ticket.done(&res, Value::Null);
+        res.map(|_| {
+            json!({
+                "ok": true,
+                "rule": rule,
+                "already_present": already_present,
+                "total_rules": rules.len()
+            })
+        })
     }
 }
 

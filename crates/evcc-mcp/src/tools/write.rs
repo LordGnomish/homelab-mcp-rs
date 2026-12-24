@@ -114,6 +114,7 @@ impl ToolHandler for SetLoadpointModeTool {
             &format!("loadpoint:{lp_id}"),
             Method::POST,
             &path,
+            &format!("/loadpoints/{}/mode", lp_id - 1),
             json!({ "loadpoint_id": lp_id, "mode": mode }),
         )
         .await
@@ -155,6 +156,7 @@ impl ToolHandler for SetLoadpointLimitSocTool {
             &format!("loadpoint:{lp_id}"),
             Method::POST,
             &path,
+            &format!("/loadpoints/{}/limitSoc", lp_id - 1),
             json!({ "loadpoint_id": lp_id, "soc": soc }),
         )
         .await
@@ -198,6 +200,7 @@ impl ToolHandler for SetLoadpointLimitEnergyTool {
             &format!("loadpoint:{lp_id}"),
             Method::POST,
             &path,
+            &format!("/loadpoints/{}/limitEnergy", lp_id - 1),
             json!({ "loadpoint_id": lp_id, "energy_kwh": energy }),
         )
         .await
@@ -240,6 +243,7 @@ impl ToolHandler for SetLoadpointMinCurrentTool {
             &format!("loadpoint:{lp_id}"),
             Method::POST,
             &path,
+            &format!("/loadpoints/{}/minCurrent", lp_id - 1),
             json!({ "loadpoint_id": lp_id, "current_a": current }),
         )
         .await
@@ -282,6 +286,7 @@ impl ToolHandler for SetLoadpointMaxCurrentTool {
             &format!("loadpoint:{lp_id}"),
             Method::POST,
             &path,
+            &format!("/loadpoints/{}/maxCurrent", lp_id - 1),
             json!({ "loadpoint_id": lp_id, "current_a": current }),
         )
         .await
@@ -325,6 +330,7 @@ impl ToolHandler for SetLoadpointPhasesTool {
             &format!("loadpoint:{lp_id}"),
             Method::POST,
             &path,
+            &format!("/loadpoints/{}/phasesConfigured", lp_id - 1),
             json!({ "loadpoint_id": lp_id, "phases": phases }),
         )
         .await
@@ -379,6 +385,7 @@ impl ToolHandler for SetLoadpointVehicleTool {
                     &format!("loadpoint:{lp_id}"),
                     Method::DELETE,
                     &path,
+                    &format!("/loadpoints/{}/vehicleName", lp_id - 1),
                     json!({ "loadpoint_id": lp_id, "vehicle_name": Value::Null }),
                 )
                 .await
@@ -392,6 +399,7 @@ impl ToolHandler for SetLoadpointVehicleTool {
                     &format!("loadpoint:{lp_id}"),
                     Method::POST,
                     &path,
+                    &format!("/loadpoints/{}/vehicleName", lp_id - 1),
                     json!({ "loadpoint_id": lp_id, "vehicle_name": name }),
                 )
                 .await
@@ -442,6 +450,7 @@ impl ToolHandler for SetVehiclePlanTool {
             &format!("vehicle:{name}"),
             Method::POST,
             &path,
+            &format!("/vehicles/{name}/plan"),
             json!({ "vehicle_name": name, "target_soc": soc, "target_time": ts }),
         )
         .await
@@ -481,6 +490,7 @@ impl ToolHandler for DeleteVehiclePlanTool {
             &format!("vehicle:{name}"),
             Method::DELETE,
             &path,
+            &format!("/vehicles/{name}/plan"),
             json!({ "vehicle_name": name }),
         )
         .await
@@ -567,6 +577,7 @@ impl ToolHandler for SetVehicleRepeatingPlansTool {
             &format!("vehicle:{name}"),
             Method::POST,
             &path,
+            &format!("/vehicles/{name}/repeatingPlans"),
             Some(&payload),
             json!({ "vehicle_name": name, "plans": payload }),
         )
@@ -609,6 +620,7 @@ impl ToolHandler for SetBatteryPrioritySocTool {
             "battery",
             Method::POST,
             &path,
+            "/prioritySoc",
             json!({ "soc": soc }),
         )
         .await
@@ -649,6 +661,7 @@ impl ToolHandler for SetBatteryBufferSocTool {
             "battery",
             Method::POST,
             &path,
+            "/bufferSoc",
             json!({ "soc": soc }),
         )
         .await
@@ -688,6 +701,7 @@ impl ToolHandler for SetBatteryGridChargeLimitTool {
                     "battery",
                     Method::DELETE,
                     "/api/batterygridchargelimit",
+                    "/batteryGridChargeLimit",
                     json!({ "cost": Value::Null }),
                 )
                 .await
@@ -702,6 +716,7 @@ impl ToolHandler for SetBatteryGridChargeLimitTool {
                     "battery",
                     Method::POST,
                     &path,
+                    "/batteryGridChargeLimit",
                     json!({ "cost": cost }),
                 )
                 .await
@@ -746,6 +761,7 @@ impl ToolHandler for SetBatteryDischargeControlTool {
             "battery",
             Method::POST,
             &path,
+            "/batteryDischargeControl",
             json!({ "enable": enable }),
         )
         .await

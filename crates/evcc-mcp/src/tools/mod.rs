@@ -1,7 +1,7 @@
 mod read;
 mod write;
 
-use mcp_core::audit::AuditLogger;
+use mcp_core::audit::{old_value, AuditLogger};
 use mcp_core::error::McpError;
 use mcp_core::protocol::ToolRegistry;
 use reqwest::Method;
@@ -35,6 +35,8 @@ pub(super) fn optional_f64(args: &Value, field: &str) -> Result<Option<f64>, Mcp
     }
 }
 
+/// `old_at` is the place of the setting in `/api/state`, as a JSON pointer.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn audited_control(
     client: &EvccClient,
     audit: &AuditLogger,
@@ -42,6 +44,7 @@ pub(super) async fn audited_control(
     target: &str,
     method: Method,
     path: &str,
+    old_at: &str,
     args_summary: Value,
 ) -> Result<Value, McpError> {
     audited_control_with_body(
@@ -51,6 +54,7 @@ pub(super) async fn audited_control(
         target,
         method,
         path,
+        old_at,
         None,
         args_summary,
     )
@@ -65,6 +69,7 @@ pub(super) async fn audited_control_with_body(
     target: &str,
     method: Method,
     path: &str,
+    old_at: &str,
     body: Option<&Value>,
     args_summary: Value,
 ) -> Result<Value, McpError> {
@@ -79,39 +84,34 @@ pub(super) async fn audited_control_with_body(
         return Err(err);
     }
 
-    let intent = json!({
-        "object": target,
-        "old": Value::Null,
-        "new": args_summary,
-        "args": args_summary,
-    });
-    let ticket = audit.intent(tool, target, &action, &intent)?;
-    match client
+    let old = old_value(async {
+        let state = client.request(Method::GET, "/api/state", &[], false).await;
+        setting(&state.ok()??, old_at)
+    })
+    .await;
+    let new = match method {
+        Method::DELETE => &Value::Null,
+        _ => &args_summary,
+    };
+    let change = json!({ "object": target, "old": old, "new": new, "args": args_summary });
+    let ticket = audit.intent(tool, target, &action, change).await?;
+    let res = client
         .request_with_json(method, path, &[], body, false)
-        .await
-    {
-        Ok(result) => {
-            let res_val = result.unwrap_or_else(|| json!({ "ok": true }));
-            audit.result(&ticket, "ok", &intent);
-            Ok(json!({
-                "status": "ok",
-                "tool": tool,
-                "args": args_summary,
-                "result": res_val,
-            }))
-        }
-        Err(err) => {
-            let err_details = json!({
-                "object": target,
-                "old": Value::Null,
-                "new": args_summary,
-                "args": args_summary,
-                "error": err.to_string(),
-            });
-            audit.result(&ticket, "error", &err_details);
-            Err(err)
-        }
-    }
+        .await;
+    ticket.done(&res, Value::Null);
+    Ok(json!({
+        "status": "ok",
+        "tool": tool,
+        "args": args_summary,
+        "result": res?.unwrap_or_else(|| json!({ "ok": true })),
+    }))
+}
+
+/// One setting from `/api/state`. evcc leaves `plan` out for a vehicle that has none.
+fn setting(state: &Value, at: &str) -> Option<Value> {
+    let found = state.pointer(at).cloned();
+    let vehicle = at.strip_suffix("/plan").and_then(|v| state.pointer(v));
+    found.or_else(|| vehicle.map(|_| Value::Null))
 }
 
 pub(super) fn extract_pv_power(state: &Value) -> f64 {

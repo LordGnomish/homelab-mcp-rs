@@ -751,7 +751,8 @@ mod tests {
             .await
             .unwrap();
 
-        let calls = mock.calls.lock().unwrap().clone();
+        let mut calls = mock.calls.lock().unwrap().clone();
+        calls.retain(|call| !call.starts_with("GET "));
         assert_eq!(calls.len(), 15);
         assert!(calls.contains(&"POST /api/loadpoints/1/mode/minpv".to_string()));
         assert!(calls.contains(&"DELETE /api/loadpoints/1/vehicle".to_string()));
@@ -999,7 +1000,8 @@ mod tests {
         assert_eq!(clear_resp["status"], "ok");
         assert_eq!(clear_resp["result"]["result"], json!([]));
 
-        let calls = mock.calls.lock().unwrap().clone();
+        let mut calls = mock.calls.lock().unwrap().clone();
+        calls.retain(|call| !call.starts_with("GET "));
         assert_eq!(
             calls,
             vec![

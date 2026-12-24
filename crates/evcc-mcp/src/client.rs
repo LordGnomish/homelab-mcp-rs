@@ -120,17 +120,8 @@ impl EvccClient {
             req = req.header(reqwest::header::COOKIE, cookie);
         }
 
-        let resp = req.send().await.map_err(|e| {
-            let msg = if e.is_timeout() {
-                format!("evcc {method} {path} timed out")
-            } else {
-                format!("evcc {method} {path} connection failed")
-            };
-            McpError::Upstream {
-                status: 502,
-                message: msg,
-            }
-        })?;
+        let sent = req.send().await;
+        let resp = sent.map_err(|e| McpError::no_answer("evcc", &e))?;
 
         let status = resp.status();
         if allow_404 && status == reqwest::StatusCode::NOT_FOUND {

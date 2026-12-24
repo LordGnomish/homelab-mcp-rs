@@ -96,6 +96,13 @@ mod tests {
         /// Like Bridge after its first sync, which runs from the newest message to the oldest.
         newest_has_lowest_uid: bool,
         move_answer: MoveAnswer,
+        /// The audit file. Its lines at the moment of each write go into `lines_at_write`.
+        audit_file: Option<PathBuf>,
+        lines_at_write: Vec<Vec<Value>>,
+        /// A `UID STORE` of this flag gets a NO.
+        refused_flag: Option<&'static str>,
+        /// LOGOUT gets no answer.
+        silent_logout: bool,
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -207,6 +214,10 @@ mod tests {
                 partial_move: false,
                 newest_has_lowest_uid: false,
                 move_answer: MoveAnswer::Ok,
+                audit_file: None,
+                lines_at_write: Vec::new(),
+                refused_flag: None,
+                silent_logout: false,
             }
         }
 
@@ -364,6 +375,12 @@ mod tests {
                         if !upper.starts_with("LOGIN ") {
                             state.lock().await.commands.push(upper.clone());
                         }
+                        let writes = ["APPEND ", "UID MOVE ", "UID STORE "];
+                        if writes.iter().any(|w| upper.starts_with(w)) {
+                            let mut st = state.lock().await;
+                            let lines = st.audit_file.as_ref().map(read_audit_events);
+                            st.lines_at_write.extend(lines);
+                        }
 
                         if upper.starts_with("LOGIN ") {
                             let _ = reader
@@ -376,6 +393,9 @@ mod tests {
                                 .write_all(format!("{tag} OK NOOP completed\r\n").as_bytes())
                                 .await;
                         } else if upper == "LOGOUT" {
+                            if state.lock().await.silent_logout {
+                                continue;
+                            }
                             let _ = reader
                                 .get_mut()
                                 .write_all(
@@ -472,7 +492,7 @@ mod tests {
                             let wanted = parse_imap_id_set(id_part);
                             let wants_body =
                                 upper.contains("BODY.PEEK[]") || upper.contains("HEADER.FIELDS");
-                            if upper.ends_with("(UID)") {
+                            if upper.ends_with("(UID)") || upper.ends_with("(UID FLAGS)") {
                                 // A server may report other messages at any time.
                                 let _ = reader
                                     .get_mut()
@@ -541,6 +561,9 @@ mod tests {
                                 flags: vec!["\\Draft".to_string(), "\\Seen".to_string()],
                                 raw: payload,
                             });
+                            if st.move_answer == MoveAnswer::ConnectionLost {
+                                return;
+                            }
                             let _ = reader
                                 .get_mut()
                                 .write_all(
@@ -608,6 +631,11 @@ mod tests {
                                 .unwrap_or(0);
                             let src = selected.clone().unwrap_or_else(|| "INBOX".to_string());
                             let mut st = state.lock().await;
+                            if st.refused_flag.is_some_and(|flag| upper.contains(flag)) {
+                                let line = format!("{tag} NO refused\r\n");
+                                let _ = reader.get_mut().write_all(line.as_bytes()).await;
+                                continue;
+                            }
                             if let Some(msg) = st
                                 .mailboxes
                                 .get_mut(&src)
@@ -1353,6 +1381,141 @@ mod tests {
         assert_eq!(done.len(), 1);
         assert_eq!(done[0]["outcome"], "error");
         let _ = std::fs::remove_file(&audit_path);
+    }
+
+    /// Runs one tool against a Bridge that behaves as `state` says. Returns the answer,
+    /// `None` if it takes more than three seconds, the state afterwards and the audit lines.
+    async fn write_with(
+        mut state: MockBridgeState,
+        tool: &str,
+        args: Value,
+    ) -> (Option<Result<Value, String>>, MockBridgeState, Vec<Value>) {
+        static RUNS: AtomicU64 = AtomicU64::new(0);
+        let run = RUNS.fetch_add(1, Ordering::Relaxed);
+        let own_file = || test_audit_path(&format!("write-{run}"));
+        let audit_path = state.audit_file.get_or_insert_with(own_file).clone();
+        let state = Arc::new(Mutex::new(state));
+        let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
+        let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
+        let mut reg = ToolRegistry::new();
+        let client = ProtonClient::from_config(cfg, audit).unwrap();
+        tools::register_all(&mut reg, Arc::new(client));
+        let tool = reg.get(tool).unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(3), tool.call(args)).await;
+        let answer = answer.ok().map(|a| a.map_err(|e| e.to_string()));
+        let events = read_audit_events(&audit_path);
+        let _ = std::fs::remove_file(&audit_path);
+        let after = std::mem::replace(&mut *state.lock().await, MockBridgeState::sample());
+        (answer, after, events)
+    }
+
+    /// The write tools, what the log has to say about the time before, and about the change.
+    fn write_table() -> [(&'static str, Value, Value, Value); 4] {
+        [
+            (
+                "proton_create_draft",
+                json!({ "to": ["bob@example.com"], "subject": "SUBJECT", "body": "BODY" }),
+                Value::Null,
+                json!({
+                    "mailbox": "Drafts", "from": "bob@example.com", "to": ["bob@example.com"],
+                    "cc": [], "subject_len": 7, "body_bytes": 4, "has_in_reply_to": false,
+                }),
+            ),
+            (
+                "proton_move_message",
+                json!({ "uid": 101, "uid_validity": 1, "destination_mailbox": "Archive" }),
+                json!({ "mailbox": "INBOX", "uid": 101, "uid_validity": 1 }),
+                json!({ "mailbox": "Archive" }),
+            ),
+            (
+                "proton_move_messages",
+                json!({ "uids": [101, 102], "uid_validity": 1, "destination_mailbox": "Archive" }),
+                json!({ "mailbox": "INBOX", "uids": [101, 102], "uid_validity": 1 }),
+                json!({ "mailbox": "Archive" }),
+            ),
+            (
+                "proton_set_flags",
+                json!({ "uid": 102, "uid_validity": 1, "seen": false, "flagged": true }),
+                json!({ "seen": false, "flagged": false }),
+                json!({ "seen": false, "flagged": true }),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn every_write_logs_old_and_new_before_bridge_gets_it() {
+        for (tool, args, old, new) in write_table() {
+            let (answer, bridge, events) = write_with(MockBridgeState::sample(), tool, args).await;
+            answer.unwrap().unwrap();
+            assert!(!bridge.lines_at_write.is_empty(), "{tool}: no write");
+            for lines in &bridge.lines_at_write {
+                assert_eq!(lines[..], events[..1], "{tool}: before the write");
+            }
+            assert_eq!(events.len(), 2, "{tool}: {events:?}");
+            assert_eq!(events[0]["phase"], "intent", "{tool}");
+            assert_eq!(events[1]["phase"], "result", "{tool}");
+            assert_eq!(events[1]["outcome"], "success", "{tool}");
+            assert_eq!(events[0]["id"], events[1]["id"], "{tool}");
+            for event in &events {
+                assert_eq!(event["details"]["old"], old, "{tool}: old");
+                assert_eq!(event["details"]["new"], new, "{tool}: new");
+                let line = event.to_string();
+                assert!(
+                    !line.contains("SUBJECT") && !line.contains("BODY"),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_if_the_intent_line_cannot_be_stored() {
+        for (tool, args, ..) in write_table() {
+            let mut state = MockBridgeState::sample();
+            // A folder is no file.
+            state.audit_file = Some(test_artifact_dir());
+            let (answer, bridge, _) = write_with(state, tool, args).await;
+            let error = answer.unwrap().unwrap_err();
+            assert!(error.contains("nothing was sent"), "{tool}: {error}");
+            assert!(bridge.lines_at_write.is_empty(), "{tool}: it was sent");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_end_that_nobody_saw_is_logged_as_unknown() {
+        let mut state = MockBridgeState::sample();
+        state.move_answer = MoveAnswer::ConnectionLost;
+        let [(tool, args, ..), ..] = write_table();
+        let (answer, _, events) = write_with(state, tool, args).await;
+        assert!(answer.unwrap().is_err());
+        assert_eq!(events[1]["outcome"], "unknown", "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn the_result_line_does_not_wait_for_the_goodbye() {
+        let check = |row: usize| async move {
+            let (tool, args, ..) = write_table()[row].clone();
+            let mut state = MockBridgeState::sample();
+            state.silent_logout = true;
+            let (answer, _, events) = write_with(state, tool, args).await;
+            assert!(answer.is_none(), "{tool}: Bridge does not say goodbye");
+            assert_eq!(events.len(), 2, "{tool}: {events:?}");
+            assert_eq!(events[1]["outcome"], "success", "{tool}");
+        };
+        tokio::join!(check(0), check(1), check(2), check(3));
+    }
+
+    #[tokio::test]
+    async fn a_half_done_flag_change_says_what_was_done() {
+        let mut state = MockBridgeState::sample();
+        state.refused_flag = Some("\\FLAGGED");
+        let args = json!({ "uid": 102, "uid_validity": 1, "seen": true, "flagged": true });
+        let (answer, _, events) = write_with(state, "proton_set_flags", args).await;
+        let error = answer.unwrap().unwrap_err();
+        assert!(error.contains("seen is true now, but flagged was not set"));
+        assert_eq!(events[1]["outcome"], "error");
+        assert_eq!(events[1]["details"]["error"], error);
     }
 
     #[tokio::test]

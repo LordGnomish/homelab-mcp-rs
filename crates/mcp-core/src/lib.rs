@@ -23,7 +23,7 @@ mod tests {
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
-    use crate::audit::{change_details, AuditLogger};
+    use crate::audit::AuditLogger;
     use crate::error::McpError;
     use crate::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
     use crate::security::{
@@ -584,16 +584,15 @@ mod tests {
         }
 
         async fn call(&self, _args: Value) -> Result<Value, McpError> {
-            let details = change_details(
-                json!("lab"),
-                json!({"enabled": false}),
-                json!({"enabled": true}),
-            );
-            let ticket = self.audit.intent("slow_write", "lab", "set", &details)?;
+            let change = json!({ "old": { "enabled": false }, "new": { "enabled": true } });
+            let ticket = self
+                .audit
+                .intent("slow_write", "lab", "set", change)
+                .await?;
             self.started
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
-            self.audit.result(&ticket, "ok", &details);
+            ticket.result("ok", Value::Null);
             self.finished
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(json!({ "ok": true }))
@@ -627,10 +626,10 @@ mod tests {
             audit: AuditLogger::with_file("test-mcp", path.clone()),
             started: Arc::clone(&started),
             finished: Arc::clone(&finished),
-            delay: Duration::from_millis(250),
+            delay: Duration::from_secs(5),
         });
         let mut cfg = test_config();
-        cfg.request_timeout = Duration::from_millis(80);
+        cfg.request_timeout = Duration::from_millis(500);
         let app = build_router(cfg, reg, Arc::new(StaticHealth(true, true)));
         let resp = app
             .oneshot(

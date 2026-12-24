@@ -59,7 +59,7 @@ pub const INPUT_HELPER_DOMAINS: &[&str] = &[
     "input_text",
 ];
 
-const UNKNOWN_TARGET_FIELDS: &[&str] = &["area_id", "device_id", "label_id", "floor_id"];
+pub const UNKNOWN_TARGET_FIELDS: &[&str] = &["area_id", "device_id", "label_id", "floor_id"];
 
 fn re_identifier() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -262,7 +262,7 @@ pub fn parse_owner_devices(raw: &str) -> Result<Vec<String>, McpError> {
     Ok(devices)
 }
 
-fn collect_entity_ids(
+pub fn collect_entity_ids(
     entity_id: Option<&str>,
     service_data: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<Vec<String>, McpError> {

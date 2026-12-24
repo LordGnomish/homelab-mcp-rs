@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use mcp_core::audit::AuditLogger;
+use mcp_core::audit::{old_value, AuditLogger};
 use mcp_core::error::McpError;
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use reqwest::Method;
@@ -8,10 +8,10 @@ use urlencoding::encode;
 
 use crate::client::HomeAssistantClient;
 use crate::validate::{
-    allowed_actions_for_domain, authorize_call_service, sanitize_log_line, validate_domain,
-    validate_entity_id, validate_entity_with_domain, validate_iso_timestamp, validate_prefix,
-    validate_service, validate_template, ALLOWED_CALL_SERVICE_DOMAINS, INPUT_HELPER_DOMAINS,
-    SENSITIVE_DOMAINS,
+    allowed_actions_for_domain, authorize_call_service, collect_entity_ids, sanitize_log_line,
+    validate_domain, validate_entity_id, validate_entity_with_domain, validate_iso_timestamp,
+    validate_prefix, validate_service, validate_template, ALLOWED_CALL_SERVICE_DOMAINS,
+    INPUT_HELPER_DOMAINS, SENSITIVE_DOMAINS, UNKNOWN_TARGET_FIELDS,
 };
 
 /// Tool count with writes on when `HOME_ASSISTANT_ALLOWED_ACTIONS` is empty:
@@ -127,6 +127,55 @@ fn optional_object(args: &Value, field: &str) -> Result<Map<String, Value>, McpE
     }
 }
 
+/// The states that a service call is about to change, without the lists of possible values.
+async fn old_states(client: &HomeAssistantClient, entity_ids: &[String]) -> Value {
+    old_value(async {
+        let mut states = Vec::new();
+        for id in entity_ids {
+            let path = format!("/api/states/{}", encode(id));
+            let now = client
+                .request_json(Method::GET, &path, &[], None)
+                .await
+                .ok()?;
+            let mut attributes = now.get("attributes").cloned().unwrap_or_default();
+            if let Some(map) = attributes.as_object_mut() {
+                map.retain(|_, v| !v[0].is_string());
+            }
+            states.push(json!({
+                "entity_id": id,
+                "state": now.get("state")?,
+                "attributes": attributes,
+            }));
+        }
+        (!states.is_empty()).then(|| json!(states))
+    })
+    .await
+}
+
+/// A helper in password mode, or one that is named after a code, holds a code.
+/// The log says that it was changed, but not from what to what.
+fn hide_codes(entity_ids: &[String], old: &mut Value, sent: &mut Value) {
+    for (i, id) in entity_ids.iter().enumerate() {
+        let is_code = |word: &str| {
+            matches!(
+                word,
+                "code" | "pin" | "psk" | "passphrase" | "password" | "secret" | "token"
+            )
+        };
+        let named = id.split(['.', '_']).any(is_code);
+        if named || old[i]["attributes"]["mode"] == "password" {
+            let codes = [
+                old.pointer_mut(&format!("/{i}/state")),
+                sent.get_mut("value"),
+            ];
+            for code in codes.into_iter().flatten() {
+                *code = json!("[REDACTED]");
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn audited_write(
     client: &HomeAssistantClient,
     audit: &AuditLogger,
@@ -134,41 +183,22 @@ async fn audited_write(
     target: &str,
     path: &str,
     payload: &Value,
-    audit_details: Value,
+    old: Value,
+    new: Value,
 ) -> Result<Value, McpError> {
     let action = format!("POST {path}");
-    let intent = json!({
-        "object": target,
-        "old": Value::Null,
-        "new": audit_details,
-        "details": audit_details,
-    });
-    let ticket = audit.intent(tool, target, &action, &intent)?;
-    match client
+    let change = json!({ "object": target, "old": old, "new": new });
+    let ticket = audit.intent(tool, target, &action, change).await?;
+    let res = client
         .request_json(Method::POST, path, &[], Some(payload))
-        .await
-    {
-        Ok(result) => {
-            audit.result(&ticket, "ok", &intent);
-            Ok(json!({
-                "status": "ok",
-                "tool": tool,
-                "target": target,
-                "result": result,
-            }))
-        }
-        Err(err) => {
-            let err_details = json!({
-                "object": target,
-                "old": Value::Null,
-                "new": audit_details,
-                "details": audit_details,
-                "error": err.to_string(),
-            });
-            audit.result(&ticket, "error", &err_details);
-            Err(err)
-        }
-    }
+        .await;
+    ticket.done(&res, Value::Null);
+    Ok(json!({
+        "status": "ok",
+        "tool": tool,
+        "target": target,
+        "result": res?,
+    }))
 }
 
 // =========================================================================
@@ -763,14 +793,23 @@ impl ToolHandler for CallServiceTool {
         let target = entity_id
             .clone()
             .unwrap_or_else(|| format!("{domain}.{service}"));
-        let payload = Value::Object(service_data.clone());
-        let audit_details = json!({
+        // A scene, an area or a device stands for entities that are not known here.
+        let by_group = |field: &&str| service_data.contains_key(*field);
+        let entity_ids = if domain == "scene" || UNKNOWN_TARGET_FIELDS.iter().any(by_group) {
+            Vec::new()
+        } else {
+            collect_entity_ids(None, &service_data)?
+        };
+        let payload = Value::Object(service_data);
+        let mut old = old_states(&self.client, &entity_ids).await;
+        let mut new = json!({
             "domain": domain,
             "service": service,
             "entity_id": entity_id,
             "confirm_sensitive": confirm_sensitive,
-            "service_data": Value::Object(service_data),
+            "service_data": payload,
         });
+        hide_codes(&entity_ids, &mut old, &mut new["service_data"]);
 
         audited_write(
             &self.client,
@@ -779,7 +818,8 @@ impl ToolHandler for CallServiceTool {
             &target,
             &path,
             &payload,
-            audit_details,
+            old,
+            new,
         )
         .await
     }
@@ -839,6 +879,7 @@ impl ToolHandler for TriggerAutomationTool {
             &entity_id,
             "/api/services/automation/trigger",
             &payload,
+            Value::Null,
             payload.clone(),
         )
         .await
@@ -902,6 +943,7 @@ impl ToolHandler for RunScriptTool {
             &entity_id,
             "/api/services/script/turn_on",
             &payload_val,
+            Value::Null,
             payload_val.clone(),
         )
         .await
@@ -997,20 +1039,20 @@ impl ToolHandler for SetInputHelperTool {
             }
         };
 
-        let audit_details = json!({
-            "entity_id": entity_id,
-            "domain": domain,
-            "value": value,
-        });
+        let entity_ids = [entity_id];
+        let mut old = old_states(&self.client, &entity_ids).await;
+        let mut new = json!({ "entity_id": entity_ids[0], "value": value });
+        hide_codes(&entity_ids, &mut old, &mut new);
 
         audited_write(
             &self.client,
             &self.audit,
             "set_input_helper",
-            &entity_id,
+            &entity_ids[0],
             &path,
             &payload,
-            audit_details,
+            old,
+            new,
         )
         .await
     }

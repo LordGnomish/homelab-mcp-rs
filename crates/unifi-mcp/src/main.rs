@@ -1750,7 +1750,7 @@ mod tests {
     #[tokio::test]
     async fn every_write_leaves_an_audit_line_with_the_id_also_when_the_call_is_cut_off() {
         let handle = v11()
-            .faults("POST", &[Some(Fault::Slow(200)), None])
+            .faults("POST", &[Some(Fault::Slow(1000)), None])
             .on_store(|p| {
                 if p["name"] == "Differs" {
                     p["connectionStateFilter"] = json!(["NEW"]);
@@ -1763,9 +1763,16 @@ mod tests {
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, Arc::new(client));
         let create = reg.get("create_firewall_policy").unwrap();
-        // the server gives up on the call, the work goes on
-        let cut = tokio::time::timeout(Duration::from_millis(50), create.call(base_create()));
-        assert!(cut.await.is_err());
+        // the caller leaves as soon as the gateway has the policy, the work goes on
+        let sent = async {
+            while handle.writes().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            result = create.call(base_create()) => panic!("not cut off: {result:?}"),
+            () = sent => {}
+        }
         // the next write waits for the first one
         let result = create.call(create_with(json!({ "name": "Differs" }))).await;
         assert!(result.is_err());

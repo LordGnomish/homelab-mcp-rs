@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 
 use async_trait::async_trait;
-use mcp_core::audit::AuditLogger;
+use mcp_core::audit::{old_value, AuditLogger};
 use mcp_core::error::McpError;
 use mcp_core::server::HealthProbe;
 use mcp_core::tls::build_http_client;
@@ -149,10 +149,8 @@ impl ProxmoxClient {
             req = req.form(form);
         }
 
-        let resp = req.send().await.map_err(|e| McpError::Upstream {
-            status: 502,
-            message: format!("Proxmox transport error: {e}"),
-        })?;
+        let sent = req.send().await;
+        let resp = sent.map_err(|e| McpError::no_answer("Proxmox", &e))?;
 
         let status = resp.status();
         let body_text = resp.text().await.unwrap_or_default();
@@ -185,6 +183,17 @@ impl ProxmoxClient {
         self.request(Method::GET, path, query, None).await
     }
 
+    /// Whether a guest runs. `path` is `/nodes/{node}/{type}/{vmid}`.
+    pub async fn guest_status(&self, path: &str) -> Value {
+        old_value(async {
+            let path = format!("{path}/status/current");
+            let now = self.get(&path, None).await.ok()?;
+            Some(json!({ "status": now.get("status")? }))
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn audited_post(
         &self,
         tool: &str,
@@ -192,34 +201,17 @@ impl ProxmoxClient {
         action: &str,
         path: &str,
         form_data: Option<&[(String, String)]>,
-        audit_details: Value,
+        old: Value,
+        new: Value,
     ) -> Result<Value, McpError> {
-        let intent = json!({
-            "object": target,
-            "old": Value::Null,
-            "new": audit_details,
-        });
-        let ticket = self.audit.intent(tool, target, action, &intent)?;
-        match self.request(Method::POST, path, None, form_data).await {
-            Ok(upid) => {
-                self.audit.result(
-                    &ticket,
-                    "ok",
-                    &json!({"object": target, "old": Value::Null, "new": audit_details, "upid": upid}),
-                );
-                Ok(json!({ "status": "submitted", "upid": upid }))
-            }
-            Err(err) => {
-                self.audit.result(
-                    &ticket,
-                    "error",
-                    &json!({"object": target, "old": Value::Null, "new": audit_details, "error": err.to_string()}),
-                );
-                Err(err)
-            }
-        }
+        let change = json!({ "object": target, "old": old, "new": new });
+        let ticket = self.audit.intent(tool, target, action, change).await?;
+        let res = self.request(Method::POST, path, None, form_data).await;
+        ticket.done(&res, json!({ "upid": res.as_ref().ok() }));
+        res.map(|upid| json!({ "status": "submitted", "upid": upid }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn audited_delete(
         &self,
         tool: &str,
@@ -227,32 +219,14 @@ impl ProxmoxClient {
         action: &str,
         path: &str,
         query: Option<&[(String, String)]>,
-        audit_details: Value,
+        old: Value,
+        args: Value,
     ) -> Result<Value, McpError> {
-        let intent = json!({
-            "object": target,
-            "old": audit_details,
-            "new": Value::Null,
-        });
-        let ticket = self.audit.intent(tool, target, action, &intent)?;
-        match self.request(Method::DELETE, path, query, None).await {
-            Ok(upid) => {
-                self.audit.result(
-                    &ticket,
-                    "ok",
-                    &json!({"object": target, "old": audit_details, "new": Value::Null, "upid": upid}),
-                );
-                Ok(json!({ "status": "submitted", "upid": upid }))
-            }
-            Err(err) => {
-                self.audit.result(
-                    &ticket,
-                    "error",
-                    &json!({"object": target, "old": audit_details, "new": Value::Null, "error": err.to_string()}),
-                );
-                Err(err)
-            }
-        }
+        let change = json!({ "object": target, "old": old, "new": Value::Null, "args": args });
+        let ticket = self.audit.intent(tool, target, action, change).await?;
+        let res = self.request(Method::DELETE, path, query, None).await;
+        ticket.done(&res, json!({ "upid": res.as_ref().ok() }));
+        res.map(|upid| json!({ "status": "submitted", "upid": upid }))
     }
 }
 

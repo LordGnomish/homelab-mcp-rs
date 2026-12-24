@@ -403,39 +403,18 @@ impl ToolHandler for CreateAlbumTool {
         }
 
         let payload = Value::Object(body);
-        let intent = json!({
-            "object": name,
-            "old": Value::Null,
-            "new": payload,
-        });
+        let change = json!({ "object": name, "old": Value::Null, "new": payload });
         let ticket = self
             .0
             .audit()
-            .intent("create_album", &name, "post_album", &intent)?;
+            .intent("create_album", &name, "post_album", change)
+            .await?;
         let res = self
             .0
             .request(Method::POST, "/api/albums", &[], Some(&payload))
             .await;
-
-        match res {
-            Ok(data) => {
-                self.0.audit().result(&ticket, "ok", &intent);
-                Ok(data)
-            }
-            Err(e) => {
-                self.0.audit().result(
-                    &ticket,
-                    "error",
-                    &json!({
-                        "object": name,
-                        "old": Value::Null,
-                        "new": payload,
-                        "error": e.to_string(),
-                    }),
-                );
-                Err(e)
-            }
-        }
+        ticket.done(&res, Value::Null);
+        res
     }
 }
 
@@ -465,43 +444,39 @@ impl ToolHandler for AddAssetsToAlbumTool {
         let asset_ids = validate_uuid_array(&args, "asset_ids", 500)?;
         let payload = json!({ "ids": asset_ids });
         let path = format!("/api/albums/{album_id}/assets");
-        let intent = json!({
-            "object": album_id,
-            "old": Value::Null,
-            "new": { "ids": asset_ids, "count": asset_ids.len() },
-            "count": asset_ids.len(),
-        });
-        let ticket = self.0.audit().intent(
-            "add_assets_to_album",
-            &album_id,
-            "put_album_assets",
-            &intent,
-        )?;
+        let change = json!({ "object": album_id, "old": Value::Null, "new": payload });
+        let ticket = self
+            .0
+            .audit()
+            .intent("add_assets_to_album", &album_id, "put_album_assets", change)
+            .await?;
         let res = self
             .0
             .request(Method::PUT, &path, &[], Some(&payload))
-            .await;
-
-        match res {
-            Ok(data) => {
-                self.0.audit().result(&ticket, "ok", &intent);
-                Ok(data)
-            }
-            Err(e) => {
-                self.0.audit().result(
-                    &ticket,
-                    "error",
-                    &json!({
-                        "object": album_id,
-                        "old": Value::Null,
-                        "new": { "ids": asset_ids, "count": asset_ids.len() },
-                        "error": e.to_string(),
-                    }),
-                );
-                Err(e)
-            }
-        }
+            .await
+            .and_then(all_added);
+        ticket.done(&res, Value::Null);
+        res
     }
+}
+
+/// Immich answers 200 with one entry per asset. An asset that was in the album before is fine.
+fn all_added(answer: Value) -> Result<Value, McpError> {
+    let entries = answer.as_array().map(Vec::as_slice).unwrap_or_default();
+    let refused = |e: &&Value| e["success"] == false && e["error"] != "duplicate";
+    let refused: Vec<&Value> = entries.iter().filter(refused).collect();
+    if refused.is_empty() {
+        return Ok(answer);
+    }
+    Err(McpError::Upstream {
+        status: 200,
+        message: format!(
+            "{} of {} assets were not added: {}",
+            refused.len(),
+            entries.len(),
+            json!(refused)
+        ),
+    })
 }
 
 pub fn register_all(registry: &mut ToolRegistry, client: Arc<ImmichClient>) {

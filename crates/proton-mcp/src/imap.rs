@@ -20,6 +20,14 @@ fn upstream_err(message: impl Into<String>) -> McpError {
     }
 }
 
+/// No answer came, so nobody knows whether the command was carried out.
+fn no_answer(message: String) -> McpError {
+    McpError::Upstream {
+        status: 504,
+        message,
+    }
+}
+
 const MAX_LINE_BYTES: usize = 64 * 1024;
 /// SEARCH responses list matching UIDs on one line. A large mailbox can exceed
 /// `MAX_LINE_BYTES`; keep a higher bounded cap so listing/search stay usable
@@ -227,10 +235,10 @@ async fn read_buffered_line<R: AsyncRead + Unpin>(
             let available = reader
                 .fill_buf()
                 .await
-                .map_err(|e| upstream_err(format!("IMAP read error: {e}")))?;
+                .map_err(|e| no_answer(format!("IMAP read error: {e}")))?;
             if available.is_empty() {
                 if buf.is_empty() {
-                    return Err(upstream_err(
+                    return Err(no_answer(
                         "IMAP server closed connection unexpectedly".to_string(),
                     ));
                 }
@@ -260,7 +268,7 @@ async fn read_buffered_line<R: AsyncRead + Unpin>(
             .to_string())
     })
     .await
-    .map_err(|_| upstream_err("Timed out reading IMAP response".to_string()))?
+    .map_err(|_| no_answer("Timed out reading IMAP response".to_string()))?
 }
 
 /// One page of UIDs by arrival date, newest first.
@@ -1008,6 +1016,31 @@ impl ImapSession {
         Ok(fetched_uids(&after, chunk))
     }
 
+    /// The flags of a message as the selected mailbox shows them now.
+    /// A server may add lines about other messages at any time, they do not count.
+    async fn flags_of(&mut self, uid: u32) -> Result<Vec<String>, McpError> {
+        let cmd = format!("UID FETCH {uid} (UID FLAGS)");
+        let resp = self.command(&cmd).await?;
+        let lines = resp.untagged.iter().map(|item| item.lines.join(" "));
+        lines
+            .filter(|line| parse_fetch_uid(line) == Some(uid))
+            .find_map(|line| parse_fetch_flags(&line))
+            .ok_or_else(|| no_answer(format!("no flags were reported for message UID {uid}")))
+    }
+
+    /// Whether a message is seen and flagged, before a change.
+    pub async fn read_flags(
+        &mut self,
+        mailbox: &str,
+        uid: u32,
+        uid_validity: u32,
+    ) -> Result<(bool, bool), McpError> {
+        let examined = self.mailbox_command("EXAMINE", mailbox).await?;
+        require_matching_uid_validity(&examined, uid_validity)?;
+        let flags = self.flags_of(uid).await?;
+        Ok((has_flag(&flags, "\\Seen"), has_flag(&flags, "\\Flagged")))
+    }
+
     pub async fn set_flags(
         &mut self,
         mailbox: &str,
@@ -1042,30 +1075,32 @@ impl ImapSession {
         }
         if let Some(f) = flagged {
             let op = if f { "+FLAGS.SILENT" } else { "-FLAGS.SILENT" };
-            self.command(&format!("UID STORE {uid} {op} (\\Flagged)"))
-                .await?;
+            let stored = self
+                .command(&format!("UID STORE {uid} {op} (\\Flagged)"))
+                .await;
+            if let (Err(McpError::Upstream { status, message }), Some(s)) = (&stored, seen) {
+                return Err(McpError::Upstream {
+                    status: *status,
+                    message: format!("seen is {s} now, but flagged was not set: {message}"),
+                });
+            }
+            stored?;
         }
 
-        let after = self
-            .command(&format!("UID FETCH {uid} (UID FLAGS)"))
-            .await?;
-        let flags = after
-            .untagged
-            .iter()
-            .find_map(|item| parse_fetch_flags(&item.lines.join(" ")))
-            .unwrap_or_default();
-        let is_seen = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"));
-        let is_flagged = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Flagged"));
-
+        let flags = self.flags_of(uid).await?;
         Ok(FlagsResult {
             mailbox: mailbox.to_string(),
             uid,
             uid_validity,
+            seen: has_flag(&flags, "\\Seen"),
+            flagged: has_flag(&flags, "\\Flagged"),
             flags,
-            seen: is_seen,
-            flagged: is_flagged,
         })
     }
+}
+
+fn has_flag(flags: &[String], flag: &str) -> bool {
+    flags.iter().any(|f| f.eq_ignore_ascii_case(flag))
 }
 
 fn parse_list_item(item: &UntaggedItem) -> Option<MailboxInfo> {
