@@ -197,6 +197,8 @@ The owner's decision of 23 December 2026: sending is fine, but always with the o
 - **R18. unifi-mcp** (run): `get_isp_metrics` calls a path that no longer exists, the current one is `/v1/isp-metrics/...` (`read.rs:460`). `console_id` is offered by many tools and never used. The published maximum for `limit` is 200, not 500 (`tools/mod.rs:17`).
 - **R24. unifi-mcp** (read): an input `connection_states` for firewall policies. Without it a BLOCK or REJECT policy covers every state and can also stop replies.
 - **R27. home-assistant-mcp** (run): `run_script` says "ok" if the script is still running from an earlier start and did not start again. It has to say so, as `trigger_automation` does since R6.
+- **R28. nextcloud-mcp** (run): `delete_share` takes the id as `create_share` and `list_shares` show it, they show a text and it wants a number. `move_path` says in its answer if the new folder has a public link, so the caller knows who can see the file.
+- **R29. unifi-mcp** (read): in `update_switch_port` a port on which another switch or an access point hangs asks for a confirm too. The device record has these ports in `downlink_table`. With an input for a list of networks, `custom` and `customize` can come back.
 - **R19. Protocol** (run): `notifications/cancelled` must be answered with 202 and no body (`protocol.rs:187`).
 - **R20. Builds and documents** (read): build with `--locked`. Pin the scanner images in `ci.yml` and `security.yml`, they use `latest`. `SECURITY.md` names a different base image than the Dockerfile. The base image is `static-debian13`, because the Debian 12 one gets no updates any more. The secret scan also reads merge commits, and it is red if git gave it nothing to read. The crate `r3-read-only-table` stays, because the shared table of R4 lives there. It gets a name that fits both. The part that `tests/write_switch.rs` of the twelve servers already checks with the real programs goes. The code that starts a real program in a test stands once, in `test_support` of `mcp-core`. `tests/templates.rs` of home-assistant-mcp brought a second copy and uses the shared one instead. Remove what nothing uses: `validate_storage_name`, `validate_ipv4_or_cidr`, `validate_event_type`, and the dependency lines (`serde`, `tracing`, `tracing-subscriber`, `axum`) that their crates do not use.
 
@@ -204,5 +206,6 @@ The owner's decision of 23 December 2026: sending is fine, but always with the o
 
 - How a real UniFi gateway reacts to the body sent today: it may refuse it or ignore parts of it.
 - Whether a real UniFi gateway always sends the list `port_overrides` of a switch, also if no port has settings of its own. Without that list `update_switch_port` sends nothing.
+- Whether a changed switch port shows up in the device list of a real UniFi gateway at once. If it comes later, `update_switch_port` says "not changed so far" although it was, and needs a short wait before it looks.
 - How proton-mcp works with a real Bridge and a real mailbox. It was tried with Bridge's own IMAP server and invented mails.
 - Whether TeslaMate knows the state `suspended` used in `teslamate-mcp/src/tools.rs:553`.
