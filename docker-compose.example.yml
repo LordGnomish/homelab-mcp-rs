@@ -53,7 +53,7 @@ services:
       HETZNER_READ_ONLY: # older name, for one release
       MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,hetzner-mcp.example.com"
       HETZNER_API_TOKEN: "${HETZNER_API_TOKEN}"
-      HETZNER_PROTECTED_SERVERS: "${HETZNER_PROTECTED_SERVERS:-}"
+      HETZNER_PROTECTED_SERVERS: "${HETZNER_PROTECTED_SERVERS:-}" # ids or names, separated by commas
     mem_limit: 64m
     cpus: 0.5
 

@@ -66,10 +66,10 @@ const TABLE: &str = r#"[
     {"server_id": 101, "server_type": "cx22", "upgrade_disk": false, "confirm_server_name": "edge-01"},
     {"server_type": "cx11"}, {"server_type": "cx22", "upgrade_disk": false}],
 ["hetzner-mcp", "create_server_snapshot", {"server_id": 101, "description": "lab"}, null, {"description": "lab"}],
-["hetzner-mcp", "change_server_protection", {"server_id": 101, "delete": true, "rebuild": true},
+["hetzner-mcp", "enable_server_protection", {"server_id": 101},
     {"delete": false, "rebuild": false}, {"delete": true, "rebuild": true}],
-["hetzner-mcp", "disable_server_protection", {"server_id": 101, "confirm_server_name": "edge-01"},
-    {"delete": false, "rebuild": false}, {"delete": false, "rebuild": false}],
+["hetzner-mcp", "disable_server_protection", {"server_id": 202, "confirm_server_name": "hel1"},
+    {"delete": true, "rebuild": true}, {"delete": false, "rebuild": false}],
 
 ["home-assistant-mcp", "call_service",
     {"domain": "light", "service": "turn_on", "entity_id": "light.kitchen", "service_data": {"brightness_pct": 40}},
@@ -212,6 +212,7 @@ const STORED: &str = r#"{
         "car2": {"repeatingPlans": []}}},
 "/servers/101": {"server": {"id": 101, "name": "edge-01", "status": "running", "server_type": {"name": "cx11"},
     "protection": {"delete": false, "rebuild": false}}},
+"/servers/202": {"server": {"id": 202, "name": "hel1", "protection": {"delete": true, "rebuild": true}}},
 "/api/states/light.kitchen": {"state": "on", "attributes":
     {"brightness": 120, "effect_list": ["rainbow"], "entity_picture": "/a?token=example-hidden"}},
 "/api/states/scene.evening": {"state": "2026-12-01T10:00:00+00:00", "attributes": {}},
@@ -277,7 +278,7 @@ fn table() -> Vec<Row> {
 impl Row {
     /// These tools need an answer before they know what to write. Without one they send nothing.
     fn reads_first(&self) -> bool {
-        let tools = "change_server_protection disable_server_protection change_server_type delete_server add_custom_rule";
+        let tools = "disable_server_protection change_server_type delete_server add_custom_rule";
         let adds_tags = self.tool == "assign_document_tags" && self.args.get("mode").is_none();
         self.server == "unifi-mcp" || adds_tags || tools.split(' ').any(|tool| tool == self.tool)
     }
@@ -759,10 +760,14 @@ async fn an_old_value_that_cannot_be_read_is_unknown() {
         let (tool, (answer, up, events)) = (&row.tool, run(&row, Mood::Strange).await);
         assert_eq!(answer.is_err(), row.reads_first(), "{tool}");
         assert_eq!(up.writes().is_empty(), row.reads_first(), "{tool}");
-        assert_eq!(events.is_empty(), row.reads_first(), "{tool}");
-        let Some(intent) = events.first() else {
+        if row.reads_first() {
+            // Only the guard of hetzner-mcp writes down that it said no.
+            let blocked = events.iter().filter(|line| line["outcome"] == "blocked");
+            let expected = usize::from(row.server == "hetzner-mcp");
+            assert_eq!([events.len(), blocked.count()], [expected; 2], "{tool}");
             continue;
-        };
+        }
+        let intent = &events[0];
         let mut expected = row.old;
         if tool == "assign_document_tags" {
             expected = json!({ "tags": "unknown" });
