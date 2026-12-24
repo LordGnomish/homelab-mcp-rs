@@ -11,11 +11,20 @@ use serde_json::{json, Value};
 
 pub const DEFAULT_HETZNER_API_BASE: &str = "https://api.hetzner.cloud/v1";
 
-pub fn parse_protected_servers(raw: &str) -> HashSet<String> {
-    raw.split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect()
+/// Ids or names, separated by commas. An entry that can be neither would protect nothing, so it
+/// stops the start. Hetzner only takes host names as names.
+pub fn parse_protected_servers(raw: &str) -> Result<HashSet<String>, McpError> {
+    let fits = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '.';
+    let mut servers = HashSet::new();
+    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !entry.chars().all(fits) {
+            return Err(McpError::Config(format!(
+                "HETZNER_PROTECTED_SERVERS: {entry:?} is not a server id or name, separate them with commas"
+            )));
+        }
+        servers.insert(entry.to_ascii_lowercase());
+    }
+    Ok(servers)
 }
 
 /// Hetzner Cloud HTTP client supporting read-only GET queries and strictly guarded,
@@ -42,8 +51,9 @@ impl HetznerClient {
             .trim()
             .to_string();
         let read_only = mcp_core::read_only::enabled_for_service("hetzner-mcp")?;
-        let protected_raw = std::env::var("HETZNER_PROTECTED_SERVERS").unwrap_or_default();
-        let protected_servers = parse_protected_servers(&protected_raw);
+        // `var_os`, because `var` reports a value that is not valid text like one that is not set.
+        let protected_raw = std::env::var_os("HETZNER_PROTECTED_SERVERS").unwrap_or_default();
+        let protected_servers = parse_protected_servers(&protected_raw.to_string_lossy())?;
         let http = build_http_client(None, 20)?;
         Ok(Self {
             base_url,
@@ -64,16 +74,12 @@ impl HetznerClient {
         audit: AuditLogger,
     ) -> Self {
         let http = build_http_client(None, 10).expect("test http client");
-        let protected = protected_servers
-            .iter()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let protected = parse_protected_servers(&protected_servers.join(","));
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_token: api_token.to_string(),
             read_only,
-            protected_servers: protected,
+            protected_servers: protected.expect("test list"),
             http,
             audit,
         }
@@ -81,6 +87,10 @@ impl HetznerClient {
 
     pub fn is_configured(&self) -> bool {
         !self.api_token.is_empty()
+    }
+
+    pub fn has_protected_servers(&self) -> bool {
+        !self.protected_servers.is_empty()
     }
 
     pub fn is_server_protected(&self, server_id: u64, server_name: &str) -> bool {
