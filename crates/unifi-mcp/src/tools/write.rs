@@ -2,7 +2,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
+use mcp_core::args::{opt_bool_or, opt_str, req_str};
 use mcp_core::error::McpError;
 use mcp_core::project::take_list;
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
@@ -12,20 +12,18 @@ use serde_json::{json, Map, Value};
 use tokio::time::{timeout, timeout_at, Instant};
 use urlencoding::encode;
 
-use super::{find_device, site_ref_param};
+use super::site_ref_param;
 use crate::client::UniFiClient;
-use crate::firewall;
+use crate::{firewall, switch_port};
 
-/// Each firewall write reads, compares and replaces a whole policy, so they run one after the other.
-static FIREWALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// A change of one port replaces the settings of all ports of the switch.
-static SWITCH_PORTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// These writes read, compare and replace a whole policy, or the settings of all ports of a switch.
+/// So they run one after the other.
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Before the server cuts a request off with an empty answer, after 30 seconds by default.
 const ANSWER_WITHIN: Duration = Duration::from_secs(27);
 
-/// Runs a firewall write to its end, with its audit line, also if the request behind it is cut off.
+/// Runs such a write to its end, with its audit line, also if the request behind it is cut off.
 /// The request itself waits for the turn, so a write whose caller is gone never starts.
 async fn to_the_end<F>(write: F) -> Result<Value, McpError>
 where
@@ -36,9 +34,9 @@ where
         message: message.to_string(),
     };
     let end = Instant::now() + ANSWER_WITHIN;
-    let Ok(turn) = timeout_at(end, FIREWALL.lock()).await else {
+    let Ok(turn) = timeout_at(end, TURN.lock()).await else {
         return Err(late(
-            "other firewall writes are still running. Nothing was sent, repeat the call later.",
+            "other writes are still running. Nothing was sent, repeat the call later.",
         ));
     };
     let work = tokio::spawn(async move {
@@ -46,14 +44,14 @@ where
         write.await
     });
     match timeout_at(end, work).await {
-        Ok(done) => done.map_err(|e| McpError::Internal(format!("firewall write stopped: {e}")))?,
-        Err(_) => Err(late("the gateway is slow. The write goes on, its result will be in the audit log. Look at the policy before you repeat the call.")),
+        Ok(done) => done.map_err(|e| McpError::Internal(format!("the write stopped: {e}")))?,
+        Err(_) => Err(late("the gateway is slow. The write goes on, its result will be in the audit log. Look at what is there before you repeat the call.")),
     }
 }
 
-/// Lets a running firewall write end, with its audit line, before the server stops.
+/// Lets a running write end, with its audit line, before the server stops.
 pub async fn finish_writes() {
-    let _ = timeout(Duration::from_secs(8), FIREWALL.lock()).await;
+    let _ = timeout(Duration::from_secs(8), TURN.lock()).await;
 }
 
 pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
@@ -157,18 +155,18 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
         reg,
         client,
         "update_switch_port",
-        "Update a switch port's native VLAN, port profile, name, tagged VLAN mode, or PoE (audited, uplink-protected).",
+        "Change one port of a switch: name, PoE, open or closed, and its VLANs or its port profile. list_switch_ports shows the port. The switch's own uplink needs confirm_uplink=true. What hangs on another port, for example a second switch, is not checked. Refused: a port that is not there or does not say whether it is the uplink, a member of an aggregate, and VLAN settings next to a port profile. The gateway replaces the settings of all ports, so a change that somebody else makes at the same moment is lost.",
         json!({
             "type": "object",
             "properties": {
                 "device_name_or_mac": { "type": "string" },
                 "port_idx": { "type": "integer", "minimum": 1, "maximum": 64 },
-                "native_network_id": { "type": "string" },
-                "native_vlan_id": { "type": "integer", "minimum": 1, "maximum": 4094 },
-                "port_profile_id": { "type": "string" },
+                "native_network_id": { "type": "string", "description": "id from list_networks or _id from list_port_profiles" },
+                "native_vlan_id": { "type": "integer", "minimum": 1, "maximum": 4094, "description": "VLAN of a LAN, 1 is the LAN without a VLAN. forward and tagged_vlan_mgmt stay as they are: for an access port send native and block_all with it." },
+                "port_profile_id": { "type": "string", "description": "_id from list_port_profiles" },
                 "port_name": { "type": "string" },
-                "tagged_vlan_mgmt": { "type": "string", "enum": ["allow_all", "block_all", "custom"] },
-                "forward": { "type": "string", "enum": ["native", "all", "customize", "disabled"] },
+                "tagged_vlan_mgmt": { "type": "string", "enum": ["auto", "block_all"], "description": "auto lets every tagged VLAN pass. The web page of the gateway stores auto with forward=all, and block_all with native and disabled." },
+                "forward": { "type": "string", "enum": ["all", "native", "disabled"], "description": "disabled closes the port, PoE stays as it is. A port that was closed in the web page of the gateway has no native network and PoE off: name both when you open it." },
                 "poe_mode": { "type": "string", "enum": ["auto", "off", "pasv24", "passthrough"] },
                 "confirm_uplink": { "type": "boolean", "default": false },
                 "site_ref": { "type": "string" },
@@ -176,136 +174,11 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             },
             "required": ["device_name_or_mac", "port_idx"]
         }),
-        ToolAnnotations::write_idempotent(),
+        ToolAnnotations::destructive(),
         |c, args| {
             Box::pin(async move {
                 c.require_local("update_switch_port")?;
-                let target_dev = validate_no_control_chars(
-                    req_str(&args, "device_name_or_mac")?,
-                    "device_name_or_mac",
-                    128,
-                )?;
-                let port_idx = opt_i64(&args, "port_idx")?
-                    .ok_or_else(|| McpError::Validation("port_idx is required".to_string()))?;
-                if !(1..=64).contains(&port_idx) {
-                    return Err(McpError::Validation("port_idx must be 1..=64".to_string()));
-                }
-                let confirm_uplink = opt_bool_or(&args, "confirm_uplink", false)?;
-                let reason = validate_no_control_chars(opt_str(&args, "reason")?.unwrap_or(""), "reason", 256)?;
-                let sref = site_ref_param(&c, &args)?;
-                let s = encode(&sref);
-
-                let _turn = SWITCH_PORTS.lock().await;
-                let devices_res = c
-                    .local_request(Method::GET, &format!("/proxy/network/api/s/{s}/stat/device"), None, None)
-                    .await?;
-                let devices = take_list(devices_res, "/data", "devices")?;
-                let Some(dev) = find_device(&devices, &target_dev) else {
-                    return Err(McpError::NotFound(format!("Switch not found: {target_dev}")));
-                };
-                let dev_id = dev
-                    .get("_id")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| McpError::Internal("Switch record missing _id".to_string()))?;
-
-                let port_entry = dev
-                    .get("port_table")
-                    .and_then(|v| v.as_array())
-                    .and_then(|arr| {
-                        arr.iter()
-                            .find(|p| p.get("port_idx").and_then(|i| i.as_i64()) == Some(port_idx))
-                    });
-                let is_uplink = port_entry
-                    .map(|p| {
-                        p.get("is_uplink").and_then(|b| b.as_bool()).unwrap_or(false)
-                            || p.get("stp_uplink").and_then(|b| b.as_bool()).unwrap_or(false)
-                    })
-                    .unwrap_or(false);
-
-                let target_label = format!("{target_dev}:port{port_idx}");
-                if is_uplink && !confirm_uplink {
-                    c.audit().log(
-                        "update_switch_port",
-                        &target_label,
-                        "update_port",
-                        "blocked",
-                        &json!({ "reason": "uplink port requires confirm_uplink=true" }),
-                    );
-                    return Err(McpError::Forbidden(
-                        "Refused to modify uplink port without confirm_uplink=true".to_string(),
-                    ));
-                }
-
-                // The call below replaces the settings of all ports, so it needs those that are there.
-                let overrides = dev["port_overrides"].clone();
-                let mut overrides =
-                    take_list(overrides, "", "port settings").map_err(McpError::before_write)?;
-
-                let old_entry = overrides
-                    .iter()
-                    .position(|o| o.get("port_idx").and_then(|i| i.as_i64()) == Some(port_idx))
-                    .map(|idx| overrides.remove(idx));
-                let mut entry = old_entry
-                    .clone()
-                    .unwrap_or_else(|| json!({ "port_idx": port_idx }));
-
-                if let Some(vlan_id) = opt_i64(&args, "native_vlan_id")? {
-                    if !(1..=4094).contains(&vlan_id) {
-                        return Err(McpError::Validation(
-                            "native_vlan_id must be 1..=4094".to_string(),
-                        ));
-                    }
-                }
-                if let Some(net_id) = opt_str(&args, "native_network_id")? {
-                    entry["native_networkconf_id"] = json!(validate_id(net_id, "native_network_id")?);
-                }
-                if let Some(prof_id) = opt_str(&args, "port_profile_id")? {
-                    entry["portconf_id"] = json!(validate_id(prof_id, "port_profile_id")?);
-                }
-                if let Some(pname) = opt_str(&args, "port_name")? {
-                    entry["name"] = json!(validate_no_control_chars(pname, "port_name", 128)?);
-                }
-                if let Some(tvm) = opt_str(&args, "tagged_vlan_mgmt")? {
-                    if !matches!(tvm, "allow_all" | "block_all" | "custom") {
-                        return Err(McpError::Validation("Invalid tagged_vlan_mgmt".to_string()));
-                    }
-                    entry["tagged_vlan_mgmt"] = json!(tvm);
-                }
-                if let Some(fwd) = opt_str(&args, "forward")? {
-                    if !matches!(fwd, "native" | "all" | "customize" | "disabled") {
-                        return Err(McpError::Validation("Invalid forward mode".to_string()));
-                    }
-                    entry["forward"] = json!(fwd);
-                }
-                if let Some(poe) = opt_str(&args, "poe_mode")? {
-                    if !matches!(poe, "auto" | "off" | "pasv24" | "passthrough") {
-                        return Err(McpError::Validation("Invalid poe_mode".to_string()));
-                    }
-                    entry["poe_mode"] = json!(poe);
-                }
-                let change = json!({
-                    "old": old_entry,
-                    "new": entry,
-                    "confirm_uplink": confirm_uplink,
-                    "reason": reason,
-                });
-                overrides.push(entry);
-
-                let ticket = c
-                    .audit()
-                    .intent("update_switch_port", &target_label, "update_port", change)
-                    .await?;
-                let put_path = format!("/proxy/network/api/s/{s}/rest/device/{}", encode(dev_id));
-                let res = c
-                    .local_request(
-                        Method::PUT,
-                        &put_path,
-                        None,
-                        Some(&json!({ "port_overrides": overrides })),
-                    )
-                    .await;
-                ticket.done(&res, Value::Null).await;
-                res
+                to_the_end(switch_port::update(c, args)).await
             })
         },
     );
