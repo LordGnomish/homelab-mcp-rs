@@ -11,7 +11,7 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use reqwest::Method;
 use serde_json::{json, Value};
-use urlencoding::encode;
+use urlencoding::{decode_binary, encode};
 
 /// Strictly normalize a Nextcloud WebDAV path and reject any traversal or injection.
 pub fn normalize_webdav_path(raw: &str) -> Result<String, McpError> {
@@ -35,41 +35,18 @@ pub fn normalize_webdav_path(raw: &str) -> Result<String, McpError> {
             "path must not contain a URL scheme".to_string(),
         ));
     }
-    if raw.contains('?') || raw.contains('#') {
+
+    if decoded(raw)
+        .split('/')
+        .any(|part| part == "." || part == "..")
+    {
         return Err(McpError::Validation(
-            "path must not contain query or fragment delimiters".to_string(),
+            "path traversal segments ('.' or '..') are forbidden".to_string(),
         ));
     }
-
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "/" {
-        return Ok("/".to_string());
-    }
-
-    let mut clean_segments = Vec::new();
-    for seg in trimmed.split('/') {
-        if seg.is_empty() {
-            continue;
-        }
-        if seg == "." || seg == ".." {
-            return Err(McpError::Validation(
-                "path traversal segments ('.' or '..') are forbidden".to_string(),
-            ));
-        }
-        if seg.contains("%2e") || seg.contains("%2E") || seg.contains("%2f") || seg.contains("%2F")
-        {
-            return Err(McpError::Validation(
-                "percent-encoded traversal sequences are forbidden".to_string(),
-            ));
-        }
-        clean_segments.push(seg);
-    }
-
-    if clean_segments.is_empty() {
-        Ok("/".to_string())
-    } else {
-        Ok(format!("/{}", clean_segments.join("/")))
-    }
+    // Each part is sent encoded, so `#`, `?`, `%` and a space at the end belong to the name.
+    let parts: Vec<&str> = raw.split('/').filter(|part| !part.is_empty()).collect();
+    Ok(format!("/{}", parts.join("/")))
 }
 
 fn encode_webdav_segments(normalized: &str) -> String {
@@ -82,6 +59,18 @@ fn encode_webdav_segments(normalized: &str) -> String {
         .map(|seg| encode(seg).into_owned())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+fn decoded(part: &str) -> String {
+    String::from_utf8_lossy(&decode_binary(part.as_bytes())).into_owned()
+}
+
+/// `/remote.php/dav/files/alice/a%20b.txt` is `/a b.txt` for the tools.
+fn path_of(href: &str) -> Option<String> {
+    let (_, files) = href.split_once("/remote.php/dav/files/")?;
+    let parts = files.split('/').skip(1).filter(|part| !part.is_empty());
+    let parts: Vec<String> = parts.map(decoded).collect();
+    Some(format!("/{}", parts.join("/")))
 }
 
 /// Parse a WebDAV PROPFIND multistatus XML document into structured JSON entries.
@@ -156,10 +145,10 @@ pub fn parse_propfind_xml(xml: &str) -> Result<Vec<Value>, McpError> {
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 if name == "response" && in_response {
                     let trimmed = href.trim_end_matches('/');
-                    let display_name = trimmed.rsplit('/').next().unwrap_or("").to_string();
                     items.push(json!({
+                        "path": path_of(&href),
                         "href": href,
-                        "name": display_name,
+                        "name": trimmed.rsplit('/').next().map(decoded),
                         "is_dir": is_dir,
                         "content_length": content_length,
                         "content_type": content_type,
@@ -305,7 +294,21 @@ impl NextcloudClient {
             req = req.form(fields);
         }
 
-        send_json("Nextcloud", req, kind, Good::default()).await
+        let raw = send_json("Nextcloud", req, kind, Good::default()).await?;
+        let meta = &raw["ocs"]["meta"];
+        let error = match meta["status"].as_str() {
+            Some("ok") => return Ok(raw),
+            // `ocs/v1.php` says no inside HTTP 200, sometimes with nothing but a code.
+            Some(_) => McpError::Upstream {
+                status: 200,
+                message: format!("Nextcloud refused: {meta}"),
+            },
+            None => not_there("OCS status"),
+        };
+        Err(match kind {
+            CallKind::Read => error,
+            CallKind::Write => error.after_write(),
+        })
     }
 
     pub async fn propfind(&self, normalized_path: &str, depth: u8) -> Result<Vec<Value>, McpError> {
