@@ -49,7 +49,7 @@ mod tests {
     use proton_mcp::config::{
         build_tls_client_config, validate_bridge_host, ProtonConfig, TlsMode,
     };
-    use proton_mcp::imap::{chunk_uids, format_uid_set};
+    use proton_mcp::imap::{chunk_uids, decode_imap_utf7, encode_imap_utf7, format_uid_set};
     use proton_mcp::tools;
     use proton_mcp::validate::{
         build_rfc5322_draft, format_imap_quoted, strip_html_to_text, validate_email_address,
@@ -87,11 +87,15 @@ mod tests {
             .collect()
     }
 
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     struct MockMessage {
         uid: u32,
         flags: Vec<String>,
         raw: Vec<u8>,
+        /// Recorded from the IMAP server of Bridge (gluon).
+        structure: String,
+        /// Number and content of the text part. Bridge has no answer for any other part.
+        text: (String, Vec<u8>),
     }
 
     struct MockBridgeState {
@@ -163,6 +167,38 @@ mod tests {
         out
     }
 
+    fn mock_mailbox_name(raw: &str) -> String {
+        decode_imap_utf7(raw).unwrap_or_else(|_| raw.to_string())
+    }
+
+    fn quoted_mailbox_arg(rest: &str, fallback: &str) -> String {
+        mock_mailbox_name(rest.split('"').nth(1).unwrap_or(fallback))
+    }
+
+    /// The answers of Bridge to the two questions of `proton_get_message`. The first two lines
+    /// do not answer them, a server may add such lines at any time.
+    fn content_answer(m: &MockMessage, question: &str) -> Option<Vec<u8>> {
+        let (number, text) = &m.text;
+        let (name, literal, rest) = if question.ends_with("RFC822.HEADER BODYSTRUCTURE)") {
+            let end = m.raw.windows(4).position(|w| w == b"\r\n\r\n");
+            let header = &m.raw[..end.map_or(0, |at| at + 4)];
+            let structure = format!(" BODYSTRUCTURE {}", m.structure);
+            ("RFC822.HEADER".to_string(), header, structure)
+        } else if question.ends_with(&format!("(UID BODY.PEEK[{number}]<0.1048576>)")) {
+            let text = &text[..text.len().min(1_048_576)];
+            (format!("BODY[{number}]<0>"), text, String::new())
+        } else {
+            return None;
+        };
+        let (uid, flags, size) = (m.uid, m.flags.join(" "), m.raw.len());
+        let other = "* 9 FETCH (UID 999 BODY[] {5}\r\nother)\r\n";
+        let head = format!(
+            "{other}* 1 FETCH (UID {uid} FLAGS ({flags}))\r\n* 1 FETCH (UID {uid} FLAGS ({flags}) INTERNALDATE \"22-Dec-2026 10:00:00 +0000\" RFC822.SIZE {size} {name} {{{}}}\r\n",
+            literal.len()
+        );
+        Some([head.as_bytes(), literal, rest.as_bytes(), b")\r\n"].concat())
+    }
+
     impl MockBridgeState {
         fn sample() -> Self {
             let mut mailboxes = BTreeMap::new();
@@ -204,17 +240,23 @@ mod tests {
                         uid: 101,
                         flags: vec!["\\Seen".to_string()],
                         raw: msg1.as_bytes().to_vec(),
+                        structure: r#"(("text" "plain" ("charset" "utf-8") NIL NIL "7BIT" 44 1 NIL NIL NIL NIL)("application" "pdf" ("name" "invoice.pdf") NIL NIL "base64" 12 NIL ("attachment" ("filename" "invoice.pdf")) NIL NIL) "mixed" ("boundary" "BOUND1") NIL NIL NIL)"#.to_string(),
+                        text: ("1".to_string(), b"Hello Bob, please find the invoice attached.".to_vec()),
                     },
                     MockMessage {
                         uid: 102,
                         flags: vec![],
                         raw: msg2.as_bytes().to_vec(),
+                        structure: r#"("text" "html" ("charset" "utf-8") NIL NIL "7BIT" 102 1 NIL NIL NIL NIL)"#.to_string(),
+                        text: ("1".to_string(), msg2.split_once("\r\n\r\n").unwrap().1.into()),
                     },
                 ],
             );
             mailboxes.insert("Archive".to_string(), vec![]);
             mailboxes.insert("Drafts".to_string(), vec![]);
             mailboxes.insert("Trash".to_string(), vec![]);
+            mailboxes.insert("Rechnungen/Übersicht".to_string(), vec![]);
+            mailboxes.insert("Arşiv".to_string(), vec![]);
             Self {
                 mailboxes,
                 next_uid: 200,
@@ -255,6 +297,7 @@ mod tests {
                         vec![]
                     },
                     raw: raw.clone(),
+                    ..Default::default()
                 });
             }
             state.mailboxes.insert("INBOX".to_string(), inbox);
@@ -423,16 +466,18 @@ mod tests {
                             break;
                         } else if upper.starts_with("LIST ") {
                             let st = state.lock().await;
-                            let target_arg = rest
-                                .rsplit(' ')
-                                .next()
-                                .unwrap_or(r#""*""#)
-                                .trim_matches('"');
+                            let target_arg = mock_mailbox_name(
+                                rest.rsplit(' ')
+                                    .next()
+                                    .unwrap_or(r#""*""#)
+                                    .trim_matches('"'),
+                            );
                             let mut out = String::new();
                             for name in st.mailboxes.keys() {
-                                if target_arg == "*" || target_arg == name {
+                                if target_arg == "*" || target_arg == *name {
+                                    let encoded = encode_imap_utf7(name);
                                     out.push_str(&format!(
-                                        "* LIST (\\HasNoChildren) \"/\" \"{name}\"\r\n"
+                                        "* LIST (\\HasNoChildren) \"/\" \"{encoded}\"\r\n"
                                     ));
                                 }
                             }
@@ -440,19 +485,20 @@ mod tests {
                             let _ = reader.get_mut().write_all(out.as_bytes()).await;
                         } else if upper.starts_with("STATUS ") {
                             let st = state.lock().await;
-                            let mb = rest.split('"').nth(1).unwrap_or("INBOX");
-                            let msgs = st.mailboxes.get(mb).map(Vec::as_slice).unwrap_or(&[]);
+                            let mb = quoted_mailbox_arg(rest, "INBOX");
+                            let msgs = st.mailboxes.get(&mb).map(Vec::as_slice).unwrap_or(&[]);
                             let unseen = msgs
                                 .iter()
                                 .filter(|m| !m.flags.iter().any(|f| f == "\\Seen"))
                                 .count();
+                            let encoded = encode_imap_utf7(&mb);
                             let out = format!(
-                                "* STATUS \"{mb}\" (MESSAGES {} UNSEEN {unseen})\r\n{tag} OK STATUS completed\r\n",
+                                "* STATUS \"{encoded}\" (MESSAGES {} UNSEEN {unseen})\r\n{tag} OK STATUS completed\r\n",
                                 msgs.len()
                             );
                             let _ = reader.get_mut().write_all(out.as_bytes()).await;
                         } else if upper.starts_with("EXAMINE ") || upper.starts_with("SELECT ") {
-                            let mb = rest.split('"').nth(1).unwrap_or("INBOX").to_string();
+                            let mb = quoted_mailbox_arg(rest, "INBOX");
                             let (exists, code) = {
                                 let st = state.lock().await;
                                 (
@@ -529,7 +575,9 @@ mod tests {
                                 let flags_str = m.flags.join(" ");
                                 let older = u32::from(st.newest_has_lowest_uid) * m.uid;
                                 let year = 2026 - older;
-                                if wants_body {
+                                if let Some(answer) = content_answer(m, &upper) {
+                                    let _ = reader.get_mut().write_all(&answer).await;
+                                } else if wants_body {
                                     let head = format!(
                                         "* {} FETCH (UID {} FLAGS ({flags_str}) INTERNALDATE \"22-Dec-{year} 10:00:00 +0000\" RFC822.SIZE {} BODY[] {{{}}}\r\n",
                                         idx + 1,
@@ -569,7 +617,7 @@ mod tests {
                             }
                             let mut trailing = String::new();
                             let _ = reader.read_line(&mut trailing).await;
-                            let mb = rest.split('"').nth(1).unwrap_or("Drafts").to_string();
+                            let mb = quoted_mailbox_arg(rest, "Drafts");
                             let mut st = state.lock().await;
                             let uid = st.next_uid;
                             st.next_uid += 1;
@@ -577,6 +625,7 @@ mod tests {
                                 uid,
                                 flags: vec!["\\Draft".to_string(), "\\Seen".to_string()],
                                 raw: payload,
+                                ..Default::default()
                             });
                             if st.move_answer == MoveAnswer::ConnectionLost {
                                 return;
@@ -591,7 +640,7 @@ mod tests {
                         } else if upper.starts_with("UID MOVE ") {
                             let uid_part = rest.split_whitespace().nth(2).unwrap_or("");
                             let wanted = parse_imap_id_set(uid_part);
-                            let dest = rest.split('"').nth(1).unwrap_or("Archive").to_string();
+                            let dest = quoted_mailbox_arg(rest, "Archive");
                             let src = selected.clone().unwrap_or_else(|| "INBOX".to_string());
                             let mut st = state.lock().await;
                             let mut copied = Vec::new();
@@ -786,6 +835,8 @@ mod tests {
         assert!(validate_mailbox("INBOX*").is_err());
         assert!(validate_mailbox("INBOX%").is_err());
         assert!(validate_mailbox("INBOX\r\nEXPUNGE").is_err());
+        assert!(validate_mailbox(&"ü".repeat(256)).is_ok());
+        assert!(validate_mailbox(&"ü".repeat(257)).is_err());
 
         assert_eq!(validate_uid(1).unwrap(), 1);
         assert_eq!(validate_uid(u32::MAX as i64).unwrap(), u32::MAX);
@@ -866,6 +917,12 @@ mod tests {
         assert!(txt.contains("A & B"));
         assert!(!txt.contains("evil()"));
         assert!(!txt.contains("display:none"));
+
+        // Lines and cells stay apart, or 2 pieces for 50,00 become 250,00.
+        let bill = "<p>2026</p><div>a<br>b</div><tr><td>2</td><td>50,00</td></tr><pre>c</pre>d";
+        let bill = strip_html_to_text(bill);
+        let words: Vec<&str> = bill.split_whitespace().collect();
+        assert_eq!(words, ["2026", "a", "b", "2", "50,00", "cd"]);
     }
 
     #[test]
@@ -953,7 +1010,15 @@ mod tests {
             .call(json!({}))
             .await
             .unwrap();
-        assert_eq!(mb_res["count"], 4);
+        assert_eq!(mb_res["count"], 6);
+        let names: Vec<&str> = mb_res["mailboxes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["name"].as_str())
+            .collect();
+        assert!(names.contains(&"Rechnungen/Übersicht"));
+        assert!(names.contains(&"Arşiv"));
 
         // proton_list_messages
         let list_res = reg
@@ -1726,5 +1791,280 @@ mod tests {
 
         assert!(reg.get("proton_send").is_none());
         assert!(reg.get("proton_send_message").is_none());
+    }
+
+    #[tokio::test]
+    async fn get_message_fetches_text_parts_and_not_attachments() {
+        let state = Arc::new(Mutex::new(MockBridgeState::sample()));
+        let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
+        let client =
+            Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+
+        let msg_res = reg
+            .get("proton_get_message")
+            .unwrap()
+            .call(json!({ "mailbox": "INBOX", "uid": 101 }))
+            .await
+            .unwrap();
+        assert!(msg_res["body_text"]
+            .as_str()
+            .unwrap()
+            .contains("please find the invoice attached"));
+        assert_eq!(msg_res["attachments"][0]["filename"], "invoice.pdf");
+        assert_eq!(msg_res["attachments"][0]["mime_type"], "application/pdf");
+
+        assert_eq!(msg_res["seen"], true);
+        assert_eq!(msg_res["size_bytes"], 506);
+        assert_eq!(msg_res["internal_date"], "22-Dec-2026 10:00:00 +0000");
+
+        let commands = state.lock().await.commands.clone();
+        let fetches: Vec<_> = commands.iter().filter(|c| c.contains("FETCH")).collect();
+        assert_eq!(
+            fetches,
+            [
+                "UID FETCH 101 (UID FLAGS INTERNALDATE RFC822.SIZE RFC822.HEADER BODYSTRUCTURE)",
+                "UID FETCH 101 (UID BODY.PEEK[1]<0.1048576>)",
+            ]
+        );
+    }
+
+    /// What `proton_get_message` says about a mail for which Bridge has these answers.
+    async fn read_mail(
+        header: &str,
+        structure: &str,
+        text: (&str, &[u8]),
+    ) -> Result<Value, String> {
+        let mut state = MockBridgeState::sample();
+        let mail = MockMessage {
+            uid: 7,
+            raw: header.into(),
+            structure: structure.to_string(),
+            text: (text.0.to_string(), text.1.to_vec()),
+            ..Default::default()
+        };
+        state.mailboxes.insert("INBOX".to_string(), vec![mail]);
+        let bridge = spawn_mock_starttls_bridge(Arc::new(Mutex::new(state))).await;
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, true);
+        let client = ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap();
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, Arc::new(client));
+        let tool = reg.get("proton_get_message").unwrap();
+        let answer = tool.call(json!({ "uid": 7 })).await;
+        answer.map_err(|e| e.to_string())
+    }
+
+    const OUTER: &str = "From: Alice <alice@example.com>\r\nSubject: outer\r\n\r\n";
+    const HTML: &str = r#"("text" "html" ("charset" "utf-8") NIL NIL "7BIT" 12 1 NIL NIL NIL NIL)"#;
+    const PLAIN: &str =
+        r#"("text" "plain" ("charset" "utf-8") NIL NIL "7BIT" 5 1 NIL NIL NIL NIL)"#;
+
+    /// The structures were recorded from the IMAP server of Bridge (gluon). The one with the
+    /// empty list `()` is from a version of 2025, which writes less into them.
+    #[tokio::test]
+    async fn a_mail_shows_its_own_text_and_lists_everything_else() {
+        let html = ("1", &b"<p>OUTER</p>"[..], "text/html_stripped", "OUTER");
+        let file =
+            |name, kind, size| json!({ "filename": name, "mime_type": kind, "size_bytes": size });
+        let inner = |size| file("inner.eml", "message/rfc822", size);
+        for (name, structure, (part, loaded, source, text), files) in [
+            (
+                "attached mail with parts",
+                format!(
+                    r#"({HTML}({PLAIN}{HTML} "rfc822" NIL ("attachment" ("filename" "inner.eml")) NIL NIL) "mixed" ("boundary" "a") NIL NIL NIL)"#
+                ),
+                html,
+                json!([inner(Value::Null)]),
+            ),
+            (
+                "attached mail with one text",
+                format!(
+                    r#"({HTML}("message" "rfc822" NIL NIL NIL "7BIT" 112 (NIL "inner" (("Eve" NIL "eve" "example.com")) (("Eve" NIL "eve" "example.com")) (("Eve" NIL "eve" "example.com")) NIL NIL NIL NIL NIL){PLAIN} 6 NIL ("attachment" ("filename" "inner.eml")) NIL NIL) "mixed" ("boundary" "a") NIL NIL NIL)"#
+                ),
+                html,
+                json!([inner(json!(112))]),
+            ),
+            (
+                "the mail itself is an attached mail",
+                format!(r#"({PLAIN}{HTML} "rfc822" ("name" "inner.eml") NIL NIL NIL)"#),
+                ("", b"", "empty", ""),
+                json!([inner(Value::Null)]),
+            ),
+            (
+                "a text in two forms, a picture, files, and a type that Bridge cannot read",
+                format!(
+                    r#"((("text" "plain" ("charset" "iso-8859-9") NIL NIL "quoted-printable" 24 1 NIL NIL NIL NIL)({HTML}("image" "png" ("name" "logo.png") NIL NIL "base64" 80 NIL NIL NIL NIL) "related" ("boundary" "c") NIL NIL NIL) "alternative" ("boundary" "b") NIL NIL NIL)("application" "pdf" NIL NIL NIL "BASE64" 14014 NIL ("attachment" ("filename" "=?utf-8?q?=C3=9Cbersicht_M=C3=A4rz.pdf?=")) NIL NIL)("text" "plain" ("charset" "utf-8") NIL NIL "7BIT" 4 1 NIL ("inline" ("filename" "a \"b\" (1).txt")) NIL NIL)(NIL NIL NIL NIL NIL "7BIT" 1 NIL ("attachment" ("filename" "Scan 1.pdf")) NIL NIL) "mixed" ("boundary" "a") NIL NIL NIL)"#
+                ),
+                (
+                    "1.1",
+                    b"=DCbersicht =FEartlar=FD",
+                    "text/plain",
+                    "Übersicht şartları",
+                ),
+                json!([
+                    file("logo.png", "image/png", json!(58)),
+                    file("Übersicht März.pdf", "application/pdf", json!(10241)),
+                    file("a \"b\" (1).txt", "text/plain", json!(4)),
+                    file("Scan 1.pdf", "application/octet-stream", json!(1)),
+                ]),
+            ),
+            (
+                "a footer behind the text",
+                format!(r#"({HTML}{PLAIN} "mixed" ("boundary" "a") NIL NIL NIL)"#),
+                html,
+                json!([file("unnamed-attachment", "text/plain", json!(5))]),
+            ),
+            (
+                "a text file before the text",
+                format!(
+                    r#"(("text" "plain" () NIL NIL NIL 4 1 NIL ("attachment" ("filename" "log.txt")) NIL NIL){HTML} "mixed" ("boundary" "a") NIL NIL NIL)"#
+                ),
+                ("2", b"<p>OUTER</p>", "text/html_stripped", "OUTER"),
+                json!([file("log.txt", "text/plain", json!(4))]),
+            ),
+            (
+                "a text without a type",
+                r#"(NIL NIL NIL NIL NIL "7BIT" 5 NIL NIL NIL NIL)"#.to_string(),
+                ("1", b"OUTER", "text/plain", "OUTER"),
+                json!([]),
+            ),
+        ] {
+            let mail = read_mail(OUTER, &structure, (part, loaded)).await.unwrap();
+            for (field, want) in [
+                ("subject", json!("outer")),
+                ("body_source", json!(source)),
+                ("body_text", json!(text)),
+                ("body_truncated", json!(false)),
+                ("attachments", files),
+            ] {
+                assert!(mail[field] == want, "{name}: {field}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_text_that_does_not_come_is_an_error() {
+        let error = read_mail(OUTER, PLAIN, ("none", b"")).await.unwrap_err();
+        assert!(error.contains("did not return the text"));
+    }
+
+    /// Bridge returns no header if it cannot read one of its lines. The text is the whole mail.
+    #[tokio::test]
+    async fn sender_and_subject_are_found_if_bridge_returns_no_header() {
+        let whole = OUTER.replace("Subject", "Bad : 1\r\nSubject") + "text";
+        let mail = read_mail("", PLAIN, ("1", whole.as_bytes())).await.unwrap();
+        assert!(mail["from"] == json!(["Alice <alice@example.com>"]));
+        assert!(mail["subject"] == "outer");
+        assert!(mail["body_text"] == whole);
+    }
+
+    #[tokio::test]
+    async fn a_mail_may_not_be_nested_without_a_limit() {
+        let nested = |n: usize| {
+            let end = r#" "mixed" ("boundary" "a") NIL NIL NIL)"#;
+            format!("{}{PLAIN}{}", "(".repeat(n), end.repeat(n))
+        };
+        let number = ["1"; 64].join(".");
+        let mail = read_mail(OUTER, &nested(64), (&number, b"text")).await;
+        assert!(mail.unwrap()["body_text"] == "text");
+        let error = read_mail(OUTER, &nested(12_000), ("", b"")).await;
+        assert!(error.unwrap_err().contains("too deep"));
+    }
+
+    /// 1,500 pictures make a line of more than 64 KiB.
+    #[tokio::test]
+    async fn a_mail_with_very_many_attachments_is_read() {
+        let picture = r#"("image" "png" NIL NIL NIL "base64" 80 NIL NIL NIL NIL)"#.repeat(1_500);
+        let structure = format!(r#"({PLAIN}{picture} "mixed" NIL NIL NIL NIL)"#);
+        let mail = read_mail(OUTER, &structure, ("1", b"text")).await.unwrap();
+        assert!(mail["body_text"] == "text");
+        assert_eq!(mail["attachments"].as_array().unwrap().len(), 1_500);
+    }
+
+    /// The text is short once the tags are gone, so only the size tells that some is missing.
+    #[tokio::test]
+    async fn only_the_beginning_of_a_large_text_is_loaded_and_the_answer_says_so() {
+        for (tags, cut) in [(200_000, false), (300_000, true)] {
+            let html = format!("TEXT{}", "<br>".repeat(tags));
+            let mail = read_mail(OUTER, HTML, ("1", html.as_bytes())).await;
+            let mail = mail.unwrap();
+            assert!(mail["body_text"] == "TEXT");
+            assert_eq!(mail["body_truncated"], cut, "{tags}");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_ascii_mailbox_names_round_trip_on_the_wire() {
+        let state = Arc::new(Mutex::new(MockBridgeState::sample()));
+        let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
+        let client =
+            Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+
+        let listed = reg
+            .get("proton_list_mailboxes")
+            .unwrap()
+            .call(json!({}))
+            .await
+            .unwrap();
+        let names: Vec<&str> = listed["mailboxes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["name"].as_str())
+            .collect();
+        assert!(names.contains(&"Rechnungen/Übersicht"), "{names:?}");
+        assert!(names.contains(&"Arşiv"), "{names:?}");
+
+        let list_res = reg
+            .get("proton_list_messages")
+            .unwrap()
+            .call(json!({ "mailbox": "Rechnungen/Übersicht", "limit": 10 }))
+            .await
+            .unwrap();
+        assert_eq!(list_res["mailbox"], "Rechnungen/Übersicht");
+        assert_eq!(list_res["count"], 0);
+
+        let commands = state.lock().await.commands.clone();
+        assert!(
+            commands
+                .iter()
+                .any(|c| c.contains("RECHNUNGEN/&ANW-BERSICHT")
+                    || c.contains("RECHNUNGEN/&ANw-bersicht")),
+            "{commands:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_draft_takes_one_address_per_entry() {
+        let state = Arc::new(Mutex::new(MockBridgeState::sample()));
+        let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
+        let client =
+            Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        let tool = reg.get("proton_create_draft").unwrap();
+
+        let two = "alice@example.com,bob@example.com";
+        for (field, value) in [
+            ("to", json!([two])),
+            ("cc", json!([two])),
+            ("from", json!(two)),
+        ] {
+            let mut args = json!({
+                "to": ["alice@example.com"],
+                "subject": "Nope",
+                "body": "Should not append."
+            });
+            args[field] = value;
+            let error = tool.call(args).await.unwrap_err().to_string();
+            assert!(error.contains("exactly one email address"), "{field}");
+        }
+        assert!(state.lock().await.commands.is_empty());
     }
 }
