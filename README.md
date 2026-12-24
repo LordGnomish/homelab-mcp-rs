@@ -20,7 +20,7 @@ Dual-licensed under **MIT** and **Apache-2.0**.
 | `immich-mcp` | `8772` | **8** by default (10 if `MCP_READ_ONLY=false`: 8 RO + 2 audited writes) | Immich `x-api-key` auth, strict UUID validation, smart/metadata search, audited album creation & asset assignment |
 | `metrics-mcp` | `8773` | **7** (strictly read-only) | Prometheus/VictoriaMetrics PromQL queries with timeout & 1000-point cap + Uptime Kuma `/metrics` exposition parser |
 | `nextcloud-mcp` | `8775` | **9** by default (13 if `MCP_READ_ONLY=false`: 9 RO + 4 audited writes) | Nextcloud WebDAV + OCS v2 API (`OCS-APIRequest: true`), strict WebDAV path normalization & traversal protection, `quick-xml` PROPFIND parser, public-link shares only (`create_share` refuses notifying user/group/email shares), audited MKCOL/share/MOVE |
-| `proton-mcp` | `8776` | **4** by default (8 if `MCP_READ_ONLY=false`: 4 RO + 3 audited safe writes + 1 destructive batch move) | Proton Mail Bridge loopback IMAP (`127.0.0.1:1143`), mandatory PEM or SHA-256 TLS pinning, bounded large-mailbox listing, `uid_validity` checks, sanitized IMAP search, RFC 5322 draft-only `APPEND` (never auto-sends), single and batch `UID MOVE` (never `EXPUNGE`), audited writes. Mail text is written by strangers; do not share this server's client profile with tools that make changes |
+| `proton-mcp` | `8776` | **4** by default (8 if `MCP_READ_ONLY=false`: 4 RO + 3 audited safe writes + 1 destructive batch move) | Proton Mail Bridge loopback IMAP (`127.0.0.1:1143`), mandatory PEM or SHA-256 TLS pinning, bounded large-mailbox listing, `uid_validity` checks, sanitized IMAP search, RFC 5322 draft-only `APPEND` (never auto-sends), single and batch `UID MOVE` (never `EXPUNGE`), audited writes |
 
 ## Security Model
 
@@ -32,6 +32,7 @@ Dual-licensed under **MIT** and **Apache-2.0**.
 6. **Audited writes**: Every state-changing tool call emits a single-line JSON audit event with automatic recursive secret redaction.
 7. **No secrets in answers**: Read tools return a fixed list of fields, also inside objects. The core also drops any JSON key that starts with `x_` or names a password, key, token, or secret. The audit log takes the names from the same list. In a URL the core hides the password of the login and parameters such as `token` or `api_key`. In log lines, notes and error texts it also hides the value of a pair such as `password=...`. `[REDACTED]` stands in its place. Home Assistant text fields in password mode, or with a name such as `door_pin`, do not show their text. If fields are missing for one of these reasons, a second text in the answer names them. If the names do not fit, it counts the rest. For most read tools an upstream answer without any of the listed fields is an error. The other read tools show an empty result.
 8. **Minimal distroless containers**: Multi-stage Rust builds produce tiny non-root (`65532:65532`) images with `read_only: true` and `cap_drop: [ALL]`.
+9. **Mail text is written by strangers**: Do not give `proton-mcp` the same client profile as tools that change things.
 
 ## Quick Start
 
