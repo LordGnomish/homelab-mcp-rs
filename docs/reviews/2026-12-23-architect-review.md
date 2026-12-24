@@ -136,11 +136,6 @@ This item moved up on 23 December 2026, because the next items build on true ans
   - `list_files` returns decoded names that can be used in the next call. It does not count the folder itself.
   - An OCS error inside an HTTP 200 answer is an error.
 
-### R10. AdGuard Home (run)
-
-- **Where:** `crates/adguard-mcp/src/tools.rs:425-470` and `490-570`.
-- **Must:** adding a rule is refused when the current rule list cannot be read, so existing rules are never lost. `toggle_filtering` keeps the current interval when none is given. Switching protection off needs a confirm.
-
 ### R11. Proton Mail: large mailboxes and moving many messages (run, except where noted)
 
 - **Where:** `crates/proton-mcp/src/imap.rs`, `src/tools/`.
@@ -195,6 +190,7 @@ The owner's decision of 23 December 2026: sending is fine, but always with the o
 
 ## Later
 
+- **R10. adguard-mcp** (run): adding a rule is refused when the current rule list cannot be read, so existing rules are never lost (`src/tools.rs:425-470`). `toggle_filtering` keeps the current interval when none is given (`src/tools.rs:490-570`). Switching protection off needs a confirm.
 - **R15. metrics-mcp** (run): the 1000-point limit is skipped when dates are given as text (`src/tools.rs:134-150`). Monitor names with letters outside ASCII are garbled. Two monitors with the same name are merged.
 - **R16. teslamate-mcp** (read): `get_vampire_drain` returns hours per state but no battery loss. Values that cannot be decoded become `null` without a hint (`src/client.rs`).
 - **R17. evcc-mcp** (read): in `set_battery_grid_charge_limit` and `set_loadpoint_vehicle` a missing argument means "delete". Ask for an explicit `clear: true`.
