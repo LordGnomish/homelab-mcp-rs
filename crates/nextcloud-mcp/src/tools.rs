@@ -144,7 +144,11 @@ impl ToolHandler for ListFilesTool {
         let raw_path = opt_str(&args, "path")?.unwrap_or("/");
         let path = normalize_webdav_path(raw_path)?;
         let entries = self.0.propfind(&path, 1).await?;
-        Ok(json!({ "path": path, "count": entries.len(), "entries": entries }))
+        Ok(Value::from_iter([
+            ("path", Value::from(path)),
+            ("count", entries.len().into()),
+            ("entries", entries.into()),
+        ]))
     }
 }
 

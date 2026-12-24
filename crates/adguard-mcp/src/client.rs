@@ -5,8 +5,9 @@ use mcp_core::audit::AuditLogger;
 use mcp_core::error::McpError;
 use mcp_core::server::HealthProbe;
 use mcp_core::tls::build_http_client;
+use mcp_core::upstream::{kind_for_method, send_json, Good};
 use reqwest::Method;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[derive(Clone)]
 pub struct AdGuardClient {
@@ -81,7 +82,7 @@ impl AdGuardClient {
         body: Option<&Value>,
     ) -> Result<Value, McpError> {
         let url = format!("{}{path}", self.base_url);
-        let kind = mcp_core::upstream::kind_for_method(&method);
+        let kind = kind_for_method(&method);
         let mut req = self
             .http
             .request(method, &url)
@@ -93,37 +94,19 @@ impl AdGuardClient {
             req = req.json(payload);
         }
 
-        Self::finish(req, kind).await
-    }
-
-    async fn finish(
-        req: reqwest::RequestBuilder,
-        kind: mcp_core::upstream::CallKind,
-    ) -> Result<Value, McpError> {
-        let answer = mcp_core::upstream::send(req, kind).await?;
-        if !answer.success() {
-            return Err(mcp_core::upstream::status_error(&answer));
-        }
-        if answer.text.trim_start().starts_with('<') {
-            return Err(McpError::Upstream {
-                status: answer.status,
-                message: "the answer is a web page, not data".to_string(),
-            });
-        }
-        mcp_core::upstream::parse_json(&answer, kind, serde_json::json!({ "ok": true }))
+        let good = Good {
+            empty: Some(json!({ "ok": true })),
+            text: Some("raw"),
+        };
+        send_json("AdGuard Home", req, kind, good).await
     }
 }
 
 #[async_trait]
 impl HealthProbe for AdGuardClient {
     async fn check(&self) -> (bool, bool) {
-        let url = format!("{}/control/status", self.base_url);
-        let req = self
-            .http
-            .get(&url)
-            .header("Authorization", &self.auth_header)
-            .header("Accept", "application/json");
-        let ok = Self::finish(req, mcp_core::upstream::CallKind::Health)
+        let ok = self
+            .request(Method::GET, "/control/status", &[], None)
             .await
             .is_ok();
         (true, ok)

@@ -1,12 +1,13 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use mcp_core::audit::{old_value, AuditLogger};
 use mcp_core::error::McpError;
 use mcp_core::project::{
-    field_is_secret, in_a_call, names_a_secret, project, secret_values, REDACTED,
+    field_is_secret, in_a_call, names_a_secret, not_there, project, secret_values, take_list,
+    REDACTED,
 };
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use regex::Regex;
@@ -551,39 +552,19 @@ impl ToolHandler for ListStatesTool {
             None => 100,
         };
 
-        let raw = self
-            .client
-            .request_json(Method::GET, "/api/states", &[], None)
-            .await?;
-        let all = raw.as_array().cloned().unwrap_or_default();
-
-        let domain_prefix = domain.as_ref().map(|d| format!("{d}."));
-        let filtered: Vec<Value> = all
-            .into_iter()
-            .filter(|item| {
-                let Some(eid) = item.get("entity_id").and_then(|v| v.as_str()) else {
-                    return false;
-                };
-                if let Some(ref dp) = domain_prefix {
-                    if !eid.starts_with(dp) {
-                        return false;
+        let starts = [domain.map(|domain| format!("{domain}.")), prefix];
+        let is_wanted = |id: &str| starts.iter().flatten().all(|start| id.starts_with(start));
+        let (mut total, mut states) = (0, Vec::new());
+        self.client
+            .each_state(|state| {
+                if state["entity_id"].as_str().is_some_and(is_wanted) {
+                    total += 1;
+                    if states.len() < limit {
+                        states.push(project_ha_state(state));
                     }
                 }
-                if let Some(ref p) = prefix {
-                    if !eid.starts_with(p) {
-                        return false;
-                    }
-                }
-                true
             })
-            .collect();
-
-        let total = filtered.len();
-        let states: Vec<Value> = filtered
-            .into_iter()
-            .take(limit)
-            .map(project_ha_state)
-            .collect();
+            .await?;
 
         Ok(json!({
             "total": total,
@@ -658,18 +639,9 @@ impl ToolHandler for ListServicesTool {
             .client
             .request_json(Method::GET, "/api/services", &[], None)
             .await?;
-        let all = raw.as_array().cloned().unwrap_or_default();
-
-        let filtered: Vec<Value> = match domain {
-            Some(d) => all
-                .into_iter()
-                .filter(|item| item.get("domain").and_then(|v| v.as_str()) == Some(d.as_str()))
-                .collect(),
-            None => all,
-        };
-
-        let services: Vec<Value> = filtered
-            .iter()
+        let services: Vec<Value> = take_list(raw, "", "services")?
+            .into_iter()
+            .filter(|item| domain.is_none() || item["domain"].as_str() == domain.as_deref())
             .map(|item| {
                 let item = json!({
                     "domain": item.get("domain"),
@@ -685,10 +657,11 @@ impl ToolHandler for ListServicesTool {
                 )
             })
             .collect();
-        Ok(json!({
-            "count": services.len(),
-            "services": services,
-        }))
+        let count = services.len();
+        Ok(Value::from_iter([
+            ("count", Value::from(count)),
+            ("services", services.into()),
+        ]))
     }
 }
 
@@ -879,11 +852,13 @@ impl ToolHandler for ListCalendarsTool {
             .client
             .request_json(Method::GET, "/api/calendars", &[], None)
             .await?;
-        let calendars = project(raw, &["entity_id", "name"]);
-        Ok(json!({
-            "count": calendars.as_array().map(|a| a.len()).unwrap_or(0),
-            "calendars": calendars,
-        }))
+        let calendars = take_list(raw, "", "calendars")?;
+        let count = calendars.len();
+        let calendars = project(calendars.into(), &["entity_id", "name"]);
+        Ok(Value::from_iter([
+            ("count", count.into()),
+            ("calendars", calendars),
+        ]))
     }
 }
 
@@ -922,8 +897,10 @@ impl ToolHandler for GetCalendarEventsTool {
             .client
             .request_json(Method::GET, &path, &query, None)
             .await?;
+        let events = take_list(raw, "", "events")?;
+        let count = events.len();
         let events = project(
-            raw,
+            events.into(),
             &[
                 "summary",
                 "description",
@@ -937,11 +914,11 @@ impl ToolHandler for GetCalendarEventsTool {
                 "calendar",
             ],
         );
-        Ok(json!({
-            "entity_id": entity_id,
-            "count": events.as_array().map(|a| a.len()).unwrap_or(0),
-            "events": events,
-        }))
+        Ok(Value::from_iter([
+            ("entity_id", entity_id.into()),
+            ("count", count.into()),
+            ("events", events),
+        ]))
     }
 }
 
@@ -971,18 +948,18 @@ impl ToolHandler for RenderTemplateTool {
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let template = validate_template(require_str(&args, "template")?)?;
         let payload = json!({ "template": template });
-        let rendered = self
-            .client
-            .request_text(Method::POST, "/api/template", Some(&payload))
-            .await;
-        // The text has no field names, so compare it with what is secret now. An error quotes values.
-        let secrets: Vec<String> = {
-            let states = self
+        let rendered = async {
+            let answer = self
                 .client
-                .request_json(Method::GET, "/api/states", &[], None)
-                .await?;
-            secrets_in(&states)
-        };
+                .request_text(Method::POST, "/api/template", Some(&payload));
+            answer.await?.text().await
+        }
+        .await;
+        // The text has no field names, so compare it with what is secret now. An error quotes values.
+        let mut secrets = Vec::new();
+        self.client
+            .each_state(|state| secrets.extend(secrets_in(&json!([state]))))
+            .await?;
         match rendered {
             Ok(text) => Ok(json!({ "rendered": hide_values(text, &secrets) })),
             Err(e) => Err(hide_in_error(e, &secrets)),
@@ -1053,7 +1030,7 @@ impl ToolHandler for ListErrorLogSummaryTool {
             None => 50,
         };
 
-        let raw = self
+        let log = self
             .client
             .request_text(Method::GET, "/api/error_log", None)
             .await?;
@@ -1062,10 +1039,11 @@ impl ToolHandler for ListErrorLogSummaryTool {
         let mut error_count = 0usize;
         let mut warning_count = 0usize;
         let mut total_lines = 0usize;
-        let keep = max_lines + 50;
-        let mut tail_lines: Vec<String> = Vec::new();
-
-        for line in raw.lines() {
+        let mut is_web_page = false;
+        // An entry can have several lines and can begin before the tail.
+        let mut tail_lines = VecDeque::new();
+        log.lines(|line| {
+            is_web_page |= total_lines == 0 && line.starts_with('<');
             total_lines += 1;
             if line.contains(" CRITICAL ") {
                 critical_count += 1;
@@ -1074,15 +1052,17 @@ impl ToolHandler for ListErrorLogSummaryTool {
             } else if line.contains(" WARNING ") {
                 warning_count += 1;
             }
-            tail_lines.push(line.to_string());
-            if tail_lines.len() > keep {
-                tail_lines.remove(0);
+            tail_lines.push_back(line.to_string());
+            if tail_lines.len() > max_lines + 50 {
+                tail_lines.pop_front();
             }
+        })
+        .await?;
+        if is_web_page {
+            return Err(not_there("log"));
         }
-        drop(raw);
 
-        // An entry can have several lines and can begin before the tail.
-        let entries = hide_logged_secrets(&tail_lines.join("\n"));
+        let entries = hide_logged_secrets(&Vec::from(tail_lines).join("\n"));
         let lines: Vec<&str> = entries.lines().collect();
         let tail: Vec<String> = lines[lines.len().saturating_sub(max_lines)..]
             .iter()

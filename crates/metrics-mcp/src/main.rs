@@ -33,8 +33,8 @@ mod tests {
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::test_support::{
-        assert_answers, assert_cut_off_answers, CutOffUpstream, MarkedUpstream,
-        R5_SECRET_MARKER as MARKER,
+        assert_answers, assert_broken_answers, assert_health, BrokenUpstream, MarkedUpstream,
+        R5_SECRET_MARKER as MARKER, WEB_PAGE,
     };
     use serde_json::{json, Value};
 
@@ -253,14 +253,35 @@ monitor_cert_is_valid{monitor_name="web-edge",monitor_type="http",monitor_url="h
     }
 
     #[tokio::test]
-    async fn a_cut_off_answer_is_an_error_and_no_write_follows() {
-        let upstream = CutOffUpstream::spawn().await;
+    async fn uptime_kuma_without_a_monitor_is_an_answer() {
+        let explains = |_: &str| json!("# TYPE monitor_status gauge\n");
+        let upstream = MarkedUpstream::spawn(explains, &[]).await;
+        let client = MetricsClient::new_for_test(None, Some(upstream.base.clone()));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, Arc::new(client));
+        let status = reg
+            .get("get_uptime_kuma_status")
+            .unwrap()
+            .call(json!({}))
+            .await;
+        assert_eq!(status.unwrap()["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_broken_answer_is_an_error_and_no_write_follows() {
+        let upstream = BrokenUpstream::spawn().await;
+        let prometheus = MetricsClient::new_for_test(Some(upstream.base.clone()), None);
+        assert_health(&prometheus, &upstream, &[]).await;
+        let uptime_kuma = MetricsClient::new_for_test(None, Some(upstream.base.clone()));
+        assert_health(&uptime_kuma, &upstream, &["", "OK\n", WEB_PAGE]).await;
         let client = Arc::new(MetricsClient::new_for_test(
             Some(upstream.base.clone()),
             Some(format!("{}/metrics", upstream.base)),
         ));
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
-        assert_cut_off_answers("metrics-mcp", &reg, &upstream).await;
+        let range =
+            json!({ "query": "up", "start": "1700000000", "end": "1700003600", "step": "60s" });
+        assert_broken_answers(&reg, &upstream, &[("promql_range_query", range)]).await;
     }
 }

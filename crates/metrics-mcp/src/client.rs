@@ -6,6 +6,7 @@ use base64::Engine;
 use mcp_core::error::McpError;
 use mcp_core::server::HealthProbe;
 use mcp_core::tls::build_http_client;
+use mcp_core::upstream::{send, send_json, short, CallKind, Good};
 use serde_json::{json, Value};
 
 #[derive(Clone)]
@@ -91,11 +92,8 @@ impl MetricsClient {
         if let Some(ref tok) = self.prometheus_bearer {
             req = req.header("Authorization", format!("Bearer {tok}"));
         }
-        let answer = mcp_core::upstream::send(req, mcp_core::upstream::CallKind::Read).await?;
-        if !answer.success() {
-            return Err(mcp_core::upstream::status_error(&answer));
-        }
-        mcp_core::upstream::parse_json(&answer, mcp_core::upstream::CallKind::Read, Value::Null)
+        let system = "Prometheus/VictoriaMetrics";
+        send_json(system, req, CallKind::Read, Good::default()).await
     }
 
     pub async fn fetch_uptime_kuma_metrics(&self) -> Result<String, McpError> {
@@ -106,11 +104,8 @@ impl MetricsClient {
         if let Some(ref auth) = self.uptime_kuma_auth_header {
             req = req.header("Authorization", auth);
         }
-        let answer = mcp_core::upstream::send(req, mcp_core::upstream::CallKind::Read).await?;
-        if !answer.success() {
-            return Err(mcp_core::upstream::status_error(&answer));
-        }
-        mcp_core::upstream::parse_text(&answer, mcp_core::upstream::CallKind::Read)
+        let answer = send("Uptime Kuma", req, CallKind::Read).await?;
+        answer.success(short).await?.text().await
     }
 }
 

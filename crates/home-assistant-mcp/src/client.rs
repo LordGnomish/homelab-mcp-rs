@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use mcp_core::error::McpError;
 use mcp_core::server::HealthProbe;
 use mcp_core::tls::build_http_client;
+use mcp_core::upstream::{kind_for_method, send, Answer, CallKind, Good};
 use reqwest::Method;
 use serde_json::{json, Value};
 
@@ -27,23 +28,31 @@ impl HomeAssistantClient {
         query: &[(&str, String)],
         body: Option<&Value>,
     ) -> Result<Value, McpError> {
-        let kind = if method == Method::GET || path == "/api/config/core/check_config" {
-            mcp_core::upstream::CallKind::Read
-        } else {
-            mcp_core::upstream::CallKind::Write
+        let good = Good {
+            empty: Some(json!({ "ok": true })),
+            text: Some("text"),
         };
-        self.request_json_kind(method, path, query, body, kind)
-            .await
+        let answer = self.request(method, path, query, body).await?;
+        answer.json(good).await
     }
 
-    async fn request_json_kind(
+    /// All entities, one after the other, because there can be thousands.
+    pub async fn each_state(&self, each: impl FnMut(Value) + Send) -> Result<(), McpError> {
+        let answer = self.request(Method::GET, "/api/states", &[], None).await?;
+        answer.each(each).await
+    }
+
+    async fn request(
         &self,
         method: Method,
         path: &str,
         query: &[(&str, String)],
         body: Option<&Value>,
-        kind: mcp_core::upstream::CallKind,
-    ) -> Result<Value, McpError> {
+    ) -> Result<Answer, McpError> {
+        let kind = match path {
+            "/api/config/core/check_config" => CallKind::Read,
+            _ => kind_for_method(&method),
+        };
         let url = format!("{}{}", self.config.base_url, path);
         let mut req = self
             .http
@@ -58,33 +67,23 @@ impl HomeAssistantClient {
             req = req.json(payload);
         }
 
-        let answer = mcp_core::upstream::send(req, kind).await?;
-        if answer.status == 404 {
-            return Err(McpError::NotFound(
-                "Home Assistant resource not found".to_string(),
-            ));
+        let answer = send("Home Assistant", req, kind).await?;
+        if answer.status() == 404 {
+            return Err(McpError::NotFound(format!(
+                "Home Assistant resource not found: {path}"
+            )));
         }
-        if !answer.success() {
-            return Err(McpError::Upstream {
-                status: answer.status,
-                message: sanitize_error_body(&answer.text),
-            });
-        }
-        if answer.text.trim_start().starts_with('<') {
-            return Err(McpError::Upstream {
-                status: answer.status,
-                message: "Home Assistant answered with a web page, not with data".to_string(),
-            });
-        }
-        mcp_core::upstream::parse_json(&answer, kind, json!({ "ok": true }))
+        answer.success(sanitize_error_body).await
     }
 
+    /// For an answer in plain text. It can be empty: a template without a result, a log without an
+    /// entry.
     pub async fn request_text(
         &self,
         method: Method,
         path: &str,
         body: Option<&Value>,
-    ) -> Result<String, McpError> {
+    ) -> Result<Answer, McpError> {
         let url = format!("{}{}", self.config.base_url, path);
         let mut req = self
             .http
@@ -95,27 +94,14 @@ impl HomeAssistantClient {
             req = req.json(payload);
         }
 
-        let kind = mcp_core::upstream::CallKind::Read;
-        let answer = mcp_core::upstream::send(req, kind).await?;
-        if !answer.success() {
-            return Err(McpError::Upstream {
-                status: answer.status,
-                message: sanitize_error_body(&answer.text),
-            });
-        }
-        mcp_core::upstream::parse_text(&answer, kind)
+        let answer = send("Home Assistant", req, CallKind::Read).await?;
+        answer.success(sanitize_error_body).await
     }
 
     pub async fn check_health(&self) -> bool {
-        self.request_json_kind(
-            Method::GET,
-            "/api/",
-            &[],
-            None,
-            mcp_core::upstream::CallKind::Health,
-        )
-        .await
-        .is_ok()
+        self.request_json(Method::GET, "/api/", &[], None)
+            .await
+            .is_ok()
     }
 
     pub fn owner_devices(&self) -> &[String] {

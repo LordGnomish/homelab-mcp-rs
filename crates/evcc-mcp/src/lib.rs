@@ -18,7 +18,7 @@ mod tests {
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::server::{build_router, ServerConfig};
     use mcp_core::test_support::{
-        assert_answers, assert_cut_off_answers, CutOffUpstream, MarkedUpstream,
+        assert_answers, assert_broken_answers, assert_health, BrokenUpstream, MarkedUpstream,
         R5_SECRET_MARKER as MARKER,
     };
     use serde_json::{json, Value};
@@ -797,6 +797,7 @@ mod tests {
         let sent = sent.request(reqwest::Method::POST, "/api/prioritysoc/50", &[], false);
         let error = sent.await.unwrap_err();
         assert!(matches!(error, mcp_core::error::McpError::NotSent(_)));
+        assert!(!error.to_string().contains("may have been made"));
     }
 
     #[tokio::test]
@@ -1231,10 +1232,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cut_off_answer_is_an_error_and_no_write_follows() {
-        let upstream = CutOffUpstream::spawn().await;
-        let (reg, _) =
+    async fn a_broken_answer_is_an_error_and_no_write_follows() {
+        let upstream = BrokenUpstream::spawn().await;
+        let (reg, client) =
             build_test_registry(upstream.base.clone(), None, AuditLogger::new(SERVICE_NAME));
-        assert_cut_off_answers(SERVICE_NAME, &reg, &upstream).await;
+        // evcc itself says OK there, as plain text.
+        assert_health(&EvccHealthProbe::new(client), &upstream, &["", "OK\n"]).await;
+        let plan = json!({ "vehicle_name": "car1", "target_soc": 80, "target_time": "2030-01-01T07:00:00Z" });
+        assert_broken_answers(&reg, &upstream, &[("set_vehicle_plan", plan)]).await;
     }
 }
