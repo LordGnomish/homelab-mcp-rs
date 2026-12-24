@@ -23,7 +23,7 @@ const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
 fn re_email() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
+        Regex::new(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
             .expect("valid email regex")
     })
 }
@@ -209,11 +209,26 @@ pub fn validate_iso_date_to_imap(field: &str, value: &str) -> Result<String, Mcp
     ))
 }
 
+fn email_entry_is_single_address(value: &str) -> bool {
+    if value.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ';' | '<' | '>' | '(' | ')' | '[' | ']' | '\\' | '"' | ':'
+            )
+    }) {
+        return false;
+    }
+    value.bytes().filter(|b| *b == b'@').count() == 1
+}
+
 /// Validate a single RFC 5322 email address (strictly rejecting CR/LF/control/header syntax).
+/// Each value is exactly one address: no lists, display names, or angle brackets.
 pub fn validate_email_address(field: &str, raw: &str) -> Result<String, McpError> {
     if raw.chars().any(|c| c.is_control()) {
         return Err(McpError::Validation(format!(
-            "'{field}' must not contain whitespace or control characters"
+            "'{field}' must be exactly one email address"
         )));
     }
     let trimmed = raw.trim();
@@ -222,9 +237,9 @@ pub fn validate_email_address(field: &str, raw: &str) -> Result<String, McpError
             "'{field}' must be a valid email address (1..=254 chars)"
         )));
     }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if !email_entry_is_single_address(trimmed) {
         return Err(McpError::Validation(format!(
-            "'{field}' must not contain whitespace or control characters"
+            "'{field}' must be exactly one email address"
         )));
     }
     if !re_email().is_match(trimmed) {
@@ -235,7 +250,7 @@ pub fn validate_email_address(field: &str, raw: &str) -> Result<String, McpError
     Ok(trimmed.to_string())
 }
 
-/// Validate a list of email addresses.
+/// Validate a list of email addresses. Each entry is exactly one address.
 pub fn validate_email_list(
     field: &str,
     addrs: &[String],
@@ -455,4 +470,54 @@ pub fn strip_html_to_text(html: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     re_multi_nl.replace_all(cleaned.trim(), "\n\n").into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receiver_list_entries_must_be_exactly_one_address() {
+        assert_eq!(
+            validate_email_address("to", "alice@example.com").unwrap(),
+            "alice@example.com"
+        );
+        assert_eq!(
+            validate_email_list(
+                "to",
+                &[
+                    "alice@example.com".to_string(),
+                    "bob.smith+tag@example.com".to_string()
+                ],
+                true
+            )
+            .unwrap(),
+            vec![
+                "alice@example.com".to_string(),
+                "bob.smith+tag@example.com".to_string()
+            ]
+        );
+
+        for bad in [
+            "alice@example.com,bob@example.com",
+            "alice@example.com;bob@example.com",
+            "alice@example.com, bob@example.com",
+            "Alice <alice@example.com>",
+            "<alice@example.com>",
+            "alice@example.com\r\nBcc: other@example.com",
+            "alice@example.com\nCc: other@example.com",
+            "alice@example.com\tbob@example.com",
+            "alice@@example.com",
+            "not-an-email",
+        ] {
+            assert!(
+                validate_email_address("to", bad).is_err(),
+                "must reject {bad:?}"
+            );
+            assert!(
+                validate_email_list("cc", &[bad.to_string()], false).is_err(),
+                "list must reject {bad:?}"
+            );
+        }
+    }
 }

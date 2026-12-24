@@ -1,7 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mail_parser::{Address, HeaderValue, MessageParser, MimeHeaders};
+use base64::Engine;
+use mail_parser::{Address, HeaderValue, MessageParser};
 use mcp_core::error::McpError;
 use rustls::ClientConfig;
 use serde::Serialize;
@@ -323,6 +324,430 @@ fn format_uid_range(start: u32, end: u32) -> String {
     }
 }
 
+fn utf7_err() -> McpError {
+    McpError::Validation("mailbox name is not valid IMAP modified UTF-7".to_string())
+}
+
+fn modified_utf7_b64_encode(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD
+        .encode(bytes)
+        .trim_end_matches('=')
+        .replace('/', ",")
+}
+
+fn modified_utf7_b64_decode(input: &str) -> Result<Vec<u8>, McpError> {
+    if input.is_empty()
+        || !input
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b',')
+    {
+        return Err(utf7_err());
+    }
+    let mut padded = input.replace(',', "/");
+    while padded.len() % 4 != 0 {
+        padded.push('=');
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(padded.as_bytes())
+        .map_err(|_| utf7_err())
+}
+
+fn flush_utf7_run(run: &mut String, out: &mut String) {
+    if run.is_empty() {
+        return;
+    }
+    let mut bytes = Vec::with_capacity(run.len() * 2);
+    for unit in run.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_be_bytes());
+    }
+    out.push('&');
+    out.push_str(&modified_utf7_b64_encode(&bytes));
+    out.push('-');
+    run.clear();
+}
+
+/// Encode a Unicode mailbox name as IMAP modified UTF-7 (RFC 3501 §5.1.3).
+pub fn encode_imap_utf7(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut run = String::new();
+    for ch in name.chars() {
+        if ch == '&' {
+            flush_utf7_run(&mut run, &mut out);
+            out.push_str("&-");
+        } else if ch.is_ascii() && (' '..='~').contains(&ch) {
+            flush_utf7_run(&mut run, &mut out);
+            out.push(ch);
+        } else {
+            run.push(ch);
+        }
+    }
+    flush_utf7_run(&mut run, &mut out);
+    out
+}
+
+/// Decode an IMAP modified UTF-7 mailbox name to Unicode (RFC 3501 §5.1.3).
+pub fn decode_imap_utf7(name: &str) -> Result<String, McpError> {
+    let mut out = String::with_capacity(name.len());
+    let mut chars = name.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '&' {
+            if ch.is_ascii() && (' '..='~').contains(&ch) {
+                out.push(ch);
+                continue;
+            }
+            return Err(utf7_err());
+        }
+        if chars.peek() == Some(&'-') {
+            chars.next();
+            out.push('&');
+            continue;
+        }
+        let mut b64 = String::new();
+        loop {
+            match chars.next() {
+                Some('-') => break,
+                Some(c) => b64.push(c),
+                None => return Err(utf7_err()),
+            }
+        }
+        let bytes = modified_utf7_b64_decode(&b64)?;
+        if bytes.len() % 2 != 0 {
+            return Err(utf7_err());
+        }
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        let decoded = String::from_utf16(&units).map_err(|_| utf7_err())?;
+        if decoded
+            .chars()
+            .any(|c| c == '&' || (c.is_ascii() && (' '..='~').contains(&c)))
+        {
+            return Err(utf7_err());
+        }
+        out.push_str(&decoded);
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+enum ImapVal {
+    Nil,
+    Atom(String),
+    Str(String),
+    List(Vec<ImapVal>),
+}
+
+impl ImapVal {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Atom(s) | Self::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_usize(&self) -> Option<usize> {
+        self.as_str()?.parse().ok()
+    }
+}
+
+fn skip_imap_ws(input: &str, i: &mut usize) {
+    while let Some(ch) = input[*i..].chars().next() {
+        if ch == ' ' || ch == '\t' {
+            *i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+}
+
+fn parse_imap_quoted_at(input: &str, i: &mut usize) -> Option<String> {
+    let mut chars = input[*i..].chars();
+    if chars.next()? != '"' {
+        return None;
+    }
+    *i += 1;
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in chars {
+        *i += ch.len_utf8();
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn parse_imap_value(input: &str, i: &mut usize) -> Option<ImapVal> {
+    skip_imap_ws(input, i);
+    let rest = input.get(*i..)?;
+    let first = rest.chars().next()?;
+    if first == '(' {
+        *i += 1;
+        let mut items = Vec::new();
+        loop {
+            skip_imap_ws(input, i);
+            if input.get(*i..)?.starts_with(')') {
+                *i += 1;
+                return Some(ImapVal::List(items));
+            }
+            items.push(parse_imap_value(input, i)?);
+        }
+    }
+    if first == '"' {
+        return parse_imap_quoted_at(input, i).map(ImapVal::Str);
+    }
+    let start = *i;
+    while let Some(ch) = input[*i..].chars().next() {
+        if ch.is_ascii_alphanumeric()
+            || matches!(
+                ch,
+                '!' | '#'
+                    | '$'
+                    | '&'
+                    | '\''
+                    | '*'
+                    | '+'
+                    | '-'
+                    | '.'
+                    | '/'
+                    | '='
+                    | '?'
+                    | '^'
+                    | '_'
+                    | '`'
+                    | '{'
+                    | '|'
+                    | '}'
+                    | '~'
+                    | '@'
+            )
+        {
+            *i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if *i == start {
+        return None;
+    }
+    let atom = input[start..*i].to_string();
+    if atom.eq_ignore_ascii_case("NIL") {
+        Some(ImapVal::Nil)
+    } else {
+        Some(ImapVal::Atom(atom))
+    }
+}
+
+fn parse_imap_list_at(input: &str, start: usize) -> Option<ImapVal> {
+    let mut i = start;
+    parse_imap_value(input, &mut i)
+}
+
+fn imap_param_map(val: &ImapVal) -> Vec<(String, String)> {
+    let ImapVal::List(items) = val else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < items.len() {
+        if let (Some(k), Some(v)) = (items[i].as_str(), items[i + 1].as_str()) {
+            out.push((k.to_string(), v.to_string()));
+        }
+        i += 2;
+    }
+    out
+}
+
+fn param_lookup<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+}
+
+#[derive(Debug, Clone)]
+struct BodyLeaf {
+    media_type: String,
+    subtype: String,
+    charset: Option<String>,
+    encoding: String,
+    size_bytes: usize,
+    filename: Option<String>,
+    attachment: bool,
+}
+
+#[derive(Debug, Clone)]
+enum BodyNode {
+    Leaf(BodyLeaf),
+    Multipart { parts: Vec<BodyNode> },
+}
+
+fn parse_disposition(val: Option<&ImapVal>) -> (bool, Option<String>) {
+    let Some(ImapVal::List(items)) = val else {
+        return (false, None);
+    };
+    let kind = items.first().and_then(ImapVal::as_str).unwrap_or("");
+    let attachment = kind.eq_ignore_ascii_case("ATTACHMENT");
+    let filename = items
+        .get(1)
+        .map(imap_param_map)
+        .and_then(|params| param_lookup(&params, "FILENAME").map(ToString::to_string));
+    (attachment, filename)
+}
+
+fn parse_body_node(val: &ImapVal) -> Option<BodyNode> {
+    let ImapVal::List(items) = val else {
+        return None;
+    };
+    if items.is_empty() {
+        return None;
+    }
+    if items.iter().all(|item| matches!(item, ImapVal::List(_)))
+        || (items.len() >= 2
+            && items[..items.len() - 1]
+                .iter()
+                .all(|item| matches!(item, ImapVal::List(_)))
+            && items.last().and_then(ImapVal::as_str).is_some())
+    {
+        let mut parts = Vec::new();
+        for item in items {
+            if matches!(item, ImapVal::List(_)) {
+                parts.push(parse_body_node(item)?);
+            } else {
+                break;
+            }
+        }
+        if !parts.is_empty() {
+            return Some(BodyNode::Multipart { parts });
+        }
+    }
+
+    let media_type = items.first()?.as_str()?.to_ascii_uppercase();
+    let subtype = items.get(1)?.as_str()?.to_ascii_uppercase();
+    let params = items.get(2).map(imap_param_map).unwrap_or_default();
+    let encoding = items
+        .get(5)
+        .and_then(ImapVal::as_str)
+        .unwrap_or("7BIT")
+        .to_ascii_uppercase();
+    let size_bytes = items.get(6).and_then(ImapVal::as_usize).unwrap_or(0);
+    let is_text = media_type == "TEXT";
+    let ext_base = if media_type == "MESSAGE" && subtype == "RFC822" {
+        9
+    } else if is_text {
+        8
+    } else {
+        7
+    };
+    let (disp_attach, disp_name) = parse_disposition(items.get(ext_base + 1));
+    let filename = disp_name.or_else(|| param_lookup(&params, "NAME").map(ToString::to_string));
+    let attachment = disp_attach || !is_text;
+    Some(BodyNode::Leaf(BodyLeaf {
+        media_type,
+        subtype,
+        charset: param_lookup(&params, "CHARSET").map(ToString::to_string),
+        encoding,
+        size_bytes,
+        filename,
+        attachment,
+    }))
+}
+
+fn collect_body_leaves(node: &BodyNode, prefix: &str, out: &mut Vec<(String, BodyLeaf)>) {
+    match node {
+        BodyNode::Leaf(leaf) => {
+            let part = if prefix.is_empty() {
+                "1".to_string()
+            } else {
+                prefix.to_string()
+            };
+            out.push((part, leaf.clone()));
+        }
+        BodyNode::Multipart { parts } => {
+            for (idx, child) in parts.iter().enumerate() {
+                let part = if prefix.is_empty() {
+                    (idx + 1).to_string()
+                } else {
+                    format!("{prefix}.{}", idx + 1)
+                };
+                collect_body_leaves(child, &part, out);
+            }
+        }
+    }
+}
+
+fn extract_bodystructure(meta: &str) -> Option<BodyNode> {
+    let upper = meta.to_ascii_uppercase();
+    let idx = upper.find("BODYSTRUCTURE ")?;
+    let start = meta[idx + 14..].find('(')? + idx + 14;
+    parse_body_node(&parse_imap_list_at(meta, start)?)
+}
+
+fn sanitize_mime_token(value: &str, fallback: &str) -> String {
+    if !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+    {
+        value.to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
+fn decode_text_part(leaf: &BodyLeaf, raw: &[u8]) -> Option<String> {
+    let media = sanitize_mime_token(&leaf.media_type, "TEXT");
+    let subtype = sanitize_mime_token(&leaf.subtype, "PLAIN");
+    let encoding = sanitize_mime_token(&leaf.encoding, "7BIT");
+    let charset = sanitize_mime_token(leaf.charset.as_deref().unwrap_or("UTF-8"), "UTF-8");
+    let mut synthetic = format!(
+        "Content-Type: {media}/{subtype}; charset=\"{charset}\"\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n"
+    )
+    .into_bytes();
+    synthetic.extend_from_slice(raw);
+    let parsed = MessageParser::default().parse(&synthetic)?;
+    if leaf.subtype.eq_ignore_ascii_case("HTML") {
+        parsed
+            .body_html(0)
+            .map(|html| html.into_owned())
+            .or_else(|| parsed.body_text(0).map(|text| text.into_owned()))
+    } else {
+        parsed
+            .body_text(0)
+            .map(|text| text.into_owned())
+            .or_else(|| parsed.body_html(0).map(|html| html.into_owned()))
+    }
+}
+
+fn attachment_from_leaf(leaf: &BodyLeaf) -> AttachmentMeta {
+    AttachmentMeta {
+        filename: leaf
+            .filename
+            .clone()
+            .unwrap_or_else(|| "unnamed-attachment".to_string()),
+        mime_type: format!(
+            "{}/{}",
+            leaf.media_type.to_ascii_lowercase(),
+            leaf.subtype.to_ascii_lowercase()
+        ),
+        size_bytes: leaf.size_bytes,
+    }
+}
+
+fn is_body_text_leaf(leaf: &BodyLeaf) -> bool {
+    !leaf.attachment
+        && leaf.media_type == "TEXT"
+        && (leaf.subtype == "PLAIN" || leaf.subtype == "HTML")
+}
+
 /// Split UIDs into IMAP command chunks of at most `chunk_size`.
 pub fn chunk_uids(uids: &[u32], chunk_size: usize) -> Vec<Vec<u32>> {
     if uids.is_empty() || chunk_size == 0 {
@@ -590,13 +1015,7 @@ impl ImapSession {
     }
 
     fn encode_mailbox_arg(mailbox: &str) -> Result<String, McpError> {
-        if mailbox.is_ascii() {
-            format_imap_quoted(mailbox)
-        } else {
-            Err(McpError::Validation(
-                "Non-ASCII mailbox names should be passed via literal".to_string(),
-            ))
-        }
+        format_imap_quoted(&encode_imap_utf7(mailbox))
     }
 
     async fn mailbox_command(
@@ -604,12 +1023,8 @@ impl ImapSession {
         verb: &str,
         mailbox: &str,
     ) -> Result<CommandResponse, McpError> {
-        if let Ok(quoted) = Self::encode_mailbox_arg(mailbox) {
-            self.command(&format!("{verb} {quoted}")).await
-        } else {
-            self.command_with_literals(&[format!("{verb} "), String::new()], &[mailbox.as_bytes()])
-                .await
-        }
+        let quoted = Self::encode_mailbox_arg(mailbox)?;
+        self.command(&format!("{verb} {quoted}")).await
     }
 
     pub async fn list_mailboxes(&mut self) -> Result<Vec<MailboxInfo>, McpError> {
@@ -625,16 +1040,10 @@ impl ImapSession {
             if !mb.selectable {
                 continue;
             }
-            let status_resp = if let Ok(quoted) = Self::encode_mailbox_arg(&mb.name) {
-                self.command(&format!("STATUS {quoted} (MESSAGES UNSEEN)"))
-                    .await
-            } else {
-                self.command_with_literals(
-                    &["STATUS ".to_string(), " (MESSAGES UNSEEN)".to_string()],
-                    &[mb.name.as_bytes()],
-                )
-                .await
-            };
+            let quoted = Self::encode_mailbox_arg(&mb.name)?;
+            let status_resp = self
+                .command(&format!("STATUS {quoted} (MESSAGES UNSEEN)"))
+                .await;
             if let Ok(sr) = status_resp {
                 for item in &sr.untagged {
                     if let Some((messages, unseen)) = parse_status_counts(&item.lines.join(" ")) {
@@ -650,15 +1059,8 @@ impl ImapSession {
     }
 
     pub async fn mailbox_exists(&mut self, mailbox: &str) -> Result<bool, McpError> {
-        let resp = if let Ok(quoted) = Self::encode_mailbox_arg(mailbox) {
-            self.command(&format!(r#"LIST "" {quoted}"#)).await?
-        } else {
-            self.command_with_literals(
-                &[r#"LIST "" "#.to_string(), String::new()],
-                &[mailbox.as_bytes()],
-            )
-            .await?
-        };
+        let quoted = Self::encode_mailbox_arg(mailbox)?;
+        let resp = self.command(&format!(r#"LIST "" {quoted}"#)).await?;
         Ok(resp
             .untagged
             .iter()
@@ -834,16 +1236,74 @@ impl ImapSession {
     ) -> Result<FullMessage, McpError> {
         let examine = self.mailbox_command("EXAMINE", mailbox).await?;
         let uid_validity = require_uid_validity(&examine)?;
-        let cmd = format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])");
+        let cmd = format!(
+            "UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])"
+        );
         let resp = self.command(&cmd).await?;
-        for item in &resp.untagged {
-            if let Some(msg) = parse_fetch_full(mailbox, uid, uid_validity, item, max_body_bytes) {
-                return Ok(msg);
+        let Some(item) = resp.untagged.iter().find(|item| {
+            item.lines
+                .join(" ")
+                .to_ascii_uppercase()
+                .contains(" FETCH ")
+        }) else {
+            return Err(McpError::Validation(format!(
+                "Message UID {uid} not found in mailbox '{mailbox}'"
+            )));
+        };
+        let meta = item.lines.join(" ");
+        if parse_fetch_uid(&meta) != Some(uid) {
+            return Err(McpError::Validation(format!(
+                "Message UID {uid} not found in mailbox '{mailbox}'"
+            )));
+        }
+        let structure = extract_bodystructure(&meta).ok_or_else(|| {
+            upstream_err("IMAP FETCH did not return a usable BODYSTRUCTURE".to_string())
+        })?;
+        let mut leaves = Vec::new();
+        collect_body_leaves(&structure, "", &mut leaves);
+
+        let text_part = leaves
+            .iter()
+            .find(|(_, leaf)| is_body_text_leaf(leaf) && leaf.subtype == "PLAIN")
+            .or_else(|| {
+                leaves
+                    .iter()
+                    .find(|(_, leaf)| is_body_text_leaf(leaf) && leaf.subtype == "HTML")
+            })
+            .map(|(part, leaf)| (part.clone(), leaf.clone()));
+
+        let mut text_bytes = Vec::new();
+        if let Some((part, _)) = &text_part {
+            let part_cmd = format!("UID FETCH {uid} (BODY.PEEK[{part}])");
+            let part_resp = self.command(&part_cmd).await?;
+            if let Some(part_item) = part_resp
+                .untagged
+                .iter()
+                .find(|part_item| parse_fetch_uid(&part_item.lines.join(" ")) == Some(uid))
+            {
+                if let Some(bytes) = part_item.literals.first() {
+                    text_bytes = bytes.clone();
+                }
             }
         }
-        Err(McpError::Validation(format!(
-            "Message UID {uid} not found in mailbox '{mailbox}'"
-        )))
+
+        parse_fetch_full(
+            mailbox,
+            uid,
+            uid_validity,
+            item,
+            FetchedText {
+                leaves: &leaves,
+                text_leaf: text_part.as_ref().map(|(_, leaf)| leaf),
+                text_bytes: &text_bytes,
+                max_body_bytes,
+            },
+        )
+        .ok_or_else(|| {
+            McpError::Validation(format!(
+                "Message UID {uid} not found in mailbox '{mailbox}'"
+            ))
+        })
     }
 
     pub async fn append_draft(
@@ -851,23 +1311,13 @@ impl ImapSession {
         drafts_mailbox: &str,
         rfc5322_bytes: &[u8],
     ) -> Result<DraftResult, McpError> {
-        let resp = if let Ok(quoted) = Self::encode_mailbox_arg(drafts_mailbox) {
-            self.command_with_literals(
+        let quoted = Self::encode_mailbox_arg(drafts_mailbox)?;
+        let resp = self
+            .command_with_literals(
                 &[format!("APPEND {quoted} (\\Draft \\Seen) "), String::new()],
                 &[rfc5322_bytes],
             )
-            .await?
-        } else {
-            self.command_with_literals(
-                &[
-                    "APPEND ".to_string(),
-                    " (\\Draft \\Seen) ".to_string(),
-                    String::new(),
-                ],
-                &[drafts_mailbox.as_bytes(), rfc5322_bytes],
-            )
-            .await?
-        };
+            .await?;
 
         let (uid_validity, uid) = parse_appenduid(&resp.status_line);
         Ok(DraftResult {
@@ -994,16 +1444,9 @@ impl ImapSession {
         destination_mailbox: &str,
     ) -> Result<Vec<u32>, McpError> {
         let uid_set = format_uid_set(chunk);
-        if let Ok(dest_quoted) = Self::encode_mailbox_arg(destination_mailbox) {
-            self.command(&format!("UID MOVE {uid_set} {dest_quoted}"))
-                .await?;
-        } else {
-            self.command_with_literals(
-                &[format!("UID MOVE {uid_set} "), String::new()],
-                &[destination_mailbox.as_bytes()],
-            )
+        let dest_quoted = Self::encode_mailbox_arg(destination_mailbox)?;
+        self.command(&format!("UID MOVE {uid_set} {dest_quoted}"))
             .await?;
-        }
         let after = self.command(&format!("UID FETCH {uid_set} (UID)")).await?;
         Ok(fetched_uids(&after, chunk))
     }
@@ -1092,7 +1535,7 @@ fn parse_list_item(item: &UntaggedItem) -> Option<MailboxInfo> {
         )
     };
 
-    let name = if after_delim.starts_with('{') && !item.literals.is_empty() {
+    let wire_name = if after_delim.starts_with('{') && !item.literals.is_empty() {
         String::from_utf8_lossy(&item.literals[0]).to_string()
     } else if after_delim.starts_with('"') {
         unescape_imap_quoted(after_delim)?
@@ -1100,9 +1543,10 @@ fn parse_list_item(item: &UntaggedItem) -> Option<MailboxInfo> {
         after_delim.trim().to_string()
     };
 
-    if name.is_empty() {
+    if wire_name.is_empty() {
         return None;
     }
+    let name = decode_imap_utf7(&wire_name).ok()?;
 
     Some(MailboxInfo {
         name,
@@ -1379,12 +1823,30 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> (String, bool) {
     (s[..end].to_string(), true)
 }
 
+fn header_bytes_for_parse(raw: &[u8]) -> Vec<u8> {
+    let mut headers = raw.to_vec();
+    if !headers.windows(4).any(|w| w == b"\r\n\r\n") {
+        if !headers.ends_with(b"\r\n") {
+            headers.extend_from_slice(b"\r\n");
+        }
+        headers.extend_from_slice(b"\r\n");
+    }
+    headers
+}
+
+struct FetchedText<'a> {
+    leaves: &'a [(String, BodyLeaf)],
+    text_leaf: Option<&'a BodyLeaf>,
+    text_bytes: &'a [u8],
+    max_body_bytes: usize,
+}
+
 fn parse_fetch_full(
     mailbox: &str,
     requested_uid: u32,
     uid_validity: u32,
     item: &UntaggedItem,
-    max_body_bytes: usize,
+    fetched: FetchedText<'_>,
 ) -> Option<FullMessage> {
     let meta = item.lines.join(" ");
     if !meta.to_ascii_uppercase().contains(" FETCH ") {
@@ -1397,21 +1859,21 @@ fn parse_fetch_full(
     let internal_date = parse_fetch_internal_date(&meta);
     let size_bytes = parse_fetch_size(&meta);
 
-    let raw_message = item.literals.first()?;
-    let parsed = MessageParser::default().parse(raw_message)?;
+    let raw_headers = header_bytes_for_parse(item.literals.first()?);
+    let parsed = MessageParser::default().parse(&raw_headers)?;
 
-    let plain_part = parsed
-        .text_bodies()
-        .find(|p| p.is_content_type("text", "plain"))
-        .and_then(|p| p.text_contents());
-    let (raw_body, body_source) = if let Some(text) = plain_part {
-        (text.to_string(), "text/plain".to_string())
-    } else if let Some(html) = parsed.body_html(0) {
-        (strip_html_to_text(&html), "text/html_stripped".to_string())
-    } else {
-        (String::new(), "empty".to_string())
+    let (raw_body, body_source) = match fetched.text_leaf {
+        Some(leaf) if leaf.subtype == "PLAIN" => (
+            decode_text_part(leaf, fetched.text_bytes).unwrap_or_default(),
+            "text/plain".to_string(),
+        ),
+        Some(leaf) if leaf.subtype == "HTML" => {
+            let html = decode_text_part(leaf, fetched.text_bytes).unwrap_or_default();
+            (strip_html_to_text(&html), "text/html_stripped".to_string())
+        }
+        _ => (String::new(), "empty".to_string()),
     };
-    let (body_text, body_truncated) = truncate_utf8(&raw_body, max_body_bytes);
+    let (body_text, body_truncated) = truncate_utf8(&raw_body, fetched.max_body_bytes);
 
     let in_reply_to = match parsed.in_reply_to() {
         HeaderValue::Text(s) => Some(s.to_string()),
@@ -1419,29 +1881,12 @@ fn parse_fetch_full(
         _ => None,
     };
 
-    let mut attachments = Vec::new();
-    for att in parsed.attachments() {
-        let filename = att
-            .attachment_name()
-            .unwrap_or("unnamed-attachment")
-            .to_string();
-        let mime_type = att
-            .content_type()
-            .map(|ct| {
-                if let Some(sub) = ct.subtype() {
-                    format!("{}/{sub}", ct.ctype())
-                } else {
-                    ct.ctype().to_string()
-                }
-            })
-            .unwrap_or_else(|| "application/octet-stream".to_string());
-        let size_bytes = att.contents().len();
-        attachments.push(AttachmentMeta {
-            filename,
-            mime_type,
-            size_bytes,
-        });
-    }
+    let attachments = fetched
+        .leaves
+        .iter()
+        .filter(|(_, leaf)| leaf.attachment || !is_body_text_leaf(leaf))
+        .map(|(_, leaf)| attachment_from_leaf(leaf))
+        .collect();
 
     Some(FullMessage {
         uid,
@@ -1544,5 +1989,59 @@ mod tests {
         }
         let two = lines(&["* OK [UIDVALIDITY 7] old", "* OK [UIDVALIDITY 8] new"]);
         assert_eq!(parse_uid_validity(&two), None);
+    }
+
+    #[test]
+    fn imap_modified_utf7_round_trips_non_ascii_folder_names() {
+        for name in [
+            "INBOX",
+            "Rechnungen/Übersicht",
+            "Arşiv",
+            "Foo&Bar",
+            "A&B/Übersicht",
+            "~peter/mail/台北/日本語",
+        ] {
+            let encoded = encode_imap_utf7(name);
+            assert!(
+                encoded.is_ascii(),
+                "{name} must encode to ASCII, got {encoded}"
+            );
+            assert_eq!(decode_imap_utf7(&encoded).unwrap(), name);
+        }
+        assert_eq!(
+            encode_imap_utf7("Rechnungen/Übersicht"),
+            "Rechnungen/&ANw-bersicht"
+        );
+        assert_eq!(encode_imap_utf7("Arşiv"), "Ar&AV8-iv");
+        assert_eq!(encode_imap_utf7("Foo&Bar"), "Foo&-Bar");
+        assert_eq!(
+            encode_imap_utf7("~peter/mail/台北/日本語"),
+            "~peter/mail/&U,BTFw-/&ZeVnLIqe-"
+        );
+        assert_eq!(decode_imap_utf7("Foo&-Bar").unwrap(), "Foo&Bar");
+        assert!(decode_imap_utf7("&Jjo!").is_err());
+        assert!(decode_imap_utf7("plain&").is_err());
+    }
+
+    #[test]
+    fn bodystructure_selects_text_parts_and_skips_attachments() {
+        let mixed = r#"BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 46 1)("APPLICATION" "PDF" ("NAME" "invoice.pdf") NIL NIL "BASE64" 12 NIL ("ATTACHMENT" ("FILENAME" "invoice.pdf"))) "MIXED")"#;
+        let node = extract_bodystructure(mixed).expect("mixed structure");
+        let mut leaves = Vec::new();
+        collect_body_leaves(&node, "", &mut leaves);
+        assert_eq!(leaves.len(), 2);
+        assert_eq!(leaves[0].0, "1");
+        assert!(is_body_text_leaf(&leaves[0].1));
+        assert_eq!(leaves[1].0, "2");
+        assert!(leaves[1].1.attachment);
+        assert_eq!(leaves[1].1.filename.as_deref(), Some("invoice.pdf"));
+
+        let html = r#"BODYSTRUCTURE ("TEXT" "HTML" ("CHARSET" "utf-8") NIL NIL "7BIT" 102 4)"#;
+        let node = extract_bodystructure(html).expect("html structure");
+        let mut leaves = Vec::new();
+        collect_body_leaves(&node, "", &mut leaves);
+        assert_eq!(leaves[0].0, "1");
+        assert_eq!(leaves[0].1.subtype, "HTML");
+        assert!(is_body_text_leaf(&leaves[0].1));
     }
 }
