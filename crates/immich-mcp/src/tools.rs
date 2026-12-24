@@ -70,10 +70,6 @@ const ALBUM_FIELDS: &[&str] = &[
     "albumUsers.user.{id,name,email}",
     "contributorCounts.{userId,assetCount}",
 ];
-/// How many album assets one `get_album` answer may hold. The rest is reported as cut off.
-const MAX_ALBUM_ASSETS: usize = 1000;
-const ALBUM_ASSET_PAGE: i64 = 100;
-const MAX_ALBUM_ASSET_PAGES: i64 = 20;
 const ASSET_FIELDS: &[&str] = &[
     "id",
     "type",
@@ -196,7 +192,6 @@ impl ToolHandler for GetStorageStatsTool {
                 "usage",
                 "usagePhotos",
                 "usageVideos",
-                "usageRaw",
                 "usageByUser.{userId,userName,photos,videos,usage,usagePhotos,usageVideos}",
                 "usageByUser.quotaSizeInBytes",
             ],
@@ -249,7 +244,8 @@ impl ToolHandler for GetAlbumTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "get_album".to_string(),
-            description: "Fetch details and assets for a single Immich album by UUID.".to_string(),
+            description: "Fetch a single Immich album by UUID, without its assets. `search_assets` with `album_id` finds them, `assetCount` says how many there are in all."
+                .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -265,89 +261,8 @@ impl ToolHandler for GetAlbumTool {
         let id = validate_uuid(req_str(&args, "album_id")?, "album_id")?;
         let path = format!("/api/albums/{id}");
         let raw = self.0.request(Method::GET, &path, &[], None).await?;
-        if raw.get("id").and_then(|v| v.as_str()).is_none() {
-            return Err(McpError::Upstream {
-                status: 502,
-                message: "Immich did not return the album".to_string(),
-            });
-        }
-        let mut album = project(raw, ALBUM_FIELDS);
-        let (assets, truncated) = album_assets(&self.0, &id).await?;
-        let shown = project(Value::Array(assets), ASSET_FIELDS);
-        if let Some(obj) = album.as_object_mut() {
-            obj.insert("assets".to_string(), shown);
-            obj.insert("assetsTruncated".to_string(), json!(truncated));
-        }
-        Ok(album)
+        Ok(project(raw, ALBUM_FIELDS))
     }
-}
-
-/// Album answers no longer carry `assets`. Immich 3 says to load them with metadata search.
-async fn album_assets(
-    client: &ImmichClient,
-    album_id: &str,
-) -> Result<(Vec<Value>, bool), McpError> {
-    let mut items = Vec::new();
-    let mut page: i64 = 1;
-    let mut cursor: Option<String> = None;
-    for _ in 0..MAX_ALBUM_ASSET_PAGES {
-        let mut body = Map::new();
-        body.insert("albumIds".to_string(), json!([album_id]));
-        body.insert("size".to_string(), json!(ALBUM_ASSET_PAGE));
-        body.insert("withExif".to_string(), json!(true));
-        body.insert("withPeople".to_string(), json!(true));
-        if let Some(next) = cursor.as_deref() {
-            body.insert("cursor".to_string(), json!(next));
-        } else if page > 1 {
-            body.insert("page".to_string(), json!(page));
-        }
-        let payload = Value::Object(body);
-        let raw = client
-            .request(Method::POST, "/api/search/metadata", &[], Some(&payload))
-            .await?;
-        let page_items = raw
-            .pointer("/assets/items")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| McpError::Upstream {
-                status: 502,
-                message: "Immich did not return the album assets".to_string(),
-            })?;
-        for item in page_items {
-            if items.len() >= MAX_ALBUM_ASSETS {
-                return Ok((items, true));
-            }
-            items.push(item.clone());
-        }
-        if let Some(next) = raw
-            .pointer("/assets/nextCursor")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            cursor = Some(next.to_string());
-            continue;
-        }
-        if let Some(next) = next_page_token(raw.pointer("/assets/nextPage")) {
-            page = next;
-            cursor = None;
-            continue;
-        }
-        return Ok((items, false));
-    }
-    Ok((items, true))
-}
-
-fn next_page_token(value: Option<&Value>) -> Option<i64> {
-    let value = value?;
-    if value.is_null() {
-        return None;
-    }
-    if let Some(n) = value.as_i64() {
-        return (n > 1).then_some(n);
-    }
-    value
-        .as_str()
-        .and_then(|s| s.parse::<i64>().ok())
-        .filter(|n| *n > 1)
 }
 
 // 6. search_assets
@@ -358,12 +273,13 @@ impl ToolHandler for SearchAssetsTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "search_assets".to_string(),
-            description: "Search Immich assets using CLIP smart search (when query is set) or metadata search."
+            description: "Search Immich assets using CLIP smart search (when query is set) or metadata search. One answer is one page: if `nextPage` or `nextCursor` is not null there are more, so ask again with the next `page`. `duration` is in milliseconds."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Semantic/CLIP search text" },
+                    "album_id": { "type": "string", "description": "Only assets of this album (UUID)" },
                     "city": { "type": "string" },
                     "country": { "type": "string" },
                     "taken_after": { "type": "string", "description": "ISO-8601 timestamp" },
@@ -387,6 +303,10 @@ impl ToolHandler for SearchAssetsTool {
                 body.insert("query".to_string(), Value::String(clean));
                 is_smart = true;
             }
+        }
+        if let Some(album) = opt_str(&args, "album_id")? {
+            let id = validate_uuid(album, "album_id")?;
+            body.insert("albumIds".to_string(), json!([id]));
         }
         if let Some(city) = opt_str(&args, "city")? {
             body.insert(
@@ -435,10 +355,13 @@ impl ToolHandler for SearchAssetsTool {
         }
         body.insert("page".to_string(), json!(page));
         body.insert("size".to_string(), json!(size));
+        // Place, camera and people come only on request. The smart search knows no people.
+        body.insert("withExif".to_string(), json!(true));
 
         let endpoint = if is_smart {
             "/api/search/smart"
         } else {
+            body.insert("withPeople".to_string(), json!(true));
             "/api/search/metadata"
         };
         let payload = Value::Object(body);
@@ -522,13 +445,14 @@ impl ToolHandler for GetTimelineBucketsTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "get_timeline_buckets".to_string(),
-            description: "Fetch Immich timeline buckets, grouped by month.".to_string(),
+            description: "Count Immich assets per timeline bucket. `timeBucket` is the first day of the bucket."
+                .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "visibility": {
                         "type": "string",
-                        "enum": ["ARCHIVE", "TIMELINE", "HIDDEN", "LOCKED"]
+                        "enum": ["archive", "timeline", "hidden", "locked"]
                     }
                 }
             }),
@@ -539,11 +463,6 @@ impl ToolHandler for GetTimelineBucketsTool {
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let mut query = Vec::new();
         if let Some(visibility) = opt_str(&args, "visibility")? {
-            if !matches!(visibility, "ARCHIVE" | "TIMELINE" | "HIDDEN" | "LOCKED") {
-                return Err(McpError::Validation(
-                    "visibility must be ARCHIVE, TIMELINE, HIDDEN, or LOCKED".to_string(),
-                ));
-            }
             query.push(("visibility".to_string(), visibility.to_string()));
         }
         let raw = self

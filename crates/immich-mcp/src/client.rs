@@ -1,13 +1,12 @@
 use async_trait::async_trait;
 use mcp_core::audit::AuditLogger;
 use mcp_core::error::McpError;
+use mcp_core::project::not_there;
 use mcp_core::server::HealthProbe;
 use mcp_core::tls::build_http_client;
 use mcp_core::upstream::{kind_for_method, send_json, CallKind, Good};
 use reqwest::Method;
 use serde_json::Value;
-
-use crate::version::{parse_server_version, require_supported};
 
 #[derive(Clone)]
 pub struct ImmichClient {
@@ -95,29 +94,18 @@ impl ImmichClient {
         send_json("Immich", req, kind, good).await
     }
 
-    /// Reads the Immich version and refuses a release this server is not written for.
-    pub async fn require_supported_version(&self) -> Result<(), McpError> {
-        let raw = self
+    /// The tools need Immich 3 or later. Only a version that is too old gives a `Config` error.
+    pub async fn check_version(&self) -> Result<(), McpError> {
+        let version = self
             .request(Method::GET, "/api/server/version", &[], None)
-            .await
-            .map_err(|_| McpError::Config("The Immich version could not be read".to_string()))?;
-        let (major, minor, patch) = parse_server_version(&raw)?;
-        require_supported(major, minor, patch)
-    }
-
-    /// Same check as [`Self::require_supported_version`], for the synchronous start of the program.
-    pub fn require_supported_version_at_start(&self) -> Result<(), McpError> {
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                tokio::task::block_in_place(|| handle.block_on(self.require_supported_version()))
-            }
-            Err(_) => {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| McpError::Internal(e.to_string()))?;
-                runtime.block_on(self.require_supported_version())
-            }
+            .await?;
+        match version["major"].as_u64() {
+            None => Err(not_there("version")),
+            Some(0..=2) => Err(McpError::Config(format!(
+                "Immich {}.{}.{} is too old, immich-mcp needs Immich 3 or later",
+                version["major"], version["minor"], version["patch"]
+            ))),
+            Some(_) => Ok(()),
         }
     }
 }
@@ -125,10 +113,6 @@ impl ImmichClient {
 #[async_trait]
 impl HealthProbe for ImmichClient {
     async fn check(&self) -> (bool, bool) {
-        let ok = self
-            .request(Method::GET, "/api/server/ping", &[], None)
-            .await
-            .is_ok();
-        (true, ok)
+        (true, self.check_version().await.is_ok())
     }
 }
