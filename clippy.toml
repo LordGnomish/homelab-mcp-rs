@@ -1,8 +1,6 @@
-# Answers of the upstreams are read only in mcp_core::upstream.
+# Requests go out only in mcp_core::upstream, so an answer can be read only there.
 disallowed-methods = [
-    { path = "reqwest::Response::text", reason = "read upstream answers only through mcp_core::upstream" },
-    { path = "reqwest::Response::text_with_charset", reason = "read upstream answers only through mcp_core::upstream" },
-    { path = "reqwest::Response::json", reason = "read upstream answers only through mcp_core::upstream" },
-    { path = "reqwest::Response::bytes", reason = "read upstream answers only through mcp_core::upstream" },
-    { path = "reqwest::Response::chunk", reason = "read upstream answers only through mcp_core::upstream" },
+    { path = "reqwest::RequestBuilder::send", reason = "use mcp_core::upstream" },
+    { path = "reqwest::Client::execute", reason = "use mcp_core::upstream" },
+    { path = "reqwest::get", reason = "use mcp_core::upstream" },
 ]

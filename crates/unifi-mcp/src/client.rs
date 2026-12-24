@@ -3,6 +3,7 @@ use mcp_core::audit::AuditLogger;
 use mcp_core::error::McpError;
 use mcp_core::server::HealthProbe;
 use mcp_core::tls::build_http_client;
+use mcp_core::upstream::{kind_for_method, send_json, CallKind, Good};
 use reqwest::Method;
 use serde_json::Value;
 
@@ -163,7 +164,7 @@ impl UniFiClient {
     ) -> Result<Value, McpError> {
         let (base, key) = self.require_local("local_request")?;
         let url = format!("{base}{path}");
-        let kind = mcp_core::upstream::kind_for_method(&method);
+        let kind = kind_for_method(&method);
         let mut req = self
             .http_local
             .request(method, &url)
@@ -175,7 +176,7 @@ impl UniFiClient {
         if let Some(body) = json_body {
             req = req.json(body);
         }
-        send_json(req, kind).await
+        gateway_json(req, kind).await
     }
 
     pub async fn cloud_get(
@@ -197,7 +198,7 @@ impl UniFiClient {
         if let Some(q) = query {
             req = req.query(q);
         }
-        send_json(req, mcp_core::upstream::CallKind::Read).await
+        gateway_json(req, CallKind::Read).await
     }
 
     pub async fn integration_get(
@@ -232,23 +233,20 @@ impl UniFiClient {
     }
 }
 
-async fn send_json(
-    req: reqwest::RequestBuilder,
-    kind: mcp_core::upstream::CallKind,
-) -> Result<Value, McpError> {
-    let answer = mcp_core::upstream::send(req, kind).await?;
-    if !answer.success() {
-        return Err(mcp_core::upstream::status_error(&answer));
-    }
-    let parsed = mcp_core::upstream::parse_json(&answer, kind, serde_json::json!({ "ok": true }))?;
+async fn gateway_json(req: reqwest::RequestBuilder, kind: CallKind) -> Result<Value, McpError> {
+    let good = Good {
+        empty: Some(serde_json::json!({ "ok": true })),
+        text: None,
+    };
+    let answer = send_json("the gateway", req, kind, good).await?;
     // The older part of the API can say no inside a 200.
-    if parsed.pointer("/meta/rc").and_then(Value::as_str) == Some("error") {
+    if answer.pointer("/meta/rc").and_then(Value::as_str) == Some("error") {
         return Err(McpError::Upstream {
-            status: answer.status,
-            message: format!("the gateway refused: {}", parsed["meta"]["msg"]),
+            status: 200,
+            message: format!("the gateway refused: {}", answer["meta"]["msg"]),
         });
     }
-    Ok(parsed)
+    Ok(answer)
 }
 
 #[async_trait]

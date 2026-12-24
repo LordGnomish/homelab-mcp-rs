@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use mcp_core::args::opt_i64;
 use mcp_core::error::McpError;
-use mcp_core::project::{project, project_named_list};
+use mcp_core::project::{not_there, project, project_named_list, take_list};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use serde_json::{json, Map, Value};
 
@@ -187,11 +187,7 @@ impl ToolHandler for GetStateTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        let state = self
-            .client
-            .request(Method::GET, "/api/state", &[], false)
-            .await?
-            .unwrap_or_else(|| json!({}));
+        let state = self.client.state().await?;
         Ok(project_named_list(
             state,
             "loadpoints",
@@ -222,17 +218,11 @@ impl ToolHandler for GetEnergySummaryTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        let state = self
-            .client
-            .request(Method::GET, "/api/state", &[], false)
-            .await?
-            .unwrap_or_else(|| json!({}));
+        let mut state = self.client.state().await?;
 
-        let loadpoints: Vec<Value> = state
-            .get("loadpoints")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
+        let loadpoints: Vec<Value> = take_list(state["loadpoints"].take(), "", "loadpoints")
+            .map(|list| {
+                list.into_iter()
                     .enumerate()
                     .map(|(idx, lp)| {
                         let vehicle_name = lp
@@ -268,10 +258,9 @@ impl ToolHandler for GetEnergySummaryTool {
                         })
                     })
                     .collect()
-            })
-            .unwrap_or_default();
+            })?;
 
-        Ok(json!({
+        let mut summary = json!({
             "site_title": state.get("siteTitle").cloned().unwrap_or(Value::Null),
             "evcc_version": state.get("version").cloned().unwrap_or(Value::Null),
             "currency": state.get("currency").cloned().unwrap_or(Value::Null),
@@ -286,8 +275,9 @@ impl ToolHandler for GetEnergySummaryTool {
             "tariff_grid": state.get("tariffGrid").cloned().unwrap_or(Value::Null),
             "tariff_feedin": state.get("tariffFeedIn").cloned().unwrap_or(Value::Null),
             "tariff_co2": state.get("tariffCo2").cloned().unwrap_or(Value::Null),
-            "loadpoints": loadpoints,
-        }))
+        });
+        summary["loadpoints"] = loadpoints.into();
+        Ok(summary)
     }
 }
 
@@ -312,33 +302,25 @@ impl ToolHandler for ListLoadpointsTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        let state = self
-            .client
-            .request(Method::GET, "/api/state", &[], false)
-            .await?
-            .unwrap_or_else(|| json!({}));
+        let state = self.client.state().await?;
 
-        let items: Vec<Value> = state
-            .get("loadpoints")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .enumerate()
-                    .map(|(idx, lp)| {
-                        let mut item = project(lp.clone(), LOADPOINT_FIELDS);
-                        if let Some(obj) = item.as_object_mut() {
-                            obj.insert("id".to_string(), json!(idx + 1));
-                        }
-                        item
-                    })
-                    .collect()
+        let items: Vec<Value> = take_list(state, "/loadpoints", "loadpoints")?
+            .into_iter()
+            .enumerate()
+            .map(|(idx, lp)| {
+                let mut item = project(lp, LOADPOINT_FIELDS);
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("id".to_string(), json!(idx + 1));
+                }
+                item
             })
-            .unwrap_or_default();
+            .collect();
 
-        Ok(json!({
-            "count": items.len(),
-            "loadpoints": items,
-        }))
+        let count = items.len();
+        Ok(Value::from_iter([
+            ("count", Value::from(count)),
+            ("loadpoints", items.into()),
+        ]))
     }
 }
 
@@ -364,11 +346,7 @@ impl ToolHandler for ListVehiclesTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        let state = self
-            .client
-            .request(Method::GET, "/api/state", &[], false)
-            .await?
-            .unwrap_or_else(|| json!({}));
+        let state = self.client.state().await?;
 
         let items: Vec<Value> = state
             .get("vehicles")
@@ -463,7 +441,7 @@ impl ToolHandler for ListSessionsTool {
             .client
             .request(Method::GET, "/api/sessions", &query, false)
             .await?;
-        let sessions: Vec<Value> = raw.and_then(|v| v.as_array().cloned()).unwrap_or_default();
+        let sessions = take_list(raw.unwrap_or_default(), "", "sessions")?;
         let total = sessions.len();
         let slice: Vec<Value> = sessions.into_iter().take(limit).collect();
         let projected = project(
@@ -544,14 +522,17 @@ impl ToolHandler for GetTariffsTool {
                 None => {
                     results.insert(t.to_string(), json!({ "available": false }));
                 }
+                Some(data) if data.get("rates").is_none() => return Err(not_there("rates")),
                 Some(data) => {
-                    results.insert(
-                        t.to_string(),
-                        json!({
-                            "available": true,
-                            "data": project(data, &["rates.{start,end,value,price}", "type", "price", "unit", "currency"])
-                        }),
-                    );
+                    let fields = [
+                        "rates.{start,end,value,price}",
+                        "type",
+                        "price",
+                        "unit",
+                        "currency",
+                    ];
+                    let shown = [("available", true.into()), ("data", project(data, &fields))];
+                    results.insert(t.to_string(), Value::from_iter(shown));
                 }
             }
         }
@@ -580,11 +561,7 @@ impl ToolHandler for GetBatterySettingsTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        let state = self
-            .client
-            .request(Method::GET, "/api/state", &[], false)
-            .await?
-            .unwrap_or_else(|| json!({}));
+        let state = self.client.state().await?;
 
         let mut settings = extract_battery_overview(&state);
         settings.insert(

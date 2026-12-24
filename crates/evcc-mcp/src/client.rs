@@ -2,8 +2,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mcp_core::error::McpError;
+use mcp_core::project::{not_there, unpack};
 use mcp_core::server::HealthProbe;
 use mcp_core::tls::build_http_client;
+use mcp_core::upstream::{kind_for_method, send, CallKind, Good};
 use reqwest::Method;
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
@@ -48,16 +50,12 @@ impl EvccClient {
             .post(&login_url)
             .header(reqwest::header::ACCEPT, "application/json")
             .json(&json!({ "password": password }));
-        let answer = mcp_core::upstream::send(req, mcp_core::upstream::CallKind::Write).await?;
+        // Only the cookie counts, so the body is not read.
+        let failed = |_: &str| "evcc password authentication failed".to_string();
+        let answer = send("evcc", req, CallKind::Read).await?;
+        let answer = answer.success(failed).await?;
 
-        if !answer.success() {
-            return Err(McpError::Upstream {
-                status: answer.status,
-                message: "evcc password authentication failed".to_string(),
-            });
-        }
-
-        if let Some(set_cookie) = answer.set_cookie {
+        if let Some(set_cookie) = answer.cookie() {
             let cookie_pair = set_cookie
                 .split(';')
                 .next()
@@ -114,38 +112,38 @@ impl EvccClient {
             }
         }
 
-        let kind = mcp_core::upstream::kind_for_method(&method);
-        let answer = mcp_core::upstream::send(req, kind).await?;
-        if allow_404 && answer.status == 404 {
+        let answer = send("evcc", req, kind_for_method(&method)).await?;
+        if allow_404 && answer.status() == 404 {
             return Ok(None);
         }
 
-        if answer.status == 401 && self.config.password.is_some() {
+        if answer.status() == 401 && self.config.password.is_some() {
             *self.session_cookie.write().await = None;
         }
 
-        if !answer.success() {
-            let detail = extract_sanitized_error(&answer.text);
-            return Err(McpError::Upstream {
-                status: answer.status,
-                message: format!("evcc request failed: {detail}"),
-            });
-        }
-
-        if answer.text.trim_start().starts_with('<') {
-            return Err(McpError::Upstream {
-                status: answer.status,
-                message: "evcc answered with a web page, not with data".to_string(),
-            });
-        }
-        let parsed = mcp_core::upstream::parse_json(&answer, kind, json!({ "ok": true }))?;
+        let failed = |page: &str| {
+            let detail = extract_sanitized_error(page);
+            format!("evcc {method} {path} failed: {detail}")
+        };
+        let good = Good {
+            empty: Some(json!({ "ok": true })),
+            text: Some("text"),
+        };
+        let data = answer.success(failed).await?.json(good).await?;
         // Older versions, such as 0.200, pack their answers into `result`.
-        if method == Method::GET {
-            if let Some(result) = parsed.get("result") {
-                return Ok(Some(result.clone()));
-            }
+        Ok(Some(match method {
+            Method::GET => unpack(data, "result"),
+            _ => data,
+        }))
+    }
+
+    /// The state of the site. evcc always lists its loadpoints there, also if it has none.
+    pub async fn state(&self) -> Result<Value, McpError> {
+        let state = self.request(Method::GET, "/api/state", &[], false).await?;
+        match state.filter(|state| state["loadpoints"].is_array()) {
+            Some(state) => Ok(state),
+            None => Err(not_there("loadpoints")),
         }
-        Ok(Some(parsed))
     }
 
     pub async fn check_health(&self) -> bool {

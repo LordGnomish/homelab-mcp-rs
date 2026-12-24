@@ -3,8 +3,10 @@ use std::sync::OnceLock;
 use async_trait::async_trait;
 use mcp_core::audit::{old_value, AuditLogger};
 use mcp_core::error::McpError;
+use mcp_core::project::unpack;
 use mcp_core::server::HealthProbe;
 use mcp_core::tls::build_http_client;
+use mcp_core::upstream::{kind_for_method, send_json, Good};
 use regex::Regex;
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -136,7 +138,7 @@ impl ProxmoxClient {
         }
 
         let url = format!("{}/api2/json{}", self.base_url, path);
-        let kind = mcp_core::upstream::kind_for_method(&method);
+        let kind = kind_for_method(&method);
         let mut req = self
             .http
             .request(method, &url)
@@ -150,12 +152,8 @@ impl ProxmoxClient {
             req = req.form(form);
         }
 
-        let answer = mcp_core::upstream::send(req, kind).await?;
-        if !answer.success() {
-            return Err(mcp_core::upstream::status_error(&answer));
-        }
-        let parsed = mcp_core::upstream::parse_json(&answer, kind, Value::Null)?;
-        Ok(parsed.get("data").cloned().unwrap_or(parsed))
+        let answer = send_json("Proxmox", req, kind, Good::default()).await?;
+        Ok(unpack(answer, "data"))
     }
 
     pub async fn get(

@@ -34,7 +34,7 @@ mod tests {
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::test_support::{
-        assert_answers, assert_cut_off_answers, CutOffUpstream, MarkedUpstream,
+        assert_answers, assert_broken_answers, assert_health, BrokenUpstream, MarkedUpstream,
         R5_SECRET_MARKER as MARKER,
     };
     use serde_json::{json, Value};
@@ -152,6 +152,16 @@ mod tests {
         assert_eq!(items[1]["name"], "report.pdf");
         assert_eq!(items[1]["content_length"], 4096);
         assert_eq!(items[1]["etag"], "abc123");
+    }
+
+    #[test]
+    fn a_list_of_files_without_its_end_is_an_error() {
+        for end in 0..SAMPLE_PROPFIND.len() {
+            let cut_off = parse_propfind_xml(&SAMPLE_PROPFIND[..end]);
+            assert!(cut_off.is_err(), "{end}");
+        }
+        // The folder itself is always in the list.
+        assert!(parse_propfind_xml("<multistatus></multistatus>").is_err());
     }
 
     #[tokio::test]
@@ -299,15 +309,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cut_off_answer_is_an_error_and_no_write_follows() {
-        let upstream = CutOffUpstream::spawn().await;
+    async fn a_broken_answer_is_an_error_and_no_write_follows() {
+        let upstream = BrokenUpstream::spawn().await;
         let client = Arc::new(NextcloudClient::new_for_test(
             upstream.base.clone(),
             "alice",
         ));
+        assert_health(&*client, &upstream, &[]).await;
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
-        assert_cut_off_answers("nextcloud-mcp", &reg, &upstream).await;
+        let to = json!({ "source_path": "/a.txt", "destination_path": "/b.txt" });
+        let args = [
+            ("create_share", json!({ "path": "/a.txt", "share_type": 3 })),
+            ("move_path", to),
+        ];
+        assert_broken_answers(&reg, &upstream, &args).await;
     }
 
     #[tokio::test]

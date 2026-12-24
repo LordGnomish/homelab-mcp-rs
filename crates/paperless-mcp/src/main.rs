@@ -34,7 +34,7 @@ mod tests {
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::test_support::{
-        assert_answers, assert_cut_off_answers, CutOffUpstream, MarkedUpstream,
+        assert_answers, assert_broken_answers, assert_health, BrokenUpstream, MarkedUpstream,
     };
     use serde_json::{json, Value};
 
@@ -329,14 +329,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cut_off_answer_is_an_error_and_no_write_follows() {
-        let upstream = CutOffUpstream::spawn().await;
+    async fn a_broken_answer_is_an_error_and_no_write_follows() {
+        let upstream = BrokenUpstream::spawn().await;
         let client = Arc::new(PaperlessClient::new_for_test(
             upstream.base.clone(),
             "example-token",
         ));
+        assert_health(&*client, &upstream, &[""]).await;
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
-        assert_cut_off_answers("paperless-mcp", &reg, &upstream).await;
+        let title = json!({ "document_id": 7, "title": "Lab" });
+        assert_broken_answers(&reg, &upstream, &[("update_document_metadata", title)]).await;
     }
 }

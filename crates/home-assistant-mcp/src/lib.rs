@@ -20,7 +20,7 @@ mod tests {
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::server::{build_router, ServerConfig};
     use mcp_core::test_support::{
-        assert_answers, assert_cut_off_answers, CutOffUpstream, MarkedUpstream,
+        assert_answers, assert_broken_answers, assert_health, BrokenUpstream, MarkedUpstream,
         R5_SECRET_MARKER as MARKER,
     };
     use serde_json::{json, Value};
@@ -1369,6 +1369,68 @@ mod tests {
         }
     }
 
+    /// The states of this house do not fit into memory as a whole, and its log is larger than the
+    /// limit for one answer. The tools need only a small part of both.
+    #[tokio::test]
+    async fn a_big_house_fits() {
+        let states = || async {
+            let many = r#"{"entity_id":"sensor.a"},"#.repeat(80_000);
+            format!(r#"[{many}{{"entity_id":"text.door","state":"8152"}}]"#)
+        };
+        let log = || async { "2026-12-21 ERROR no answer\n".repeat(400_000) };
+        let app = Router::new()
+            .route("/api/states", get(states))
+            .route("/api/error_log", get(log))
+            .route("/api/template", post(|| async { "door: 8152" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (reg, _) = build_test_registry(base_url, MOCK_HA_TOKEN, AuditLogger::new(SERVICE_NAME));
+        let (one, last) = (json!({ "limit": 1 }), json!({ "max_lines": 3 }));
+        let template = json!({ "template": "x" });
+        for (tool, args, field, shown) in [
+            ("list_states", &one, "total", json!(80_001)),
+            ("list_states", &one, "returned", json!(1)),
+            (
+                "render_template",
+                &template,
+                "rendered",
+                json!("door: [REDACTED]"),
+            ),
+            (
+                "list_error_log_summary",
+                &last,
+                "error_count",
+                json!(400_000),
+            ),
+            ("list_error_log_summary", &last, "returned_lines", json!(3)),
+        ] {
+            let answer = reg.get(tool).unwrap().call(args.clone()).await.unwrap();
+            assert!(answer[field] == shown, "{tool}: {field}");
+        }
+    }
+
+    /// A condition that is not met, and a log without a problem.
+    #[tokio::test]
+    async fn an_empty_text_is_an_answer() {
+        let empty = |path: &str| match path {
+            "/api/states" => json!([]),
+            _ => json!(""),
+        };
+        let upstream = MarkedUpstream::spawn(empty, &[]).await;
+        let audit = AuditLogger::new(SERVICE_NAME);
+        let (reg, _) = build_test_registry(upstream.base.clone(), MOCK_HA_TOKEN, audit);
+        let template = json!({ "template": "x" });
+        let rendered = reg.get("render_template").unwrap().call(template).await;
+        assert!(rendered.unwrap()["rendered"] == "");
+        let log = reg
+            .get("list_error_log_summary")
+            .unwrap()
+            .call(json!({}))
+            .await;
+        assert_eq!(log.unwrap()["total_lines"], 0);
+    }
+
     #[tokio::test]
     async fn a_web_page_is_an_error() {
         let upstream = MarkedUpstream::spawn(|_| json!("<!doctype html>"), &[]).await;
@@ -1450,15 +1512,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cut_off_answer_is_an_error_and_no_write_follows() {
-        let upstream = CutOffUpstream::spawn().await;
-        let (reg, _) = build_test_registry_with_lists(
+    async fn a_broken_answer_is_an_error_and_no_write_follows() {
+        let upstream = BrokenUpstream::spawn().await;
+        let (reg, client) = build_test_registry_with_lists(
             upstream.base.clone(),
             MOCK_HA_TOKEN,
             AuditLogger::new(SERVICE_NAME),
             Vec::new(),
             vec!["script.movie".to_string(), "automation.dusk".to_string()],
         );
-        assert_cut_off_answers(SERVICE_NAME, &reg, &upstream).await;
+        let probe = HomeAssistantHealthProbe::new(client);
+        assert_health(&probe, &upstream, &["", "OK\n"]).await;
+        let day = json!({
+            "entity_id": "calendar.family",
+            "start": "2026-12-01T00:00:00Z",
+            "end": "2026-12-02T00:00:00Z"
+        });
+        let helper = json!({ "entity_id": "input_boolean.guests", "value": true });
+        let args = [
+            (
+                "call_service",
+                json!({ "domain": "light", "service": "turn_on" }),
+            ),
+            ("get_calendar_events", day),
+            ("get_history", json!({ "entity_id": "sensor.a" })),
+            ("get_state", json!({ "entity_id": "sensor.a" })),
+            ("run_script", json!({ "entity_id": "script.movie" })),
+            ("set_input_helper", helper),
+            (
+                "trigger_automation",
+                json!({ "entity_id": "automation.dusk" }),
+            ),
+        ];
+        assert_broken_answers(&reg, &upstream, &args).await;
     }
 }

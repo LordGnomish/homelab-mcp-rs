@@ -2,12 +2,12 @@ use std::sync::Arc;
 
 use mcp_core::args::{opt_bool_or, opt_i64, req_i64, req_str};
 use mcp_core::error::McpError;
-use mcp_core::project::{project, project_page};
+use mcp_core::project::{known, project, project_page};
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
 use mcp_core::validate::{
     validate_disk_path, validate_node_name, validate_upid, validate_vmid, validate_zfs_pool,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use urlencoding::encode;
 
 use super::validate_guest_type;
@@ -257,10 +257,10 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
             Box::pin(async move {
                 let (status, version) =
                     tokio::try_join!(c.get("/cluster/status", None), c.get("/version", None))?;
-                Ok(json!({
-                    "version": project(version, VERSION_FIELDS),
-                    "status": project(status, CLUSTER_FIELDS)
-                }))
+                Ok(Value::from_iter([
+                    ("version", known(project(version, VERSION_FIELDS))?),
+                    ("status", known(project(status, CLUSTER_FIELDS))?),
+                ]))
             })
         },
     );

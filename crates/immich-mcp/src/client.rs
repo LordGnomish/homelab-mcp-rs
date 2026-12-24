@@ -3,6 +3,7 @@ use mcp_core::audit::AuditLogger;
 use mcp_core::error::McpError;
 use mcp_core::server::HealthProbe;
 use mcp_core::tls::build_http_client;
+use mcp_core::upstream::{kind_for_method, send_json, CallKind, Good};
 use reqwest::Method;
 use serde_json::Value;
 
@@ -70,7 +71,10 @@ impl ImmichClient {
         body: Option<&Value>,
     ) -> Result<Value, McpError> {
         let url = format!("{}{path}", self.base_url);
-        let kind = mcp_core::upstream::kind_for_method(&method);
+        let kind = match path.starts_with("/api/search/") {
+            true => CallKind::Read,
+            false => kind_for_method(&method),
+        };
         let mut req = self
             .http
             .request(method, &url)
@@ -82,31 +86,19 @@ impl ImmichClient {
             req = req.json(payload);
         }
 
-        Self::finish(req, kind).await
-    }
-
-    async fn finish(
-        req: reqwest::RequestBuilder,
-        kind: mcp_core::upstream::CallKind,
-    ) -> Result<Value, McpError> {
-        let answer = mcp_core::upstream::send(req, kind).await?;
-        if !answer.success() {
-            return Err(mcp_core::upstream::status_error(&answer));
-        }
-        mcp_core::upstream::parse_json(&answer, kind, Value::Null)
+        let good = Good {
+            empty: Some(Value::Null),
+            text: None,
+        };
+        send_json("Immich", req, kind, good).await
     }
 }
 
 #[async_trait]
 impl HealthProbe for ImmichClient {
     async fn check(&self) -> (bool, bool) {
-        let url = format!("{}/api/server/ping", self.base_url);
-        let req = self
-            .http
-            .get(&url)
-            .header("x-api-key", &self.api_key)
-            .header("Accept", "application/json");
-        let ok = Self::finish(req, mcp_core::upstream::CallKind::Health)
+        let ok = self
+            .request(Method::GET, "/api/server/ping", &[], None)
             .await
             .is_ok();
         (true, ok)

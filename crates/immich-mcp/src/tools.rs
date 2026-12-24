@@ -591,8 +591,11 @@ fn already_there(answer: &Value) -> Option<Value> {
 /// Immich answers 200 with one entry per asset. An asset that was in the album before is fine.
 fn all_added(answer: Value) -> Result<Value, McpError> {
     let Some(entries) = answer.as_array() else {
-        let message = "Immich did not say which assets were added";
-        return Err(McpError::Internal(message.to_string()));
+        let unclear = McpError::Upstream {
+            status: 502,
+            message: "Immich did not say which assets were added".to_string(),
+        };
+        return Err(unclear.after_write());
     };
     let refused = |e: &&Value| e["success"] == false && e["error"] != "duplicate";
     let refused: Vec<&Value> = entries.iter().filter(refused).collect();

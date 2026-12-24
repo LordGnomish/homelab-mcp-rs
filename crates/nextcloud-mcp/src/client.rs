@@ -3,8 +3,10 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use mcp_core::audit::AuditLogger;
 use mcp_core::error::McpError;
+use mcp_core::project::not_there;
 use mcp_core::server::HealthProbe;
 use mcp_core::tls::build_http_client;
+use mcp_core::upstream::{kind_for_method, send, send_json, short, CallKind, Good};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use reqwest::Method;
@@ -96,6 +98,7 @@ pub fn parse_propfind_xml(xml: &str) -> Result<Vec<Value>, McpError> {
     let mut last_modified: Option<String> = None;
     let mut etag: Option<String> = None;
     let mut is_dir = false;
+    let mut last_closed = String::new();
 
     loop {
         match reader.read_event() {
@@ -166,6 +169,7 @@ pub fn parse_propfind_xml(xml: &str) -> Result<Vec<Value>, McpError> {
                     in_response = false;
                 }
                 current_tag.clear();
+                last_closed = name;
             }
             Ok(Event::Eof) => break,
             Err(err) => {
@@ -176,7 +180,10 @@ pub fn parse_propfind_xml(xml: &str) -> Result<Vec<Value>, McpError> {
             _ => {}
         }
     }
-
+    // A list of files has at least the folder itself, and without its last tag it was cut off.
+    if last_closed != "multistatus" || items.is_empty() {
+        return Err(not_there("complete list of files"));
+    }
     Ok(items)
 }
 
@@ -271,11 +278,7 @@ impl NextcloudClient {
     pub async fn get_status(&self) -> Result<Value, McpError> {
         let url = format!("{}/status.php", self.base_url);
         let req = self.http.get(&url).header("Accept", "application/json");
-        let answer = mcp_core::upstream::send(req, mcp_core::upstream::CallKind::Health).await?;
-        if !answer.success() {
-            return Err(mcp_core::upstream::status_error(&answer));
-        }
-        mcp_core::upstream::parse_json(&answer, mcp_core::upstream::CallKind::Health, Value::Null)
+        send_json("Nextcloud", req, CallKind::Read, Good::default()).await
     }
 
     pub async fn ocs_request(
@@ -289,7 +292,7 @@ impl NextcloudClient {
         let mut all_query = query.to_vec();
         all_query.push(("format".to_string(), "json".to_string()));
 
-        let kind = mcp_core::upstream::kind_for_method(&method);
+        let kind = kind_for_method(&method);
         let mut req = self
             .http
             .request(method, &url)
@@ -302,11 +305,7 @@ impl NextcloudClient {
             req = req.form(fields);
         }
 
-        let answer = mcp_core::upstream::send(req, kind).await?;
-        if !answer.success() {
-            return Err(mcp_core::upstream::status_error(&answer));
-        }
-        mcp_core::upstream::parse_json(&answer, kind, Value::Null)
+        send_json("Nextcloud", req, kind, Good::default()).await
     }
 
     pub async fn propfind(&self, normalized_path: &str, depth: u8) -> Result<Vec<Value>, McpError> {
@@ -331,17 +330,8 @@ impl NextcloudClient {
             .header("Depth", depth.to_string())
             .header("Content-Type", "application/xml; charset=utf-8")
             .body(body);
-        let answer = mcp_core::upstream::send(req, mcp_core::upstream::CallKind::Read).await?;
-        if !answer.success() && answer.status != 207 {
-            return Err(mcp_core::upstream::status_error(&answer));
-        }
-        if answer.text.trim().is_empty() {
-            return Err(McpError::Upstream {
-                status: 502,
-                message: "the answer is empty".to_string(),
-            });
-        }
-        parse_propfind_xml(&answer.text)
+        let answer = send("Nextcloud", req, CallKind::Read).await?;
+        parse_propfind_xml(&answer.success(short).await?.body().await?)
     }
 
     pub async fn mkcol(&self, normalized_path: &str) -> Result<u16, McpError> {
@@ -357,11 +347,7 @@ impl NextcloudClient {
             .http
             .request(method, &url)
             .header("Authorization", &self.auth_header);
-        let answer = mcp_core::upstream::send(req, mcp_core::upstream::CallKind::Write).await?;
-        if !answer.success() {
-            return Err(mcp_core::upstream::status_error(&answer));
-        }
-        Ok(answer.status)
+        status_of_write(req).await
     }
 
     pub async fn move_path(
@@ -390,12 +376,21 @@ impl NextcloudClient {
             .header("Authorization", &self.auth_header)
             .header("Destination", dst_url)
             .header("Overwrite", if overwrite { "T" } else { "F" });
-        let answer = mcp_core::upstream::send(req, mcp_core::upstream::CallKind::Write).await?;
-        if !answer.success() {
-            return Err(mcp_core::upstream::status_error(&answer));
-        }
-        Ok(answer.status)
+        status_of_write(req).await
     }
+}
+
+/// WebDAV says with the status alone that it is done.
+async fn status_of_write(req: reqwest::RequestBuilder) -> Result<u16, McpError> {
+    let answer = send("Nextcloud", req, CallKind::Write).await?;
+    let answer = answer.success(short).await?;
+    let status = answer.status();
+    let good = Good {
+        empty: Some(Value::Null),
+        text: Some("text"),
+    };
+    answer.json(good).await?;
+    Ok(status)
 }
 
 #[async_trait]

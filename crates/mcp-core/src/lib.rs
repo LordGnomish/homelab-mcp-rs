@@ -161,8 +161,9 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         let client = crate::tls::build_http_client(None, 2).unwrap();
-        let sent = client.get(format!("http://{address}/")).send().await;
-        let error = McpError::no_answer("Lab", &sent.unwrap_err());
+        let req = client.get(format!("http://{address}/"));
+        let sent = crate::upstream::send("Lab", req, crate::upstream::CallKind::Write);
+        let error = sent.await.err().unwrap();
         assert!(matches!(error, McpError::NotSent(_)));
     }
 
