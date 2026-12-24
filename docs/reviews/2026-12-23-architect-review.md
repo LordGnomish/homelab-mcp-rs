@@ -103,6 +103,16 @@ This item moved up on 23 December 2026, because the next items build on true ans
 - **Must:** switching protection off needs the exact `confirm_server_name`, as `delete_server` does. Put it in a separate tool marked destructive, or leave it out. Servers in `HETZNER_PROTECTED_SERVERS` refuse shutdown, reboot and poweroff.
 - **Done when:** both cases have a test with zero upstream calls.
 
+### R26. Proton Mail: every tool shows the same message the same way (run)
+
+- **Where:** `crates/proton-mcp/src/imap.rs`, `src/validate.rs`, `README.md`.
+- **Must:**
+  - Sender, receivers, subject and date of a message are the same in `proton_list_messages`, `proton_search_messages` and `proton_get_message`, and the same as in Bridge. They come from `ENVELOPE`. That line gets its own limit, because a message with very many receivers makes a long one.
+  - Every folder in the answer of `proton_list_mailboxes` works in every other tool, also with `%` or `*` in its name or a space at its end.
+  - Letters written as HTML entities, such as `&uuml;` and `&euro;`, are decoded in the text.
+- **Done when:** tests with lines recorded from Bridge's IMAP server show each point.
+- **Comes after:** R22.
+
 ### R25. `render_template` is the owner's choice (run)
 
 - **Where:** `crates/home-assistant-mcp/src/tools.rs`, `src/config.rs`, `README.md`.
