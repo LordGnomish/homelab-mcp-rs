@@ -1,0 +1,3 @@
+{
+ "GET /metrics": {"why": "The metrics of Uptime Kuma. It publishes no API file."}
+}

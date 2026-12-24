@@ -77,7 +77,7 @@ impl ToolHandler for ListCarsTool {
         let rows = sqlx::query(
             r#"
             SELECT
-                c.id,
+                c.id::int4 AS id,
                 c.name,
                 c.model,
                 c.trim_badging,
@@ -137,7 +137,7 @@ impl ToolHandler for GetCarStatusTool {
         let row = sqlx::query(
             r#"
             SELECT
-                c.id,
+                c.id::int4 AS id,
                 c.name,
                 c.model,
                 p.battery_level,
@@ -213,7 +213,7 @@ impl ToolHandler for ListDrivesTool {
             r#"
             SELECT
                 d.id,
-                d.car_id,
+                d.car_id::int4 AS car_id,
                 to_char(d.start_date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS start_utc,
                 to_char(d.end_date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS end_utc,
                 d.distance::double precision AS distance_km,
@@ -281,7 +281,7 @@ impl ToolHandler for GetDriveDetailsTool {
             r#"
             SELECT
                 d.id,
-                d.car_id,
+                d.car_id::int4 AS car_id,
                 to_char(d.start_date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS start_utc,
                 to_char(d.end_date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS end_utc,
                 d.distance::double precision AS distance_km,
@@ -291,8 +291,8 @@ impl ToolHandler for GetDriveDetailsTool {
                 d.power_min,
                 d.outside_temp_avg::double precision AS outside_temp_avg_c,
                 d.inside_temp_avg::double precision AS inside_temp_avg_c,
-                d.ascent,
-                d.descent,
+                d.ascent::int4 AS ascent,
+                d.descent::int4 AS descent,
                 d.start_km::double precision AS start_odometer_km,
                 d.end_km::double precision AS end_odometer_km
             FROM drives d
@@ -355,7 +355,7 @@ impl ToolHandler for ListChargesTool {
             r#"
             SELECT
                 cp.id,
-                cp.car_id,
+                cp.car_id::int4 AS car_id,
                 to_char(cp.start_date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS start_utc,
                 to_char(cp.end_date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS end_utc,
                 cp.charge_energy_added::double precision AS kwh_added,
@@ -740,7 +740,7 @@ impl ToolHandler for ListSoftwareUpdatesTool {
             r#"
             SELECT
                 id,
-                car_id,
+                car_id::int4 AS car_id,
                 version,
                 to_char(start_date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS start_utc,
                 to_char(end_date AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS end_utc

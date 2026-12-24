@@ -29,19 +29,20 @@ async fn main() {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use axum::http::{Method, StatusCode, Uri};
-    use axum::middleware::from_fn;
+    use axum::http::{HeaderMap, Method, StatusCode, Uri};
     use axum::routing::{any, delete, get};
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::test_support::{
-        assert_answers, assert_broken_answers, assert_health, BrokenUpstream, MarkedUpstream,
-        R5_SECRET_MARKER as MARKER,
+        assert_answers, assert_broken_answers, assert_health, checked, serve, BrokenUpstream,
+        MarkedUpstream, R5_SECRET_MARKER as MARKER,
     };
     use serde_json::{json, Value};
 
     use nextcloud_mcp::client::{normalize_webdav_path, parse_propfind_xml, NextcloudClient};
     use nextcloud_mcp::tools;
+
+    const OPENAPI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/openapi");
 
     // What Nextcloud 35.0.4 says about invented files and links, recorded on 24 December 2026. The
     // new link comes from 33.0.3: up to there the hash of the password is in two fields.
@@ -130,7 +131,9 @@ mod tests {
             )
             .route(
                 "/remote.php/dav/files/alice/{*path}",
-                any(|method: Method, uri: Uri| async move {
+                any(|method: Method, uri: Uri, headers: HeaderMap| async move {
+                    let header = |name| headers.get(name).map_or("", |value| value.to_str().unwrap());
+                    let to_b = header("Destination").ends_with("/Documents/b.txt");
                     match method.as_str() {
                         // A file is alone in its answer.
                         "PROPFIND" if uri.path().ends_with(".pdf") => {
@@ -140,34 +143,16 @@ mod tests {
                         }
                         "PROPFIND" => (StatusCode::MULTI_STATUS, SAMPLE_PROPFIND.to_string()),
                         "MKCOL" => (StatusCode::CREATED, String::new()),
-                        "MOVE" => (StatusCode::CREATED, String::new()),
+                        // Nothing is overwritten unless the caller says so.
+                        "MOVE" if to_b && header("Overwrite") == "F" => {
+                            (StatusCode::CREATED, String::new())
+                        }
                         _ => (StatusCode::METHOD_NOT_ALLOWED, String::new()),
                     }
                 }),
-            )
-            .layer(from_fn(|req, next| async move {
-                // Extract of Nextcloud Server v35.0.4 openapi.json, fetched 2026-12-24.
-                // WebDAV and serverinfo are served by Nextcloud and are not in that file.
-                mcp_core::test_support::check_published(
-                    "nextcloud",
-                    "",
-                    &["/remote.php/dav/", "/ocs/v2.php/apps/serverinfo/"],
-                    req,
-                    next,
-                )
-                .await
-            }));
+            );
 
-        (serve(app).await, form)
-    }
-
-    async fn serve(app: Router) -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        format!("http://{addr}")
+        (serve(checked(OPENAPI, app)).await, form)
     }
 
     fn registry(base: String) -> ToolRegistry {
@@ -443,14 +428,8 @@ mod tests {
             "activeUsers",
             "apps",
         ];
-        let upstream = MarkedUpstream::spawn_checked(
-            marked_answer,
-            FREE,
-            "nextcloud",
-            "",
-            &["/remote.php/dav/", "/ocs/v2.php/apps/serverinfo/"],
-        )
-        .await;
+        let more = json!({ "path": "/Documents", "search": "alice" });
+        let upstream = MarkedUpstream::spawn_checked(marked_answer, FREE, OPENAPI, more).await;
         let client = Arc::new(NextcloudClient::new_for_test(
             upstream.base.clone(),
             "alice",

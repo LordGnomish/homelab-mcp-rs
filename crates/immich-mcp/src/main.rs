@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
+use mcp_core::error::McpError;
 use mcp_core::protocol::ToolRegistry;
 use mcp_core::server::run_service;
+use tokio::runtime::Handle;
+use tokio::task::block_in_place;
 
 use immich_mcp::client;
 use immich_mcp::tools;
@@ -17,9 +20,15 @@ async fn main() {
         DEFAULT_PORT,
         || {
             let client = Arc::new(client::ImmichClient::from_env()?);
+            // Immich may still be starting itself. Only one that is too old stops the start.
+            match block_in_place(|| Handle::current().block_on(client.check_version())) {
+                Err(too_old @ McpError::Config(_)) => return Err(too_old),
+                Err(error) => tracing::warn!(%error, "the version of Immich is not known"),
+                Ok(()) => {}
+            }
             let mut registry = ToolRegistry::new();
             tools::register_all(&mut registry, Arc::clone(&client));
-            Ok::<_, mcp_core::error::McpError>((registry, client))
+            Ok::<_, McpError>((registry, client))
         },
     )
     .await;
@@ -27,67 +36,55 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
-    use axum::middleware::from_fn;
-    use axum::routing::{get, post, put};
+    use axum::http::{Method, Uri};
     use axum::{Json, Router};
-    use mcp_core::protocol::ToolRegistry;
+    use mcp_core::protocol::{validate_tool_arguments, ToolRegistry};
     use mcp_core::test_support::{
-        assert_answers, assert_broken_answers, assert_health, BrokenUpstream, MarkedUpstream,
+        assert_answers, assert_broken_answers, assert_health, checked, serve, BrokenUpstream,
+        MarkedUpstream,
     };
     use serde_json::{json, Value};
 
     use immich_mcp::client::ImmichClient;
     use immich_mcp::tools::{self, validate_uuid};
 
-    const SAMPLE_ALBUM_ID: &str = "11111111-2222-3333-4444-555555555555";
-    const SAMPLE_ASSET_ID: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const OPENAPI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/openapi");
+    const SAMPLE_ALBUM_ID: &str = "11111111-2222-4333-8444-555555555555";
+    const SAMPLE_ASSET_ID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
-    async fn spawn_mock_immich() -> String {
-        let app = Router::new()
-            .route(
-                "/api/server/ping",
-                get(|| async { Json(json!({ "res": "pong" })) }),
-            )
-            .route(
-                "/api/server/statistics",
-                get(|| async {
-                    Json(json!({ "photos": 1200, "videos": 80, "usage": 10737418240_u64 }))
-                }),
-            )
-            .route(
-                "/api/albums",
-                get(|| async {
-                    Json(json!([{ "id": SAMPLE_ALBUM_ID, "albumName": "Alps 2026" }]))
-                })
-                .post(|Json(b): Json<Value>| async move {
-                    Json(json!({ "id": SAMPLE_ALBUM_ID, "albumName": b["albumName"] }))
-                }),
-            )
-            .route(
-                "/api/albums/{id}/assets",
-                put(|Json(b): Json<Value>| async move {
-                    Json(json!([{ "id": b["ids"][0], "success": true }]))
-                }),
-            )
-            .route(
-                "/api/search/smart",
-                post(|Json(_b): Json<Value>| async {
-                    Json(json!({ "assets": { "total": 1, "items": [{ "id": SAMPLE_ASSET_ID }] } }))
-                }),
-            )
-            .layer(from_fn(|req, next| async move {
-                // Extract of Immich v1.132.3 immich-openapi-specs.json, fetched 2026-12-24.
-                mcp_core::test_support::check_published("immich", "/api", &[], req, next).await
-            }));
+    /// Tool, arguments, and the request that Immich gets for them.
+    const CALLS: &str = r#"[
+["list_albums", {"is_shared": true, "is_owned": false}, "GET /api/albums?isShared=true&isOwned=false", null],
+["get_album", {"album_id": "11111111-2222-4333-8444-555555555555"},
+    "GET /api/albums/11111111-2222-4333-8444-555555555555", null],
+["search_assets",
+    {"album_id": "11111111-2222-4333-8444-555555555555", "city": "Zermatt", "country": "Switzerland", "asset_type": "VIDEO",
+     "taken_after": "2026-07-01T00:00:00Z", "taken_before": "2026-08-01T00:00:00Z", "page": 2, "size": 100},
+    "POST /api/search/metadata",
+    {"albumIds": ["11111111-2222-4333-8444-555555555555"], "city": "Zermatt", "country": "Switzerland", "type": "VIDEO",
+     "takenAfter": "2026-07-01T00:00:00Z", "takenBefore": "2026-08-01T00:00:00Z", "page": 2, "size": 100,
+     "withExif": true, "withPeople": true}],
+["search_assets", {"query": "lake", "album_id": "11111111-2222-4333-8444-555555555555"}, "POST /api/search/smart",
+    {"query": "lake", "albumIds": ["11111111-2222-4333-8444-555555555555"], "page": 1, "size": 25, "withExif": true}],
+["get_timeline_buckets", {"visibility": "archive"}, "GET /api/timeline/buckets?visibility=archive", null],
+["get_timeline_buckets", {"visibility": "timeline"}, "GET /api/timeline/buckets?visibility=timeline", null],
+["get_timeline_buckets", {"visibility": "hidden"}, "GET /api/timeline/buckets?visibility=hidden", null],
+["get_timeline_buckets", {"visibility": "locked"}, "GET /api/timeline/buckets?visibility=locked", null]
+]"#;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        format!("http://{addr}")
+    /// The address of the fake, and the requests that it got.
+    async fn spawn_mock_immich() -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&requests);
+        let app =
+            Router::new().fallback(move |method: Method, uri: Uri, body: String| async move {
+                let body: Value = serde_json::from_str(&body).unwrap_or_default();
+                log.lock().unwrap().push((format!("{method} {uri}"), body));
+                Json(marked_answer(uri.path()))
+            });
+        (serve(checked(OPENAPI, app)).await, requests)
     }
 
     #[test]
@@ -99,7 +96,7 @@ mod tests {
 
     #[tokio::test]
     async fn registers_all_10_tools_and_executes_read_write() {
-        let base = spawn_mock_immich().await;
+        let (base, _) = spawn_mock_immich().await;
         let client = Arc::new(ImmichClient::new_for_test(base, "example-api-key"));
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
@@ -132,12 +129,30 @@ mod tests {
         assert_eq!(added[0]["success"], true);
 
         // Invalid UUID rejected
-        assert!(reg
-            .get("get_album")
-            .unwrap()
-            .call(json!({ "album_id": "invalid" }))
-            .await
-            .is_err());
+        for tool in ["get_album", "search_assets"] {
+            assert!(reg
+                .get(tool)
+                .unwrap()
+                .call(json!({ "album_id": "invalid" }))
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn immich_gets_exactly_what_was_asked_for() {
+        let (base, requests) = spawn_mock_immich().await;
+        let client = Arc::new(ImmichClient::new_for_test(base, "example-api-key"));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+
+        let calls: Vec<(String, Value, String, Value)> = serde_json::from_str(CALLS).unwrap();
+        for (tool, args, request, body) in calls {
+            let tool = reg.get(&tool).unwrap();
+            validate_tool_arguments(&tool.definition().input_schema, &args).unwrap();
+            tool.call(args).await.unwrap();
+            assert_eq!(requests.lock().unwrap().split_off(0), [(request, body)]);
+        }
     }
 
     #[tokio::test]
@@ -150,41 +165,47 @@ mod tests {
             .await;
     }
 
+    /// Only what the tools show, with the names and types of @immich/sdk 3.4.3, read on 24 December
+    /// 2026. `isPinned` is new in 4.0.0, and `total` is gone there.
     fn marked_answer(path: &str) -> Value {
         let user = json!({ "id": SAMPLE_ASSET_ID, "name": "Alex", "email": "alex@example.com" });
         let album = json!({
-            "id": SAMPLE_ALBUM_ID, "albumName": "Alps 2026", "assetCount": 1,
-            "albumUsers": [{ "role": "editor", "user": user }]
+            "id": SAMPLE_ALBUM_ID, "albumName": "Alps 2026", "assetCount": 1, "shared": true,
+            "isPinned": false, "albumUsers": [{ "role": "owner", "user": user }]
         });
         let asset = json!({
-            "id": SAMPLE_ASSET_ID, "type": "IMAGE", "originalFileName": "IMG_0001.HEIC", "isTrashed": false,
+            "id": SAMPLE_ASSET_ID, "type": "VIDEO", "originalFileName": "IMG_0001.MOV", "isTrashed": false,
+            "visibility": "timeline", "duration": 12345,
             "exifInfo": { "city": "Zermatt", "make": "Example", "fileSizeInByte": 2841234 },
             "people": [{ "id": SAMPLE_ALBUM_ID, "name": "Kim" }]
         });
         match path.trim_start_matches("/api/") {
             "server/ping" => json!({ "res": "pong" }),
-            "server/about" => json!({ "version": "1.120.0", "licensed": false }),
+            "server/about" => json!({ "version": "v3.4.3", "licensed": false }),
             "server/statistics" => json!({
                 "photos": 1200, "videos": 80, "usageByUser": [{ "userName": "Alex", "photos": 700 }]
             }),
             "albums" => json!([album]),
-            "search/smart" => {
-                json!({ "assets": { "total": 1, "nextPage": "2", "items": [asset] } })
-            }
+            "search/smart" | "search/metadata" => json!({ "assets": {
+                "total": 1, "count": 1, "nextPage": "2", "nextCursor": "example", "items": [asset]
+            } }),
             "people" => json!({ "total": 1, "people": [{ "id": SAMPLE_ASSET_ID, "name": "Kim" }] }),
             "timeline/buckets" => json!([{ "timeBucket": "2026-12-01", "count": 3 }]),
-            _ => {
-                let mut album = album;
-                album["assets"] = json!([asset]);
-                album
+            path if path.ends_with("/assets") => {
+                json!([{ "id": SAMPLE_ASSET_ID, "success": true }])
             }
+            path if path.starts_with("albums/") => album,
+            _ => panic!("no answer for {path}"),
         }
     }
 
     #[tokio::test]
     async fn read_tools_show_their_fields_and_no_secret() {
-        let upstream =
-            MarkedUpstream::spawn_checked(marked_answer, &[], "immich", "/api", &[]).await;
+        let more = json!({
+            "query": "lake", "album_id": SAMPLE_ALBUM_ID, "city": "Zermatt", "country": "Switzerland",
+            "taken_after": "2026-07-01T00:00:00Z", "taken_before": "2026-08-01T00:00:00Z"
+        });
+        let upstream = MarkedUpstream::spawn_checked(marked_answer, &[], OPENAPI, more).await;
         let client = Arc::new(ImmichClient::new_for_test(
             upstream.base.clone(),
             "example-api-key",
@@ -219,7 +240,7 @@ mod tests {
             upstream.base.clone(),
             "example-api-key",
         ));
-        assert_health(&*client, &upstream, &[""]).await;
+        assert_health(&*client, &upstream, &[]).await;
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
         let id = "11111111-1111-4111-8111-111111111111";

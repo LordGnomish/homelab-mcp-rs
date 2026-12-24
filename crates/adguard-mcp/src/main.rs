@@ -30,18 +30,19 @@ mod tests {
     use std::sync::Arc;
 
     use axum::http::StatusCode;
-    use axum::middleware::from_fn;
     use axum::routing::{get, post};
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::test_support::{
-        assert_answers, assert_broken_answers, assert_health, BrokenUpstream, MarkedUpstream,
-        R5_SECRET_MARKER as MARKER,
+        assert_answers, assert_broken_answers, assert_health, checked, serve, BrokenUpstream,
+        MarkedUpstream, R5_SECRET_MARKER as MARKER,
     };
     use serde_json::{json, Value};
 
     use adguard_mcp::client::AdGuardClient;
     use adguard_mcp::tools::{self, validate_rewrite_answer, validate_rewrite_domain};
+
+    const OPENAPI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/openapi");
 
     async fn spawn_mock_adguard() -> String {
         let app = Router::new()
@@ -98,18 +99,8 @@ mod tests {
             .route(
                 "/control/filtering/set_rules",
                 post(|Json(_b): Json<Value>| async { Json(json!({ "ok": true })) }),
-            )
-            .layer(from_fn(|req, next| async move {
-                // Extract of AdGuard Home v1.0.3 openapi.yaml, fetched 2026-12-24.
-                mcp_core::test_support::check_published("adguard", "/control", &[], req, next).await
-            }));
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        format!("http://{addr}")
+            );
+        serve(checked(OPENAPI, app)).await
     }
 
     async fn spawn_error_adguard() -> String {
@@ -353,7 +344,8 @@ mod tests {
     #[tokio::test]
     async fn read_tools_show_their_fields_and_no_secret() {
         let upstream =
-            MarkedUpstream::spawn_checked(marked_answer, &[], "adguard", "/control", &[]).await;
+            MarkedUpstream::spawn_checked(marked_answer, &[], OPENAPI, json!({ "search": "a" }))
+                .await;
         let client = Arc::new(AdGuardClient::new_for_test(upstream.base.clone()));
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
