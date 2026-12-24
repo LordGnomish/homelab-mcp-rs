@@ -33,7 +33,7 @@ const TABLE: &str = r#"[
 ["adguard-mcp", "add_rewrite", {"domain": "new.example.com", "answer": "192.0.2.7"}, null, "args"],
 ["adguard-mcp", "delete_rewrite", {"domain": "nas.example.com", "answer": "192.0.2.5"},
     {"domain": "nas.example.com", "answer": "192.0.2.5", "enabled": true}, null],
-["adguard-mcp", "toggle_protection", {"enabled": false}, {"enabled": true, "duration": 0}, "args"],
+["adguard-mcp", "toggle_protection", {"enabled": false, "confirm_protection_off": true}, {"enabled": true, "duration": 0}, {"enabled": false}],
 ["adguard-mcp", "toggle_filtering", {"enabled": false, "interval_hours": 24},
     {"enabled": true, "interval": 72}, {"enabled": false, "interval": 24}],
 ["adguard-mcp", "add_custom_rule", {"rule": "||ads.example.com^"},

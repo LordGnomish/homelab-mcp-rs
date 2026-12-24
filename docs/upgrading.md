@@ -65,9 +65,10 @@ There is nothing to convert, and the new settings can stay. But the old version 
 
 ## 5. Calls that are different
 
-Your assistant learns them from the new list of tools. In prompts, workflows and scripts you have to change them yourself. The calls of adguard, evcc, metrics, paperless, proxmox and teslamate stay the same.
+Your assistant learns them from the new list of tools. In prompts, workflows and scripts you have to change them yourself. The calls of evcc, metrics, paperless, proxmox and teslamate stay the same.
 
 - **All servers:** an argument that a tool does not know is refused, and so is a number above its limit.
+- **adguard:** `toggle_protection` with `enabled: false` needs `confirm_protection_off: true`. `toggle_filtering` keeps the current filter interval if `interval_hours` is left out. `get_query_log` takes `reason` next to `response_status`. The pause of `toggle_protection` is `duration_ms`.
 - **hetzner:** `change_server_protection` is now `enable_server_protection` and `disable_server_protection`. Both take `server_id`, the second one also the exact name of the server in `confirm_server_name`. `get_server_metrics` needs `start` and `end`. `list_actions` shows only the actions of servers.
 - **home-assistant:** `fire_event` is gone. `run_script`, `trigger_automation` and `render_template` need the settings of section 1, and the first two also `confirm_sensitive: true`. `trigger_automation` respects the conditions of the automation, unless the call has `skip_condition: true`.
 - **home-assistant, `call_service`:**
