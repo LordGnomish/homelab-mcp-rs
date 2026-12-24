@@ -92,7 +92,8 @@ mod tests {
         uid: u32,
         flags: Vec<String>,
         raw: Vec<u8>,
-        /// Recorded from the IMAP server of Bridge (gluon).
+        /// Both recorded from the IMAP server of Bridge (gluon).
+        envelope: String,
         structure: String,
         /// Number and content of the text part. Bridge has no answer for any other part.
         text: (String, Vec<u8>),
@@ -175,29 +176,42 @@ mod tests {
         mock_mailbox_name(rest.split('"').nth(1).unwrap_or(fallback))
     }
 
-    /// The answers of Bridge to the two questions of `proton_get_message`. The first two lines
-    /// do not answer them, a server may add such lines at any time.
-    fn content_answer(m: &MockMessage, question: &str) -> Option<Vec<u8>> {
+    /// The answer of Bridge to a FETCH about this mail. Its parts come in the order of the question.
+    fn fetch_answer(m: &MockMessage, seq: usize, year: u32, question: &str) -> Vec<u8> {
         let (number, text) = &m.text;
-        let (name, literal, rest) = if question.ends_with("RFC822.HEADER BODYSTRUCTURE)") {
-            let end = m.raw.windows(4).position(|w| w == b"\r\n\r\n");
-            let header = &m.raw[..end.map_or(0, |at| at + 4)];
-            let structure = format!(" BODYSTRUCTURE {}", m.structure);
-            ("RFC822.HEADER".to_string(), header, structure)
-        } else if question.ends_with(&format!("(UID BODY.PEEK[{number}]<0.1048576>)")) {
-            let text = &text[..text.len().min(1_048_576)];
-            (format!("BODY[{number}]<0>"), text, String::new())
-        } else {
-            return None;
-        };
-        let (uid, flags, size) = (m.uid, m.flags.join(" "), m.raw.len());
-        let other = "* 9 FETCH (UID 999 BODY[] {5}\r\nother)\r\n";
-        let head = format!(
-            "{other}* 1 FETCH (UID {uid} FLAGS ({flags}))\r\n* 1 FETCH (UID {uid} FLAGS ({flags}) INTERNALDATE \"22-Dec-2026 10:00:00 +0000\" RFC822.SIZE {size} {name} {{{}}}\r\n",
-            literal.len()
-        );
-        Some([head.as_bytes(), literal, rest.as_bytes(), b")\r\n"].concat())
+        let text = &text[..text.len().min(1_048_576)];
+        let (_, question) = question.split_once('(').unwrap();
+        let mut answer = format!("* {seq} FETCH (").into_bytes();
+        for part in question.trim_end_matches(')').split(' ') {
+            let value = match part {
+                "UID" => m.uid.to_string(),
+                "FLAGS" => format!("({})", m.flags.join(" ")),
+                "INTERNALDATE" => format!("\"22-Dec-{year} 10:00:00 +0000\""),
+                "RFC822.SIZE" => m.raw.len().to_string(),
+                "ENVELOPE" => m.envelope.clone(),
+                "BODYSTRUCTURE" => m.structure.clone(),
+                _ if part == format!("BODY.PEEK[{number}]<0.1048576>") => {
+                    let name = format!("BODY[{number}]<0> {{{}}}\r\n", text.len());
+                    answer.extend([name.as_bytes(), text, b" "].concat());
+                    continue;
+                }
+                _ => continue,
+            };
+            answer.extend(format!("{part} {value} ").bytes());
+        }
+        answer.pop();
+        answer.extend(b")\r\n");
+        answer
     }
+
+    // What Bridge says about invented mails, letter by letter. Recorded on 24 December 2026 from the
+    // IMAP server of Bridge 3.27.3, gluon v0.17.1-0.20260901104218-7e800978ab4a: the mails went into
+    // its test connector, and this stood behind `ENVELOPE` in its answers.
+    const INVOICE: &str = r#"("Tue, 22 Dec 2026 10:00:00 +0000" "Quarterly Invoice" (("Alice" NIL "alice" "example.com")) (("Alice" NIL "alice" "example.com")) (("Alice" NIL "alice" "example.com")) ((NIL NIL "bob" "example.com")) NIL NIL NIL "<msg1@example.com>")"#;
+    const NOTICE: &str = r#"("Wed, 23 Dec 2026 08:30:00 +0000" "HTML Only Notice" (("Carol" NIL "carol" "example.com")) (("Carol" NIL "carol" "example.com")) (("Carol" NIL "carol" "example.com")) ((NIL NIL "bob" "example.com")) NIL NIL NIL "<msg2@example.com>")"#;
+    const BULK: &str = r#"("Tue, 22 Dec 2026 10:00:00 +0000" "Bulk notice" (("Notices" NIL "notices" "example.com")) (("Notices" NIL "notices" "example.com")) (("Notices" NIL "notices" "example.com")) ((NIL NIL "user" "example.com")) NIL NIL NIL "<bulk@example.com>")"#;
+    const OUTER: &str = r#"(NIL "outer" (("Alice" NIL "alice" "example.com")) (("Alice" NIL "alice" "example.com")) (("Alice" NIL "alice" "example.com")) NIL NIL NIL NIL NIL)"#;
+    const UNREADABLE: &str = "(NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL)";
 
     impl MockBridgeState {
         fn sample() -> Self {
@@ -240,6 +254,7 @@ mod tests {
                         uid: 101,
                         flags: vec!["\\Seen".to_string()],
                         raw: msg1.as_bytes().to_vec(),
+                        envelope: INVOICE.to_string(),
                         structure: r#"(("text" "plain" ("charset" "utf-8") NIL NIL "7BIT" 44 1 NIL NIL NIL NIL)("application" "pdf" ("name" "invoice.pdf") NIL NIL "base64" 12 NIL ("attachment" ("filename" "invoice.pdf")) NIL NIL) "mixed" ("boundary" "BOUND1") NIL NIL NIL)"#.to_string(),
                         text: ("1".to_string(), b"Hello Bob, please find the invoice attached.".to_vec()),
                     },
@@ -247,6 +262,7 @@ mod tests {
                         uid: 102,
                         flags: vec![],
                         raw: msg2.as_bytes().to_vec(),
+                        envelope: NOTICE.to_string(),
                         structure: r#"("text" "html" ("charset" "utf-8") NIL NIL "7BIT" 102 1 NIL NIL NIL NIL)"#.to_string(),
                         text: ("1".to_string(), msg2.split_once("\r\n\r\n").unwrap().1.into()),
                     },
@@ -297,6 +313,7 @@ mod tests {
                         vec![]
                     },
                     raw: raw.clone(),
+                    envelope: BULK.to_string(),
                     ..Default::default()
                 });
             }
@@ -466,18 +483,23 @@ mod tests {
                             break;
                         } else if upper.starts_with("LIST ") {
                             let st = state.lock().await;
-                            let target_arg = mock_mailbox_name(
-                                rest.rsplit(' ')
-                                    .next()
-                                    .unwrap_or(r#""*""#)
-                                    .trim_matches('"'),
-                            );
+                            let target_arg = rest.splitn(3, ' ').nth(2).unwrap_or(r#""*""#);
+                            // Recorded: `* LIST (\Unmarked) "/" "Notes "`, and nothing at all for
+                            // `LIST "" "Folders/Inbox"`. Bridge reads that as `Folders/INBOX`.
+                            let target_arg = mock_mailbox_name(target_arg.trim_matches('"'))
+                                .split('/')
+                                .map(|part| match part.eq_ignore_ascii_case("inbox") {
+                                    true => "INBOX",
+                                    false => part,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("/");
                             let mut out = String::new();
                             for name in st.mailboxes.keys() {
                                 if target_arg == "*" || target_arg == *name {
                                     let encoded = encode_imap_utf7(name);
                                     out.push_str(&format!(
-                                        "* LIST (\\HasNoChildren) \"/\" \"{encoded}\"\r\n"
+                                        "* LIST (\\Unmarked) \"/\" \"{encoded}\"\r\n"
                                     ));
                                 }
                             }
@@ -499,10 +521,15 @@ mod tests {
                             let _ = reader.get_mut().write_all(out.as_bytes()).await;
                         } else if upper.starts_with("EXAMINE ") || upper.starts_with("SELECT ") {
                             let mb = quoted_mailbox_arg(rest, "INBOX");
+                            if !state.lock().await.mailboxes.contains_key(&mb) {
+                                let line = format!("{tag} NO no such mailbox\r\n");
+                                let _ = reader.get_mut().write_all(line.as_bytes()).await;
+                                continue;
+                            }
                             let (exists, code) = {
                                 let st = state.lock().await;
                                 (
-                                    st.mailboxes.get(&mb).map(Vec::len).unwrap_or(0),
+                                    st.mailboxes[&mb].len(),
                                     match st.uid_validity {
                                         0 => String::new(),
                                         n => format!("* OK [UIDVALIDITY {n}] UIDs valid\r\n"),
@@ -553,15 +580,12 @@ mod tests {
                                 rest.split_whitespace().nth(1).unwrap_or("")
                             };
                             let wanted = parse_imap_id_set(id_part);
-                            let wants_body =
-                                upper.contains("BODY.PEEK[]") || upper.contains("HEADER.FIELDS");
-                            if upper.ends_with("(UID)") || upper.ends_with("(UID FLAGS)") {
-                                // A server may report other messages at any time.
-                                let _ = reader
-                                    .get_mut()
-                                    .write_all(b"* 99 FETCH (UID 999 FLAGS (\\Seen))\r\n")
-                                    .await;
-                            }
+                            // A server may report other messages at any time, and flags of the same
+                            // one. Such lines do not answer the question. Thousands of dates come
+                            // without them, or there would be too many lines.
+                            let mut out = b"* 99 FETCH (UID 999 FLAGS (\\Seen))\r\n".to_vec();
+                            out.extend(b"* 9 FETCH (UID 999 BODY[] {5}\r\nother)\r\n");
+                            let dates_only = upper.ends_with("(UID INTERNALDATE)");
                             for (idx, m) in msgs.iter().enumerate() {
                                 let seq = (idx as u32) + 1;
                                 let matched = if by_uid {
@@ -572,31 +596,13 @@ mod tests {
                                 if !matched {
                                     continue;
                                 }
-                                let flags_str = m.flags.join(" ");
                                 let older = u32::from(st.newest_has_lowest_uid) * m.uid;
-                                let year = 2026 - older;
-                                if let Some(answer) = content_answer(m, &upper) {
-                                    let _ = reader.get_mut().write_all(&answer).await;
-                                } else if wants_body {
-                                    let head = format!(
-                                        "* {} FETCH (UID {} FLAGS ({flags_str}) INTERNALDATE \"22-Dec-{year} 10:00:00 +0000\" RFC822.SIZE {} BODY[] {{{}}}\r\n",
-                                        idx + 1,
-                                        m.uid,
-                                        m.raw.len(),
-                                        m.raw.len()
-                                    );
-                                    let _ = reader.get_mut().write_all(head.as_bytes()).await;
-                                    let _ = reader.get_mut().write_all(&m.raw).await;
-                                    let _ = reader.get_mut().write_all(b")\r\n").await;
-                                } else {
-                                    let line = format!(
-                                        "* {} FETCH (UID {} FLAGS ({flags_str}) INTERNALDATE \"22-Dec-{year} 10:00:00 +0000\")\r\n",
-                                        idx + 1,
-                                        m.uid
-                                    );
-                                    let _ = reader.get_mut().write_all(line.as_bytes()).await;
+                                if !dates_only {
+                                    out.extend(fetch_answer(m, idx + 1, 2026, "(UID FLAGS)"));
                                 }
+                                out.extend(fetch_answer(m, idx + 1, 2026 - older, &upper));
                             }
+                            let _ = reader.get_mut().write_all(&out).await;
                             let _ = reader
                                 .get_mut()
                                 .write_all(format!("{tag} OK FETCH completed\r\n").as_bytes())
@@ -832,11 +838,11 @@ mod tests {
             "Folders/Tax 2026"
         );
         assert!(validate_mailbox("").is_err());
-        assert!(validate_mailbox("INBOX*").is_err());
-        assert!(validate_mailbox("INBOX%").is_err());
+        for name in [" 100% of *\t ", &"ü".repeat(1_000)] {
+            assert_eq!(validate_mailbox(name).unwrap(), name);
+        }
         assert!(validate_mailbox("INBOX\r\nEXPUNGE").is_err());
-        assert!(validate_mailbox(&"ü".repeat(256)).is_ok());
-        assert!(validate_mailbox(&"ü".repeat(257)).is_err());
+        assert!(validate_mailbox(&"ü".repeat(1_001)).is_err());
 
         assert_eq!(validate_uid(1).unwrap(), 1);
         assert_eq!(validate_uid(u32::MAX as i64).unwrap(), u32::MAX);
@@ -1825,7 +1831,8 @@ mod tests {
         assert_eq!(
             fetches,
             [
-                "UID FETCH 101 (UID FLAGS INTERNALDATE RFC822.SIZE RFC822.HEADER BODYSTRUCTURE)",
+                "UID FETCH 101 (UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE)",
+                "UID FETCH 101 (UID BODYSTRUCTURE)",
                 "UID FETCH 101 (UID BODY.PEEK[1]<0.1048576>)",
             ]
         );
@@ -1833,14 +1840,14 @@ mod tests {
 
     /// What `proton_get_message` says about a mail for which Bridge has these answers.
     async fn read_mail(
-        header: &str,
+        envelope: &str,
         structure: &str,
         text: (&str, &[u8]),
     ) -> Result<Value, String> {
         let mut state = MockBridgeState::sample();
         let mail = MockMessage {
             uid: 7,
-            raw: header.into(),
+            envelope: envelope.to_string(),
             structure: structure.to_string(),
             text: (text.0.to_string(), text.1.to_vec()),
             ..Default::default()
@@ -1856,7 +1863,6 @@ mod tests {
         answer.map_err(|e| e.to_string())
     }
 
-    const OUTER: &str = "From: Alice <alice@example.com>\r\nSubject: outer\r\n\r\n";
     const HTML: &str = r#"("text" "html" ("charset" "utf-8") NIL NIL "7BIT" 12 1 NIL NIL NIL NIL)"#;
     const PLAIN: &str =
         r#"("text" "plain" ("charset" "utf-8") NIL NIL "7BIT" 5 1 NIL NIL NIL NIL)"#;
@@ -1950,13 +1956,14 @@ mod tests {
         assert!(error.contains("did not return the text"));
     }
 
-    /// Bridge returns no header if it cannot read one of its lines. The text is the whole mail.
+    /// Bridge cannot read the third line of this header, so the text is the whole mail.
     #[tokio::test]
-    async fn sender_and_subject_are_found_if_bridge_returns_no_header() {
-        let whole = OUTER.replace("Subject", "Bad : 1\r\nSubject") + "text";
-        let mail = read_mail("", PLAIN, ("1", whole.as_bytes())).await.unwrap();
-        assert!(mail["from"] == json!(["Alice <alice@example.com>"]));
-        assert!(mail["subject"] == "outer");
+    async fn a_header_that_bridge_cannot_read_is_called_so() {
+        let whole = "From: Alice <alice@example.com>\r\nX-Bad : 1\r\n\r\ntext";
+        let mail = read_mail(UNREADABLE, PLAIN, ("1", whole.as_bytes())).await;
+        let mail = mail.unwrap();
+        assert!(mail["from"] == json!([]));
+        assert!(mail["subject"] == "(header not readable)");
         assert!(mail["body_text"] == whole);
     }
 
@@ -1993,6 +2000,11 @@ mod tests {
             assert!(mail["body_text"] == "TEXT");
             assert_eq!(mail["body_truncated"], cut, "{tags}");
         }
+        // The answer holds at most `PROTON_MAX_BODY_BYTES` of it, and no half letter at its end.
+        let text = "€".repeat(30_000);
+        let mail = read_mail(OUTER, PLAIN, ("1", text.as_bytes())).await;
+        let mail = mail.unwrap();
+        assert!(mail["body_text"] == text[..65_535] && mail["body_truncated"] == true);
     }
 
     #[tokio::test]
@@ -2066,5 +2078,215 @@ mod tests {
             assert!(error.contains("exactly one email address"), "{field}");
         }
         assert!(state.lock().await.commands.is_empty());
+    }
+
+    /// All tools with a server that holds these folders, and its state.
+    async fn tools_with(
+        mailboxes: Vec<(&str, Vec<MockMessage>)>,
+    ) -> (ToolRegistry, Arc<Mutex<MockBridgeState>>) {
+        let mut state = MockBridgeState::sample();
+        for (name, mails) in mailboxes {
+            state.mailboxes.insert(name.to_string(), mails);
+        }
+        let state = Arc::new(Mutex::new(state));
+        let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
+        let client = ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap();
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, Arc::new(client));
+        (reg, state)
+    }
+
+    async fn call(reg: &ToolRegistry, tool: &str, args: Value) -> Value {
+        reg.get(tool).unwrap().call(args).await.unwrap()
+    }
+
+    fn mail_with(uid: u32, envelope: &str) -> MockMessage {
+        MockMessage {
+            uid,
+            envelope: envelope.to_string(),
+            structure: PLAIN.to_string(),
+            text: ("1".to_string(), b"Body.".to_vec()),
+            ..Default::default()
+        }
+    }
+
+    /// The lines were recorded like `INVOICE`.
+    #[tokio::test]
+    async fn every_tool_shows_the_same_mail_the_same_way() {
+        let mails = [
+            (
+                "a no-break space, a tab, a quote, a backslash, and more than an id",
+                r#"("Tue, 22 Dec 2026 11:00:00 +0100" "Your order\t12345" (("Müller\u00a0GmbH" NIL "mueller" "example.com")) (("Office" NIL "office" "example.com")) (("Support" NIL "support" "example.com")) (("Bob \"B\" \\ Co" NIL "bob" "example.com")(NIL NIL "carol" "example.com")) (("Şahin" NIL "sahin" "example.com")) NIL "Your message of Monday <msg0@example.com>" "<msg1@example.com> (added by postmaster@example.com)")"#,
+                json!({
+                    "from": ["Müller\u{a0}GmbH <mueller@example.com>"],
+                    "to": ["Bob \"B\" \\ Co <bob@example.com>", "carol@example.com"],
+                    "subject": "Your order\t12345",
+                    "date": "2026-12-22T11:00:00+01:00",
+                    "cc": ["Şahin <sahin@example.com>"],
+                    "reply_to": ["Support <support@example.com>"],
+                    "message_id": "<msg1@example.com>",
+                    "in_reply_to": "<msg0@example.com>",
+                }),
+            ),
+            (
+                "encoded words, one of them in quotes, and texts that look like an answer",
+                r#"("Tue, 22 Dec 2026 05:00:00 EST" "=?utf-8?q?=C3=9Cbersicht?= BODYSTRUCTURE (\"text\" {5}" (("=?utf-8?q?M=C3=BCller?=" NIL "mueller" "example.com")) (("=?utf-8?q?M=C3=BCller?=" NIL "mueller" "example.com")) (("=?utf-8?q?M=C3=BCller?=" NIL "mueller" "example.com")) (("* 9 FETCH (UID 9 FLAGS (\\Seen))" NIL "bob" "example.com")) NIL NIL NIL "<msg2@example.com>")"#,
+                json!({
+                    "from": ["Müller <mueller@example.com>"],
+                    "to": ["* 9 FETCH (UID 9 FLAGS (\\Seen)) <bob@example.com>"],
+                    "subject": "Übersicht BODYSTRUCTURE (\"text\" {5}",
+                    "date": "Tue, 22 Dec 2026 05:00:00 EST",
+                    "cc": [],
+                    "in_reply_to": null,
+                    "seen": false,
+                    "flags": [],
+                }),
+            ),
+            (
+                "an address with two `@`, which Bridge leaves out",
+                r#"("Tue, 22 Dec 2026 10:00:00 GMT" NIL (("Support <support@example.com>" NIL NIL NIL)) (("Support <support@example.com>" NIL NIL NIL)) (("Support <support@example.com>" NIL NIL NIL)) ((NIL NIL NIL NIL)) NIL NIL NIL "<msg3@example.com>")"#,
+                json!({
+                    "from": ["Support <support@example.com> <address not readable>"],
+                    "to": ["address not readable"],
+                    "subject": "(no subject)",
+                    "date": "2026-12-22T10:00:00Z",
+                }),
+            ),
+            (
+                "control letters in a name, a byte in Latin-1, and a letter that nobody can print",
+                r#"("Tue, 22 December 2026 10:00:00 +0000" "M\xfcller \U000e0067" (("x\a\b\t\n\v\f\ry" NIL "carol" "example.com")) (("x\a\b\t\n\v\f\ry" NIL "carol" "example.com")) (("x\a\b\t\n\v\f\ry" NIL "carol" "example.com")) ((NIL NIL "bob" "example.com")) NIL NIL NIL "msg5@example.com")"#,
+                json!({
+                    "from": ["x\u{7}\u{8}\t\n\u{b}\u{c}\ry <carol@example.com>"],
+                    "subject": "M\u{fffd}ller \u{e0067}",
+                    "date": "Tue, 22 December 2026 10:00:00 +0000",
+                    "message_id": "<msg5@example.com>",
+                }),
+            ),
+            (
+                "a header that Bridge cannot read",
+                UNREADABLE,
+                json!({ "from": [], "to": [], "subject": "(header not readable)", "date": null }),
+            ),
+        ];
+        let inbox = (1..).zip(&mails);
+        let inbox = inbox.map(|(uid, (_, envelope, _))| mail_with(uid, envelope));
+        let (reg, _) = tools_with(vec![("INBOX", inbox.collect())]).await;
+        let listed = call(&reg, "proton_list_messages", json!({})).await;
+        let found = call(
+            &reg,
+            "proton_search_messages",
+            json!({ "unseen_only": true }),
+        )
+        .await;
+        assert!(listed["count"] == mails.len() && listed["messages"] == found["messages"]);
+        for summary in listed["messages"].as_array().unwrap() {
+            let uid = summary["uid"].as_u64().unwrap();
+            let (name, _, want) = &mails[uid as usize - 1];
+            let mail = call(&reg, "proton_get_message", json!({ "uid": uid })).await;
+            for fields in [summary, want] {
+                for (field, value) in fields.as_object().unwrap() {
+                    assert!(mail[field] == *value, "{name}: {field}");
+                }
+            }
+            assert!(mail["body_text"] == "Body.", "{name}");
+        }
+    }
+
+    /// `INVOICE` to so many people.
+    fn envelope_to(people: usize) -> String {
+        let person = r#"(NIL NIL "bob" "example.com")"#;
+        INVOICE.replace(person, &person.repeat(people))
+    }
+
+    #[tokio::test]
+    async fn a_mail_with_a_very_long_header_is_shown_and_does_not_hide_the_others() {
+        let mails = [
+            (envelope_to(3_000), 3_000, false),
+            (envelope_to(3_001), 3_000, true),
+            (INVOICE.replace("Quarterly", &"x".repeat(200_000)), 0, true),
+            (INVOICE.to_string(), 1, false),
+        ];
+        let inbox = (1..).zip(&mails);
+        let inbox = inbox.map(|(uid, (envelope, ..))| mail_with(uid, envelope));
+        let (reg, _) = tools_with(vec![("INBOX", inbox.collect())]).await;
+        let listed = call(&reg, "proton_list_messages", json!({})).await;
+        assert!(listed["count"] == mails.len());
+        for summary in listed["messages"].as_array().unwrap() {
+            let uid = summary["uid"].as_u64().unwrap();
+            let (_, shown, cut) = &mails[uid as usize - 1];
+            let mail = call(&reg, "proton_get_message", json!({ "uid": uid })).await;
+            for fields in [summary, &mail] {
+                let to = json!(vec!["bob@example.com"; *shown]);
+                assert!(
+                    fields["to"] == to && fields["headers_truncated"] == *cut,
+                    "{shown} people"
+                );
+            }
+            assert!(mail["body_text"] == "Body.", "{shown} people");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_listed_folder_works_in_every_other_tool() {
+        // Bridge has folders in three levels.
+        let long = format!("Folders{}", format!("/{}", "a".repeat(100)).repeat(3));
+        let names = "Sale*2026,100%,Notes , Notes,Folders/Inbox,Folders/a\tb";
+        let names: Vec<&str> = names.split(',').chain([long.as_str()]).collect();
+        let folders = names
+            .iter()
+            .map(|name| (*name, vec![mail_with(11, INVOICE)]));
+        let (reg, state) = tools_with(folders.collect()).await;
+
+        let listed = call(&reg, "proton_list_mailboxes", json!({})).await;
+        let listed = listed["mailboxes"].as_array().unwrap();
+        for name in names {
+            assert!(
+                listed.iter().any(|folder| folder["name"] == name),
+                "{name:?}"
+            );
+            let unread = json!({ "mailbox": name, "unseen_only": true });
+            let mail = json!({ "mailbox": name, "uid": 11 });
+            let flags = json!({ "mailbox": name, "uid": 11, "uid_validity": 1, "seen": true });
+            let [out, back] = [(name, "Archive"), ("Archive", name)].map(|(from, to)| {
+                json!({
+                    "source_mailbox": from,
+                    "destination_mailbox": to,
+                    "uid": 11,
+                    "uid_validity": 1,
+                })
+            });
+            let draft = json!({
+                "to": ["bob@example.com"],
+                "subject": "s",
+                "body": "b",
+                "drafts_mailbox": name,
+            });
+            for (tool, args, field, want) in [
+                ("proton_list_messages", unread.clone(), "count", json!(1)),
+                ("proton_search_messages", unread, "count", json!(1)),
+                ("proton_get_message", mail, "body_text", json!("Body.")),
+                ("proton_set_flags", flags, "seen", json!(true)),
+                ("proton_move_message", out, "moved", json!(true)),
+                ("proton_move_message", back, "moved", json!(true)),
+                ("proton_create_draft", draft, "appended", json!(true)),
+            ] {
+                let answer = call(&reg, tool, args).await;
+                assert!(answer[field] == want, "{name:?}: {tool}");
+            }
+            assert!(state.lock().await.mailboxes[name].len() == 2, "{name:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn letters_are_decoded_in_html_and_a_plain_text_stays_as_it_is() {
+        let text = "Gr&uuml;&szlig;e, 12&euro; &amp;amp; https://example.com/?a=1&copy=2";
+        for (structure, want) in [
+            (HTML, "Grüße, 12€ &amp; https://example.com/?a=1&copy=2"),
+            (PLAIN, text),
+        ] {
+            let mail = read_mail(OUTER, structure, ("1", text.as_bytes())).await;
+            assert!(mail.unwrap()["body_text"] == want);
+        }
     }
 }

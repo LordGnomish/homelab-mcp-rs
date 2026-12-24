@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use base64::engine::{general_purpose, GeneralPurpose};
 use base64::{alphabet, Engine};
-use mail_parser::{Address, HeaderValue, MessageParser};
+use mail_parser::MessageParser;
 use mcp_core::error::McpError;
 use rustls::ClientConfig;
 use serde::Serialize;
@@ -46,6 +46,11 @@ const MAX_SEARCH_LINE_BYTES: usize = 2 * 1024 * 1024;
 /// BODYSTRUCTURE lists all parts of a mail on one line, about 450 bytes for a photo with a
 /// long name. In memory a part takes many times as much.
 const MAX_STRUCTURE_LINE_BYTES: usize = 512 * 1024;
+/// ENVELOPE names every receiver of a mail on one line, 128 KiB are about 2,000 with their names.
+const MAX_ENVELOPE_LINE_BYTES: usize = 128 * 1024;
+/// More people are not shown in one field of a mail. A list has up to 50 mails, and in memory a
+/// short address takes ten times as much as on the line.
+const MAX_PEOPLE: usize = 3_000;
 const MAX_LITERAL_BYTES: usize = 25 * 1024 * 1024;
 /// Only the beginning of a longer text is loaded. An answer holds at most 512 KiB of it, and
 /// decoding takes many times its size in memory.
@@ -77,6 +82,8 @@ pub struct MessageSummary {
     pub subject: String,
     pub from: Vec<String>,
     pub to: Vec<String>,
+    /// The header is longer than this server reads. Receivers or more are missing here.
+    pub headers_truncated: bool,
     pub date: Option<String>,
     pub internal_date: Option<String>,
     pub size_bytes: Option<u64>,
@@ -95,22 +102,12 @@ pub struct AttachmentMeta {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FullMessage {
-    pub uid: u32,
-    pub uid_validity: u32,
-    pub mailbox: String,
-    pub subject: String,
-    pub from: Vec<String>,
-    pub to: Vec<String>,
+    #[serde(flatten)]
+    pub summary: MessageSummary,
     pub cc: Vec<String>,
     pub reply_to: Vec<String>,
-    pub date: Option<String>,
-    pub internal_date: Option<String>,
     pub message_id: Option<String>,
     pub in_reply_to: Option<String>,
-    pub size_bytes: Option<u64>,
-    pub flags: Vec<String>,
-    pub seen: bool,
-    pub flagged: bool,
     pub body_text: String,
     pub body_source: String,
     pub body_truncated: bool,
@@ -236,14 +233,27 @@ async fn read_raw_line(stream: &mut TcpStream, timeout: Duration) -> Result<Stri
     .map_err(|_| upstream_err("Timed out waiting for IMAP server handshake".to_string()))?
 }
 
-fn line_limit_for_prefix(buf: &[u8]) -> usize {
-    if buf.starts_with(b"* SEARCH") {
-        MAX_SEARCH_LINE_BYTES
-    } else if buf.starts_with(b" BODYSTRUCTURE ") {
-        MAX_STRUCTURE_LINE_BYTES
-    } else {
-        MAX_LINE_BYTES
+/// Refuses a line that is too long, but cuts an ENVELOPE: its sender decides how long it gets, and
+/// one mail may not hide all others. The backslash at the end says that it was cut. No whole line
+/// ends with one, and a line that does cannot announce a literal.
+fn keep_to_limit(line: &mut Vec<u8>) -> Result<(), McpError> {
+    let words: Vec<&[u8]> = line.splitn(7, |byte| *byte == b' ').collect();
+    let (limit, may_be_cut) = match words.as_slice() {
+        [b"*", b"SEARCH", ..] => (MAX_SEARCH_LINE_BYTES, false),
+        [_, _, b"FETCH", _, _, b"BODYSTRUCTURE", ..] => (MAX_STRUCTURE_LINE_BYTES, false),
+        [_, _, b"FETCH", ..] => (MAX_ENVELOPE_LINE_BYTES, true),
+        _ => (MAX_LINE_BYTES, false),
+    };
+    if line.len() > limit {
+        if !may_be_cut {
+            return Err(upstream_err(
+                "IMAP response line exceeded maximum allowed size".to_string(),
+            ));
+        }
+        line.truncate(limit);
+        line.push(b'\\');
     }
+    Ok(())
 }
 
 async fn read_buffered_line<R: AsyncRead + Unpin>(
@@ -265,24 +275,14 @@ async fn read_buffered_line<R: AsyncRead + Unpin>(
                 }
                 break;
             }
-            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-                buf.extend_from_slice(&available[..=pos]);
-                reader.consume(pos + 1);
+            let end = available.iter().position(|&b| b == b'\n');
+            let used = end.map_or(available.len(), |at| at + 1);
+            buf.extend_from_slice(&available[..used]);
+            reader.consume(used);
+            keep_to_limit(&mut buf)?;
+            if end.is_some() {
                 break;
             }
-            buf.extend_from_slice(available);
-            let consumed = available.len();
-            reader.consume(consumed);
-            if buf.len() > line_limit_for_prefix(&buf) {
-                return Err(upstream_err(
-                    "IMAP response line exceeded maximum allowed size".to_string(),
-                ));
-            }
-        }
-        if buf.len() > line_limit_for_prefix(&buf) {
-            return Err(upstream_err(
-                "IMAP response line exceeded maximum allowed size".to_string(),
-            ));
         }
         Ok(String::from_utf8_lossy(&buf)
             .trim_end_matches(['\r', '\n'])
@@ -304,11 +304,11 @@ fn newest_first(mut dated: Vec<(i64, u32)>, limit: usize, offset: usize) -> Vec<
 }
 
 fn parse_dated_uids(resp: &CommandResponse) -> Vec<(i64, u32)> {
-    let lines = resp.untagged.iter().map(|item| item.lines.join(" "));
-    lines
-        .filter_map(|line| {
-            let date = parse_fetch_internal_date(&line)?;
-            Some((internal_date_seconds(&date), parse_fetch_uid(&line)?))
+    fetch_answers(resp)
+        .filter_map(|(_, answer)| {
+            let date = param(&answer, "INTERNALDATE");
+            let uid = uid_in(&answer)?;
+            (!date.is_empty()).then(|| (internal_date_seconds(date), uid))
         })
         .collect()
 }
@@ -460,7 +460,8 @@ fn list_at(list: &[ImapVal], at: usize) -> &[ImapVal] {
 }
 
 /// Reads the list at the start of `input`. The sender of a mail decides how deep it goes, so
-/// this is a loop with a limit and not a recursion.
+/// this is a loop with a limit and not a recursion. If the line was cut, all lists end there,
+/// without the value that is not complete.
 fn parse_imap_list(input: &str) -> Option<Vec<ImapVal>> {
     let mut input = input.strip_prefix('(')?;
     let mut open = vec![Vec::new()];
@@ -473,31 +474,74 @@ fn parse_imap_list(input: &str) -> Option<Vec<ImapVal>> {
             open.push(Vec::new());
             input = rest;
             continue;
-        } else if let Some(rest) = input.strip_prefix(')') {
+        } else if input.is_empty() || input.starts_with(')') {
             let done = open.pop()?;
             if open.is_empty() {
                 return Some(done);
             }
-            input = rest;
+            input = input.get(1..).unwrap_or_default();
             ImapVal::List(done)
-        } else if input.starts_with('"') {
-            let (text, rest) = unescape_imap_quoted(input)?;
+        } else {
+            let read = if input.starts_with('"') {
+                unescape_imap_quoted(input)
+            } else {
+                input.find([' ', '(', ')']).map(|end| {
+                    let (word, rest) = input.split_at(end);
+                    (if word == "NIL" { "" } else { word }.to_string(), rest)
+                })
+            };
+            let Some((text, rest)) = read else {
+                input = "";
+                continue;
+            };
             input = rest;
             ImapVal::Text(text)
-        } else {
-            let (atom, rest) = input.split_at(input.find([' ', '(', ')'])?);
-            input = rest;
-            ImapVal::Text(if atom == "NIL" { "" } else { atom }.to_string())
         };
         open.last_mut()?.push(value);
     }
 }
 
-/// The value of `key` in a list of names and values.
-fn param<'a>(list: &'a [ImapVal], key: &str) -> &'a str {
+/// The place of the value of `key` in a list of names and values, or the end of the list.
+fn place_of(list: &[ImapVal], key: &str) -> usize {
     let mut names = (0..list.len()).step_by(2);
     let found = names.find(|at| text_at(list, *at) == key);
-    found.map_or("", |at| text_at(list, at + 1))
+    found.map_or(list.len(), |at| at + 1)
+}
+
+/// The value of `key` in a list of names and values.
+fn param<'a>(list: &'a [ImapVal], key: &str) -> &'a str {
+    text_at(list, place_of(list, key))
+}
+
+/// The FETCH answers as names and values in turn. What a sender wrote is always a value there and
+/// never taken for a name. A literal stands there as `{n}`.
+fn fetch_answers(resp: &CommandResponse) -> impl Iterator<Item = (&UntaggedItem, Vec<ImapVal>)> {
+    resp.untagged.iter().filter_map(|item| {
+        let line = item.lines.join(" ");
+        let list = line.split_once(" FETCH ")?.1;
+        Some((item, parse_imap_list(list)?))
+    })
+}
+
+fn uid_in(answer: &[ImapVal]) -> Option<u32> {
+    param(answer, "UID").parse().ok()
+}
+
+fn flags_in(answer: &[ImapVal]) -> Vec<String> {
+    let flags = list_at(answer, place_of(answer, "FLAGS"));
+    let names = (0..flags.len()).map(|at| text_at(flags, at));
+    names.map(ToString::to_string).collect()
+}
+
+/// The answer about this mail that has `name`. A server may add lines about other messages at any
+/// time, they do not count.
+fn answer_for<'a>(
+    resp: &'a CommandResponse,
+    uid: u32,
+    name: &str,
+) -> Option<(&'a UntaggedItem, Vec<ImapVal>)> {
+    fetch_answers(resp)
+        .find(|(_, answer)| uid_in(answer) == Some(uid) && place_of(answer, name) < answer.len())
 }
 
 /// One part of a mail that has no parts of its own.
@@ -562,19 +606,27 @@ fn collect_body_leaves(part: &[ImapVal], place: &str, alternative: bool, out: &m
         readable: !attachment && matches!(mime_type.as_str(), "text/plain" | "text/html"),
         alternative,
         file: AttachmentMeta {
-            filename: decode_name(name),
+            filename: match decode_words(name) {
+                name if name.is_empty() => "unnamed-attachment".to_string(),
+                name => name,
+            },
             mime_type,
             size_bytes,
         },
     });
 }
 
-/// Bridge writes names with letters outside ASCII as encoded words, the same as in a subject.
-fn decode_name(name: &str) -> String {
-    let header = format!("Subject: {name}\r\n\r\n");
+/// Bridge passes on encoded words as they are, in a subject, in the name of a file, and in the
+/// name of a person if it stands in quotes.
+fn decode_words(text: &str) -> String {
+    if !text.contains("=?") {
+        return text.to_string();
+    }
+    // A line end in the text would end the header.
+    let header = format!("Subject: {}\r\n\r\n", text.replace(['\r', '\n'], " "));
     let parsed = MessageParser::default().parse(&header);
-    let name = parsed.as_ref().and_then(|mail| mail.subject());
-    name.unwrap_or("unnamed-attachment").to_string()
+    let decoded = parsed.as_ref().and_then(|mail| mail.subject());
+    decoded.unwrap_or_default().to_string()
 }
 
 /// The mail parser knows all charsets and encodings, so it gets the part as a small mail.
@@ -899,8 +951,9 @@ impl ImapSession {
     }
 
     pub async fn mailbox_exists(&mut self, mailbox: &str) -> Result<bool, McpError> {
-        let quoted = Self::encode_mailbox_arg(mailbox)?;
-        let resp = self.command(&format!(r#"LIST "" {quoted}"#)).await?;
+        // Bridge reads `Inbox` in the name of a LIST as `INBOX`, also below another folder, so it
+        // does not find `Folders/Inbox` by its name. The full list has every folder.
+        let resp = self.command(r#"LIST "" "*""#).await?;
         Ok(resp
             .untagged
             .iter()
@@ -1051,14 +1104,13 @@ impl ImapSession {
             return Ok(Vec::new());
         }
         let uid_set = format_uid_set(uids);
-        let cmd = format!(
-            "UID FETCH {uid_set} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)])"
-        );
-        let resp = self.command(&cmd).await?;
+        let resp = self
+            .command(&format!("UID FETCH {uid_set} {SUMMARY}"))
+            .await?;
         // In the order of `uids`, without lines about other messages.
         let mut summaries = Vec::new();
-        for item in &resp.untagged {
-            if let Some(s) = parse_fetch_summary(mailbox, uid_validity, item) {
+        for (item, answer) in fetch_answers(&resp) {
+            if let Some(s) = parse_fetch_summary(mailbox, uid_validity, item, &answer) {
                 if let Some(place) = uids.iter().position(|uid| *uid == s.uid) {
                     summaries.push((place, s));
                 }
@@ -1076,50 +1128,65 @@ impl ImapSession {
     ) -> Result<FullMessage, McpError> {
         let examine = self.mailbox_command("EXAMINE", mailbox).await?;
         let uid_validity = require_uid_validity(&examine)?;
-        // RFC822.HEADER is the header of this mail in every case, also if its type is
-        // message/rfc822. It comes first, so the first literal is the header.
-        let cmd = format!(
-            "UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE RFC822.HEADER BODYSTRUCTURE)"
-        );
-        let resp = self.command(&cmd).await?;
-        let item = answer_for(&resp, uid).ok_or_else(|| {
+        // The same question as in a list, so every tool shows the same.
+        let resp = self.command(&format!("UID FETCH {uid} {SUMMARY}")).await?;
+        let mail = answer_for(&resp, uid, "ENVELOPE").and_then(|(item, answer)| {
+            let summary = parse_fetch_summary(mailbox, uid_validity, item, &answer)?;
+            let envelope = list_at(&answer, place_of(&answer, "ENVELOPE"));
+            Some(FullMessage {
+                summary,
+                cc: addresses(envelope, 6),
+                reply_to: addresses(envelope, 4),
+                message_id: first_id(text_at(envelope, 9)),
+                in_reply_to: first_id(text_at(envelope, 8)),
+                body_text: String::new(),
+                body_source: "empty".to_string(),
+                body_truncated: false,
+                attachments: Vec::new(),
+            })
+        });
+        let mut mail = mail.ok_or_else(|| {
             McpError::Validation(format!(
                 "Message UID {uid} not found in mailbox '{mailbox}'"
             ))
         })?;
-        let after_header = item.lines[1..].join(" ");
-        let structure = after_header
-            .split_once("BODYSTRUCTURE ")
-            .and_then(|(_, list)| parse_imap_list(list))
-            .ok_or_else(|| {
-                upstream_err("The structure of this mail is too deep or cannot be read".to_string())
-            })?;
+
+        let cmd = format!("UID FETCH {uid} (UID BODYSTRUCTURE)");
+        let resp = self.command(&cmd).await?;
+        let (_, structure) = answer_for(&resp, uid, "BODYSTRUCTURE").ok_or_else(|| {
+            upstream_err("The structure of this mail is too deep or cannot be read".to_string())
+        })?;
+        let structure = list_at(&structure, place_of(&structure, "BODYSTRUCTURE"));
         let mut leaves = Vec::new();
-        collect_body_leaves(&structure, "", false, &mut leaves);
+        collect_body_leaves(structure, "", false, &mut leaves);
 
         // Bridge puts the text of the mail first. A text behind it is a file or a footer.
         let shown = leaves.iter().position(|leaf| leaf.readable);
-        let mut text = (String::new(), false);
         if let Some(leaf) = shown.map(|at| &leaves[at]) {
-            let number = &leaf.number;
-            let cmd = format!("UID FETCH {uid} (UID BODY.PEEK[{number}]<0.{MAX_TEXT_PART_BYTES}>)");
+            let cmd = format!(
+                "UID FETCH {uid} (UID BODY.PEEK[{}]<0.{MAX_TEXT_PART_BYTES}>)",
+                leaf.number
+            );
             let resp = self.command(&cmd).await?;
-            let answer = answer_for(&resp, uid)
+            let answer = answer_for(&resp, uid, &format!("BODY[{}]<0>", leaf.number));
+            let raw = answer
+                .and_then(|(item, _)| item.literals.first())
                 .ok_or_else(|| upstream_err("IMAP FETCH did not return the text".to_string()))?;
-            let raw = &answer.literals[0];
-            let cut = raw.len() >= MAX_TEXT_PART_BYTES;
-            text = (decode_text_part(leaf, raw), cut);
+            let mut text = decode_text_part(leaf, raw);
+            mail.body_source = leaf.file.mime_type.clone();
+            if mail.body_source == "text/html" {
+                text = strip_html_to_text(&text);
+                mail.body_source.push_str("_stripped");
+            }
+            (mail.body_text, mail.body_truncated) = truncate_utf8(&text, max_body_bytes);
+            mail.body_truncated |= raw.len() >= MAX_TEXT_PART_BYTES;
         }
-        parse_fetch_full(
-            mailbox,
-            uid_validity,
-            item,
-            &leaves,
-            shown,
-            text,
-            max_body_bytes,
-        )
-        .ok_or_else(|| upstream_err("IMAP FETCH did not return a usable header".to_string()))
+        for (at, leaf) in leaves.into_iter().enumerate() {
+            if Some(at) != shown && !(leaf.readable && leaf.alternative) {
+                mail.attachments.push(leaf.file);
+            }
+        }
+        Ok(mail)
     }
 
     pub async fn append_draft(
@@ -1265,11 +1332,9 @@ impl ImapSession {
     async fn flags_of(&mut self, uid: u32) -> Result<Vec<String>, McpError> {
         let cmd = format!("UID FETCH {uid} (UID FLAGS)");
         let resp = self.command(&cmd).await?;
-        let lines = resp.untagged.iter().map(|item| item.lines.join(" "));
-        lines
-            .filter(|line| parse_fetch_uid(line) == Some(uid))
-            .find_map(|line| parse_fetch_flags(&line))
-            .ok_or_else(|| no_answer(format!("no flags were reported for message UID {uid}")))
+        let (_, answer) = answer_for(&resp, uid, "FLAGS")
+            .ok_or_else(|| no_answer(format!("no flags were reported for message UID {uid}")))?;
+        Ok(flags_in(&answer))
     }
 
     /// Whether a message is seen and flagged, before a change.
@@ -1304,11 +1369,7 @@ impl ImapSession {
         require_matching_uid_validity(&selected, uid_validity).map_err(McpError::before_write)?;
         let exists = self.command(&format!("UID FETCH {uid} (UID)")).await;
         let exists = exists.map_err(McpError::before_write)?;
-        let found = exists
-            .untagged
-            .iter()
-            .any(|item| parse_fetch_uid(&item.lines.join(" ")) == Some(uid));
-        if !found {
+        if fetched_uids(&exists, &[uid]).is_empty() {
             return Err(McpError::Validation(format!(
                 "Message UID {uid} not found in mailbox '{mailbox}'"
             )));
@@ -1401,24 +1462,37 @@ fn parse_list_item(item: &UntaggedItem) -> Option<MailboxInfo> {
     })
 }
 
-/// Reads the quoted string at the start of `raw`. Returns it and what follows.
+/// Reads the quoted string at the start of `raw`. Returns it and what follows. Bridge writes it
+/// as Go does: a tab is `\t`, a no-break space `\u00a0` and a byte that is no letter `\xfc`.
 fn unescape_imap_quoted(raw: &str) -> Option<(String, &str)> {
-    let raw = raw.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut escaped = false;
-    for (at, ch) in raw.char_indices() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return Some((out, &raw[at + 1..]));
+    let mut rest = raw.strip_prefix('"')?;
+    let mut out = Vec::new();
+    loop {
+        let (text, end) = rest.split_at(rest.find(['"', '\\'])?);
+        out.extend_from_slice(text.as_bytes());
+        if let Some(rest) = end.strip_prefix('"') {
+            return Some((String::from_utf8_lossy(&out).into_owned(), rest));
+        }
+        let kind = end[1..].chars().next()?;
+        rest = &end[1 + kind.len_utf8()..];
+        let digits = match kind {
+            'x' => 2,
+            'u' => 4,
+            'U' => 8,
+            _ => 0,
+        };
+        let code = match digits {
+            // `\a`, `\b`, `\t`, `\n`, `\v`, `\f` and `\r` are the codes 7 to 13.
+            0 => "abtnvfr".find(kind).map_or(kind as u32, |at| at as u32 + 7),
+            _ => u32::from_str_radix(rest.get(..digits)?, 16).ok()?,
+        };
+        rest = &rest[digits..];
+        if kind == 'x' {
+            out.push(code as u8);
         } else {
-            out.push(ch);
+            out.extend(char::from_u32(code)?.to_string().bytes());
         }
     }
-    None
 }
 
 fn parse_status_counts(line: &str) -> Option<(u64, u64)> {
@@ -1456,10 +1530,8 @@ fn parse_exists_from_response(resp: &CommandResponse) -> Option<u32> {
 /// The requested UIDs that a FETCH answer names, sorted and without duplicates.
 /// A server may add lines about other messages at any time, they do not count.
 fn fetched_uids(resp: &CommandResponse, requested: &[u32]) -> Vec<u32> {
-    let mut uids: Vec<u32> = resp
-        .untagged
-        .iter()
-        .filter_map(|item| parse_fetch_uid(&item.lines.join(" ")))
+    let mut uids: Vec<u32> = fetch_answers(resp)
+        .filter_map(|(_, answer)| uid_in(&answer))
         .filter(|uid| requested.contains(uid))
         .collect();
     uids.sort_unstable();
@@ -1547,46 +1619,6 @@ fn parse_search_uids(resp: &CommandResponse) -> Vec<u32> {
     uids
 }
 
-fn parse_fetch_uid(meta: &str) -> Option<u32> {
-    let upper = meta.to_ascii_uppercase();
-    let idx = upper.find("UID ")?;
-    meta[idx + 4..]
-        .split(|c: char| !c.is_ascii_digit())
-        .next()?
-        .parse::<u32>()
-        .ok()
-}
-
-fn parse_fetch_size(meta: &str) -> Option<u64> {
-    let upper = meta.to_ascii_uppercase();
-    let idx = upper.find("RFC822.SIZE ")?;
-    meta[idx + 12..]
-        .split(|c: char| !c.is_ascii_digit())
-        .next()?
-        .parse::<u64>()
-        .ok()
-}
-
-fn parse_fetch_internal_date(meta: &str) -> Option<String> {
-    let upper = meta.to_ascii_uppercase();
-    let idx = upper.find(r#"INTERNALDATE ""#)?;
-    let rest = &meta[idx + 14..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
-}
-
-fn parse_fetch_flags(meta: &str) -> Option<Vec<String>> {
-    let upper = meta.to_ascii_uppercase();
-    let idx = upper.find("FLAGS (")?;
-    let rest = &meta[idx + 7..];
-    let end = rest.find(')')?;
-    let flags = rest[..end]
-        .split_whitespace()
-        .map(ToString::to_string)
-        .collect();
-    Some(flags)
-}
-
 fn parse_appenduid(status_line: &str) -> (Option<u32>, Option<u32>) {
     let upper = status_line.to_ascii_uppercase();
     if let Some(idx) = upper.find("APPENDUID ") {
@@ -1600,71 +1632,88 @@ fn parse_appenduid(status_line: &str) -> (Option<u32>, Option<u32>) {
     (None, None)
 }
 
-fn format_addresses(addr: Option<&Address<'_>>) -> Vec<String> {
-    let Some(a) = addr else {
-        return Vec::new();
-    };
+/// The people in one field of an ENVELOPE, each written as `(name NIL mailbox host)`.
+fn addresses(envelope: &[ImapVal], field: usize) -> Vec<String> {
     let mut out = Vec::new();
-    for item in a.iter() {
-        match (item.name(), item.address()) {
-            (Some(name), Some(email)) if !name.trim().is_empty() => {
-                out.push(format!("{} <{}>", name.trim(), email.trim()));
-            }
-            (_, Some(email)) => out.push(email.trim().to_string()),
-            (Some(name), None) => out.push(name.trim().to_string()),
-            (None, None) => {}
+    for person in list_at(envelope, field).iter().take(MAX_PEOPLE) {
+        // The last one has fewer values if the line was cut in it.
+        let ImapVal::List(person) = person else {
+            continue;
+        };
+        if person.len() < 4 {
+            continue;
         }
+        let address = match (text_at(person, 2), text_at(person, 3)) {
+            // Bridge leaves out an address that it cannot split at one `@`. A name alone could
+            // look like one.
+            ("", "") => "address not readable".to_string(),
+            (mailbox, host) => format!("{mailbox}@{host}"),
+        };
+        out.push(match decode_words(text_at(person, 0)).trim() {
+            "" => address,
+            name => format!("{name} <{address}>"),
+        });
     }
     out
 }
+
+/// The date as RFC 3339. It stays as Bridge has it if that is not certain: the mail parser takes
+/// EST and every other name of a time zone for UTC.
+fn mail_date(raw: &str) -> Option<String> {
+    // The last word, without a remark in brackets.
+    let zone = raw.split('(').next()?.trim_end().rsplit(' ').next()?;
+    let utc = ["+0000", "-0000", "GMT", "UT", "UTC"].contains(&zone);
+    let date = mail_parser::DateTime::parse_rfc822(raw)
+        .filter(|date| date.is_valid() && (utc || date.tz_hour > 0 || date.tz_minute > 0));
+    let text = date.map_or(raw.to_string(), |date| date.to_rfc3339());
+    (!text.is_empty()).then_some(text)
+}
+
+/// The first id in the line, in brackets as `proton_create_draft` takes it.
+fn first_id(raw: &str) -> Option<String> {
+    let id = raw.split('>').next()?.rsplit('<').next()?.trim();
+    (!id.is_empty()).then(|| format!("<{id}>"))
+}
+
+/// Every tool asks this about a mail, and `parse_fetch_summary` reads the answer for all of them.
+const SUMMARY: &str = "(UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE)";
 
 fn parse_fetch_summary(
     mailbox: &str,
     uid_validity: u32,
     item: &UntaggedItem,
+    answer: &[ImapVal],
 ) -> Option<MessageSummary> {
-    let meta = item.lines.join(" ");
-    if !meta.to_ascii_uppercase().contains(" FETCH ") {
-        return None;
-    }
-    let uid = parse_fetch_uid(&meta)?;
-    let flags = parse_fetch_flags(&meta).unwrap_or_default();
-    let seen = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"));
-    let flagged = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Flagged"));
-    let internal_date = parse_fetch_internal_date(&meta);
-    let size_bytes = parse_fetch_size(&meta);
-
-    let raw_headers = item.literals.first().map(Vec::as_slice).unwrap_or_default();
-    let parsed = MessageParser::default().parse(raw_headers);
-
-    let (subject, from, to, date) = match parsed {
-        Some(msg) => (
-            msg.subject().unwrap_or("(no subject)").to_string(),
-            format_addresses(msg.from()),
-            format_addresses(msg.to()),
-            msg.date().map(|d| d.to_rfc3339()),
-        ),
-        None => (
-            "(unparsed subject)".to_string(),
-            Vec::new(),
-            Vec::new(),
-            None,
-        ),
+    let envelope = match answer.get(place_of(answer, "ENVELOPE")) {
+        Some(ImapVal::List(envelope)) => envelope,
+        _ => return None,
     };
+    let from = addresses(envelope, 2);
+    let subject = match decode_words(text_at(envelope, 1)) {
+        // If Bridge cannot read a line of the header, it says NIL for everything.
+        text if text.is_empty() && from.is_empty() => "(header not readable)".to_string(),
+        text if text.is_empty() => "(no subject)".to_string(),
+        text => text,
+    };
+    let cut = item.lines[0].ends_with('\\');
+    let too_many = |at| list_at(envelope, at).len() > MAX_PEOPLE;
+    let flags = flags_in(answer);
+    let internal_date = param(answer, "INTERNALDATE");
 
     Some(MessageSummary {
-        uid,
+        uid: uid_in(answer)?,
         uid_validity,
         mailbox: mailbox.to_string(),
         subject,
         from,
-        to,
-        date,
-        internal_date,
-        size_bytes,
+        to: addresses(envelope, 5),
+        headers_truncated: cut || (0..envelope.len()).any(too_many),
+        date: mail_date(text_at(envelope, 0)),
+        internal_date: (!internal_date.is_empty()).then(|| internal_date.to_string()),
+        size_bytes: param(answer, "RFC822.SIZE").parse().ok(),
+        seen: has_flag(&flags, "\\Seen"),
+        flagged: has_flag(&flags, "\\Flagged"),
         flags,
-        seen,
-        flagged,
     })
 }
 
@@ -1677,85 +1726,6 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> (String, bool) {
         end -= 1;
     }
     (s[..end].to_string(), true)
-}
-
-/// The line about this message that brings a literal. A server may add lines about other
-/// messages at any time, they do not count.
-fn answer_for(resp: &CommandResponse, uid: u32) -> Option<&UntaggedItem> {
-    let mut items = resp.untagged.iter().filter(|i| !i.literals.is_empty());
-    items.find(|item| parse_fetch_uid(&item.lines.join(" ")) == Some(uid))
-}
-
-fn parse_fetch_full(
-    mailbox: &str,
-    uid_validity: u32,
-    item: &UntaggedItem,
-    leaves: &[BodyLeaf],
-    shown: Option<usize>,
-    (text, cut): (String, bool),
-    max_body_bytes: usize,
-) -> Option<FullMessage> {
-    let meta = item.lines.first()?;
-    let uid = parse_fetch_uid(meta)?;
-    let flags = parse_fetch_flags(meta).unwrap_or_default();
-    let seen = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"));
-    let flagged = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Flagged"));
-    let internal_date = parse_fetch_internal_date(meta);
-    let size_bytes = parse_fetch_size(meta);
-
-    // If Bridge cannot read a line of the header, it takes the whole mail for the text.
-    let header = match item.literals.first()?.as_slice() {
-        [] => text.as_bytes(),
-        header => header,
-    };
-    let parsed = MessageParser::default().parse(header)?;
-
-    let stripped;
-    let (raw_body, body_source) = match shown.map(|at| leaves[at].file.mime_type.as_str()) {
-        Some("text/html") => {
-            stripped = strip_html_to_text(&text);
-            (&stripped, "text/html_stripped")
-        }
-        Some(_) => (&text, "text/plain"),
-        None => (&text, "empty"),
-    };
-    let (body_text, body_truncated) = truncate_utf8(raw_body, max_body_bytes);
-
-    let in_reply_to = match parsed.in_reply_to() {
-        HeaderValue::Text(s) => Some(s.to_string()),
-        HeaderValue::TextList(list) => list.first().map(ToString::to_string),
-        _ => None,
-    };
-
-    let mut attachments = Vec::new();
-    for (at, leaf) in leaves.iter().enumerate() {
-        if Some(at) != shown && !(leaf.readable && leaf.alternative) {
-            attachments.push(leaf.file.clone());
-        }
-    }
-
-    Some(FullMessage {
-        uid,
-        uid_validity,
-        mailbox: mailbox.to_string(),
-        subject: parsed.subject().unwrap_or("(no subject)").to_string(),
-        from: format_addresses(parsed.from()),
-        to: format_addresses(parsed.to()),
-        cc: format_addresses(parsed.cc()),
-        reply_to: format_addresses(parsed.reply_to()),
-        date: parsed.date().map(|d| d.to_rfc3339()),
-        internal_date,
-        message_id: parsed.message_id().map(|id| format!("<{id}>")),
-        in_reply_to,
-        size_bytes,
-        flags,
-        seen,
-        flagged,
-        body_text,
-        body_source: body_source.to_string(),
-        body_truncated: body_truncated || cut,
-        attachments,
-    })
 }
 
 #[cfg(test)]
@@ -1867,6 +1837,87 @@ mod tests {
         assert_eq!(decode_imap_utf7("Foo&-Bar").unwrap(), "Foo&Bar");
         assert!(decode_imap_utf7("&Jjo!").is_err());
         assert!(decode_imap_utf7("plain&").is_err());
+    }
+
+    #[test]
+    fn a_line_that_is_too_long_is_refused_and_an_envelope_is_cut() {
+        for (start, limit) in [
+            ("* SEARCH 1", MAX_SEARCH_LINE_BYTES),
+            ("* 1 FETCH (UID 1 BODYSTRUCTURE (", MAX_STRUCTURE_LINE_BYTES),
+            ("* OK ", MAX_LINE_BYTES),
+        ] {
+            let mut line = start.as_bytes().to_vec();
+            line.resize(limit, b' ');
+            assert!(keep_to_limit(&mut line).is_ok(), "{start}");
+            line.push(b' ');
+            assert!(keep_to_limit(&mut line).is_err(), "{start}");
+        }
+
+        // Wherever the cut falls, nobody is shown with half an address.
+        let person = r#"("A very long name to fill the line {5}" NIL "user" "example.com")"#;
+        for shift in 0..person.len() {
+            let (subject, to) = ("s".repeat(shift), person.repeat(5_000));
+            let line =
+                format!(r#"* 1 FETCH (UID 1 ENVELOPE (NIL "{subject}" NIL NIL NIL ({to})))"#);
+            let mut line = line.into_bytes();
+            keep_to_limit(&mut line).unwrap();
+            let line = String::from_utf8(line).unwrap();
+            assert!(parse_trailing_literal_len(&line).is_none(), "{shift}");
+            let resp = CommandResponse {
+                untagged: vec![UntaggedItem {
+                    lines: vec![line],
+                    literals: Vec::new(),
+                }],
+                status_line: String::new(),
+            };
+            let (item, answer) = answer_for(&resp, 1, "ENVELOPE").unwrap();
+            let mail = parse_fetch_summary("INBOX", 1, item, &answer).unwrap();
+            assert!(mail.headers_truncated && mail.to.len() > 1_000, "{shift}");
+            let whole = |to: &String| to.ends_with("line {5} <user@example.com>");
+            assert!(mail.to.iter().all(whole), "{shift}");
+        }
+    }
+
+    #[test]
+    fn a_value_is_never_taken_for_a_name() {
+        // Recorded from the IMAP server of Bridge for `application/pdf; name=x.pdf; a=name`.
+        let params = parse_imap_list(r#"("a" "name" "name" "x.pdf")"#).unwrap();
+        assert!(param(&params, "name") == "x.pdf");
+    }
+
+    #[test]
+    fn encoded_words_are_decoded_wherever_they_stand() {
+        for (text, want) in [
+            (
+                "=?utf-8?q?M=C3=BCller?= =?iso-8859-9?q?=FE?= x",
+                "Müllerş x",
+            ),
+            (
+                "two\r\nSubject: lines =?utf-8?b?w7w=?=",
+                "two  Subject: lines ü",
+            ),
+            ("no such word \r\n ", "no such word \r\n "),
+        ] {
+            assert!(decode_words(text) == want, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_date_that_is_not_certain_stays_as_bridge_has_it() {
+        for (raw, want) in [
+            ("22 Dec 2026 10:00:00 +0530", "2026-12-22T10:00:00+05:30"),
+            ("22 Dec 2026 10:00:00 -0000 (x)", "2026-12-22T10:00:00Z"),
+            ("22 Dec 2026 10:00:00 UT", "2026-12-22T10:00:00Z"),
+            (
+                "22 Dec 2026 05:00:00 EST (GMT-5)",
+                "22 Dec 2026 05:00:00 EST (GMT-5)",
+            ),
+            ("22 Dec 2026 10:00:00", "22 Dec 2026 10:00:00"),
+            ("45 Dec 2026 10:00:00 GMT", "45 Dec 2026 10:00:00 GMT"),
+        ] {
+            assert!(mail_date(raw).as_deref() == Some(want), "{raw}");
+        }
+        assert!(mail_date("").is_none());
     }
 
     #[test]

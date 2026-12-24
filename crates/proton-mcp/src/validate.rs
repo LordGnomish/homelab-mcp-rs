@@ -1,11 +1,14 @@
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
+use mail_parser::decoders::charsets::single_byte::decoder_cp1252;
 use mcp_core::error::McpError;
-use regex::Regex;
+use regex::{Captures, Regex};
 
-pub const MAX_MAILBOX_LEN: usize = 256;
+/// Room for three levels of folders with 100 letters each.
+pub const MAX_MAILBOX_LEN: usize = 1_000;
 pub const MAX_SEARCH_TERM_LEN: usize = 200;
 pub const MAX_SUBJECT_LEN: usize = 998;
 pub const MAX_DRAFT_BODY_BYTES: usize = 512 * 1024;
@@ -36,28 +39,21 @@ fn re_message_id() -> &'static Regex {
     })
 }
 
-/// Validate an IMAP mailbox name. Rejects control characters, CR/LF/NUL, and IMAP wildcards (*, %).
+/// Validate an IMAP mailbox name. The name is used as a quoted argument, so `*` and `%` are
+/// letters of the name, not wildcards. Spaces at either end stay, because Bridge can list them.
+/// Letters outside ASCII and tabs go out in the encoding of IMAP.
 pub fn validate_mailbox(name: &str) -> Result<String, McpError> {
-    if name.chars().any(|c| c.is_control()) {
-        return Err(McpError::Validation(
-            "mailbox must not contain control characters or IMAP wildcards (*, %)".to_string(),
-        ));
-    }
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > MAX_MAILBOX_LEN {
+    if name.is_empty() || name.chars().count() > MAX_MAILBOX_LEN {
         return Err(McpError::Validation(format!(
             "mailbox must be 1..={MAX_MAILBOX_LEN} characters"
         )));
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || c == '*' || c == '%')
-    {
+    if name.contains(['\r', '\n', '\0']) {
         return Err(McpError::Validation(
-            "mailbox must not contain control characters or IMAP wildcards (*, %)".to_string(),
+            "mailbox must not contain CR, LF or NUL".to_string(),
         ));
     }
-    Ok(trimmed.to_string())
+    Ok(name.to_string())
 }
 
 /// Validate an IMAP UID (RFC 3501 nz-number: 1..=u32::MAX).
@@ -426,6 +422,7 @@ pub fn strip_html_to_text(html: &str) -> String {
     static RE_STYLE: OnceLock<Regex> = OnceLock::new();
     static RE_BLOCK: OnceLock<Regex> = OnceLock::new();
     static RE_TAG: OnceLock<Regex> = OnceLock::new();
+    static RE_LETTER: OnceLock<Regex> = OnceLock::new();
     static RE_MULTI_NL: OnceLock<Regex> = OnceLock::new();
 
     let re_script = RE_SCRIPT
@@ -436,25 +433,106 @@ pub fn strip_html_to_text(html: &str) -> String {
         Regex::new(r"(?i)</?(?:p|div|br|li|t[dhr]|h[1-6]|blockquote)\b[^>]*>").expect("valid regex")
     });
     let re_tag = RE_TAG.get_or_init(|| Regex::new(r"(?s)<[^>]+>").expect("valid regex"));
+    let re_letter =
+        RE_LETTER.get_or_init(|| Regex::new("&(#?[0-9A-Za-z]+);").expect("valid regex"));
     let re_multi_nl = RE_MULTI_NL.get_or_init(|| Regex::new(r"\n{3,}").expect("valid regex"));
 
     let s = re_script.replace_all(html, "");
     let s = re_style.replace_all(&s, "");
     let s = re_block.replace_all(&s, "\n");
     let s = re_tag.replace_all(&s, "");
-    let decoded = s
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'");
+    // Once and last, so `&amp;lt;b&amp;gt;` stays the text `&lt;b&gt;`.
+    let decoded = re_letter.replace_all(&s, |found: &Captures| {
+        html_letter(&found[1]).unwrap_or_else(|| found[0].to_string())
+    });
     let cleaned = decoded
         .lines()
         .map(str::trim)
         .collect::<Vec<_>>()
         .join("\n");
     re_multi_nl.replace_all(cleaned.trim(), "\n\n").into_owned()
+}
+
+/// The names that HTML has for the letters of Europe and for the signs around them, in the order of
+/// Unicode, each group with the code of its first one. `-` stands for a letter without a name.
+const HTML_NAMES: [(u32, &str); 24] = [
+    (0x20, "nbsp"),
+    (0x22, "quot"),
+    (0x26, "amp apos"),
+    (0x3c, "lt"),
+    (0x3e, "gt"),
+    (
+        0xa1,
+        "iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr deg plusmn
+        sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest Agrave
+        Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc
+        Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml
+        Yacute THORN szlig agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc
+        euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde ouml divide oslash
+        ugrave uacute ucirc uuml yacute thorn yuml",
+    ),
+    (
+        0x100,
+        "Amacr amacr Abreve abreve Aogon aogon Cacute cacute Ccirc ccirc Cdot cdot Ccaron ccaron
+        Dcaron dcaron Dstrok dstrok Emacr emacr - - Edot edot Eogon eogon Ecaron ecaron Gcirc gcirc
+        Gbreve gbreve Gdot gdot Gcedil - Hcirc hcirc Hstrok hstrok Itilde itilde Imacr imacr - -
+        Iogon iogon Idot inodot IJlig ijlig Jcirc jcirc Kcedil kcedil kgreen Lacute lacute Lcedil
+        lcedil Lcaron lcaron Lmidot lmidot Lstrok lstrok Nacute nacute Ncedil ncedil Ncaron ncaron
+        napos ENG eng Omacr omacr - - Odblac odblac OElig oelig Racute racute Rcedil rcedil Rcaron
+        rcaron Sacute sacute Scirc scirc Scedil scedil Scaron scaron Tcedil tcedil Tcaron tcaron
+        Tstrok tstrok Utilde utilde Umacr umacr Ubreve ubreve Uring uring Udblac udblac Uogon uogon
+        Wcirc wcirc Ycirc ycirc Yuml Zacute zacute Zdot zdot Zcaron zcaron",
+    ),
+    (0x131, "imath"),
+    (
+        0x391,
+        "Alpha Beta Gamma Delta Epsilon Zeta Eta Theta Iota Kappa Lambda Mu Nu Xi Omicron Pi Rho -
+        Sigma Tau Upsilon Phi Chi Psi Omega",
+    ),
+    (
+        0x3b1,
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho
+        sigmaf sigma tau upsilon phi chi psi omega",
+    ),
+    (0x2002, "ensp emsp"),
+    (0x2009, "thinsp"),
+    (0x200c, "zwnj zwj lrm rlm"),
+    (0x2013, "ndash mdash"),
+    (
+        0x2018,
+        "lsquo rsquo sbquo - ldquo rdquo bdquo - dagger Dagger bull",
+    ),
+    (0x2026, "hellip"),
+    (0x2030, "permil"),
+    (0x2032, "prime Prime"),
+    (0x2039, "lsaquo rsaquo"),
+    (0x2044, "frasl"),
+    (0x20ac, "euro"),
+    (0x2122, "trade"),
+    (0x2190, "larr uarr rarr darr harr"),
+    (0x2212, "minus"),
+];
+
+/// The letter behind `&uuml;`, `&#252;` or `&#xfc;`. `name` comes without the `&` and the `;`.
+fn html_letter(name: &str) -> Option<String> {
+    static CODES: OnceLock<HashMap<&str, u32>> = OnceLock::new();
+    let codes = CODES.get_or_init(|| {
+        let groups = HTML_NAMES.iter();
+        let codes = groups.flat_map(|(first, names)| names.split_whitespace().zip(*first..));
+        codes.collect()
+    });
+    let code = match name.strip_prefix('#') {
+        None => *codes.get(name)?,
+        Some(number) => match number.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+            None => number.parse().ok()?,
+        },
+    };
+    match u8::try_from(code) {
+        // Browsers read these as windows-1252, where 128 is the euro sign.
+        Ok(byte) => Some(decoder_cp1252(&[byte])),
+        Err(_) => char::from_u32(code).map(String::from),
+    }
 }
 
 #[cfg(test)]
@@ -513,6 +591,37 @@ mod tests {
                 let draft = build_rfc5322_draft(from, to, cc, "x", "y", None);
                 assert!(draft.is_err(), "{field} must reject {bad:?}");
             }
+        }
+    }
+
+    #[test]
+    fn letters_with_a_name_or_a_number_are_decoded_once() {
+        for (html, want) in [
+            (
+                "M&uuml;&scedil;teri I&scedil;&inodot;k &Idot;",
+                "Müşteri Işık İ",
+            ),
+            (
+                "&lstrok;&oacute;d&zacute; &Ccaron;esk&yacute; gy&odblac;r",
+                "łódź Český győr",
+            ),
+            (
+                "&iexcl;&yuml; &Amacr;&zcaron; &Alpha;&Omega; &alpha;&omega;",
+                "¡ÿ Āž ΑΩ αω",
+            ),
+            (
+                "&bdquo;12&nbsp;&euro;&ldquo; &ndash; it&rsquo;s &lt;b&gt;",
+                "„12 €“ – it’s <b>",
+            ),
+            ("&bull; &harr; &quot;&apos;&hellip;", "• ↔ \"'…"),
+            ("&#252; &#xFC; &#X20ac; &#128; it&#146;s", "ü ü € € it’s"),
+        ] {
+            assert!(strip_html_to_text(html) == want, "{html}");
+        }
+        // Once: a text about HTML stays right. Without a semicolon it can be a part of a link.
+        assert!(strip_html_to_text("&amp;uuml; &amp;#252;") == "&uuml; &#252;");
+        for same in ["?a=1&copy=2&lt=3&uuml", "&code; &#; &#xD800; AT&T; R&D"] {
+            assert!(strip_html_to_text(same) == same, "{same}");
         }
     }
 }
