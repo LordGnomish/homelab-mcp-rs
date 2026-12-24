@@ -40,8 +40,8 @@ fn published(version: &str) -> &'static Value {
     static FORMATS: OnceLock<[Value; 2]> = OnceLock::new();
     let [v10, v11] = FORMATS.get_or_init(|| {
         [
-            include_str!("../openapi/network-10.2.105.json"),
-            include_str!("../openapi/network-11.1.65.json"),
+            include_str!("../../unifi-mcp/openapi/network-10.2.105.json"),
+            include_str!("../../unifi-mcp/openapi/network-11.1.65.json"),
         ]
         .map(|text| serde_json::from_str(text).expect("extract of the published file"))
     });

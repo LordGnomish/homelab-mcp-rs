@@ -17,6 +17,9 @@ use crate::read_only::{legacy_env_name, ENV_NAME};
 use crate::server::HealthProbe;
 use crate::upstream::{send_json, CallKind, Good};
 
+#[path = "openapi_check.rs"]
+pub mod openapi_check;
+
 /// Stands in a fake upstream wherever a value must not reach an answer.
 pub const R5_SECRET_MARKER: &str = "R5SECRETMARKER9f3a";
 

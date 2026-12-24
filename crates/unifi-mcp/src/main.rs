@@ -1,6 +1,3 @@
-#[cfg(test)]
-mod openapi_check;
-
 use std::sync::Arc;
 
 use mcp_core::protocol::ToolRegistry;
@@ -51,7 +48,9 @@ mod tests {
     };
     use serde_json::{json, Value};
 
-    use crate::openapi_check::{check_request, example_answer, parse_query, RecordedRequest};
+    use mcp_core::test_support::openapi_check::{
+        check_request, example_answer, parse_query, RecordedRequest,
+    };
     use crate::SERVICE_NAME;
     use unifi_mcp::client::UniFiClient;
     use unifi_mcp::tools;

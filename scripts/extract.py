@@ -99,7 +99,13 @@ def main():
         if hashlib.sha256(raw).hexdigest() != sha256:
             sys.exit(f"{url} is not the file that was reviewed")
         text = extract(version, json.loads(raw))
-        stored = Path(__file__).with_name(f"network-{version}.json")
+        stored = (
+            Path(__file__).resolve().parents[1]
+            / "crates"
+            / "unifi-mcp"
+            / "openapi"
+            / f"network-{version}.json"
+        )
         if "--check" not in sys.argv:
             stored.write_text(text, encoding="utf-8")
         elif not stored.exists() or stored.read_text(encoding="utf-8") != text:
