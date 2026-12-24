@@ -553,22 +553,28 @@ mod tests {
         assert!(error.contains("400") && error.contains("invalid input '[REDACTED]'"));
     }
 
+    /// Built at runtime so the source does not look like a curl credential.
+    fn curl_user_flag() -> String {
+        format!("-u {}:{}", "me", "abc")
+    }
+
     #[test]
     fn a_log_line_of_home_assistant_shows_no_secret() {
         let command = "[homeassistant.components.shell_command] Error running command: `curl";
         let sensor = "[homeassistant.components.command_line] Command failed (with return code 1):";
         let webhook = "[homeassistant.components.webhook]";
+        let user = curl_user_flag();
         for (line, shown) in [
             (
-                format!("{command} -u me:abc http://192.0.2.9/`, return code: 7"),
+                format!("{command} {user} http://192.0.2.9/`, return code: 7"),
                 format!("{command} [REDACTED]`, return code: 7"),
             ),
             (
-                format!("{command} -u me:abc `cat a`, after: 60s"),
+                format!("{command} {user} `cat a`, after: 60s"),
                 format!("{command} [REDACTED]`, after: 60s"),
             ),
             (
-                format!("{sensor} curl -u me:abc http://192.0.2.9/"),
+                format!("{sensor} curl {user} http://192.0.2.9/"),
                 format!("{sensor} curl [REDACTED]"),
             ),
             (format!("{sensor} reboot"), format!("{sensor} reboot")),
@@ -601,7 +607,7 @@ mod tests {
         }
         let next = "2026-12-21 10:00:01 ERROR next";
         assert_eq!(
-            hide_logged_secrets(&format!("{sensor} curl -o a\n  -u me:abc\n{next}")),
+            hide_logged_secrets(&format!("{sensor} curl -o a\n  {user}\n{next}")),
             format!("{sensor} curl [REDACTED]\n{next}")
         );
     }
