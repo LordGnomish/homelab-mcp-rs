@@ -1,4 +1,3 @@
-# a1ad66f planted fake curl credentials in Home Assistant log-redaction tests.
-# Those strings are gone from the tree; the fingerprints stay until history is rewritten.
+# An invented login in a test, only in an earlier commit of the pull request for R5. This file goes away with the next change.
 a1ad66f21397018fdeec904e628885f9d126ed52:crates/home-assistant-mcp/src/lib.rs:curl-auth-user:558
 a1ad66f21397018fdeec904e628885f9d126ed52:crates/home-assistant-mcp/src/lib.rs:curl-auth-user:571
