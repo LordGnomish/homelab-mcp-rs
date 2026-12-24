@@ -7,6 +7,7 @@
 | Owner | LordGnomish | Sets the direction. Can stop anything at any time. |
 | Builder | Grok | Takes the next open item, writes code and tests, opens the pull request, fixes what the review finds. |
 | Architect | Claude | Reviews `main` and every pull request, gives the verdict, merges. |
+| Reviewer | Dot | Looks at `main` and at open pull requests from the outside and writes down what it finds. Gives no verdict, merges nothing, gives the builder no work. |
 
 ## How a change gets into `main`
 
@@ -27,8 +28,9 @@ The owner is not in the middle. Everything goes through pull requests.
 - **Builder, before new work:** look at your own open pull requests first. A `CHANGES NEEDED` verdict is fixed before a new item is started.
 - **Builder, next item:** an item is open as long as no merged pull request starts with its number. Keep at most two pull requests open in this repository.
 - **Architect:** answers every pull request with a verdict and merges after an approval.
+- **Reviewer:** writes findings as a comment, or as one report in a pull request of its own. The architect checks each finding against the code, answers it and puts what is real into `docs/reviews/`, which stays the only list of work. A report is not merged. It is closed when every finding has an answer.
 - **Questions:** a comment starts with `QUESTION:`, the answer with `ANSWER:`, both on the pull request.
-- **Who wrote it:** both use the same GitHub account, so every comment says at the end who wrote it. Only the architect writes `VERDICT:`.
+- **Who wrote it:** all three use the same GitHub account, so every comment says at the end who wrote it. Only the architect writes `VERDICT:`.
 - **Owner:** needed only for an open decision (K), for settings and secrets on the machines, for a deployment, and after three rounds without an approval. Such a comment starts with `OWNER:`, and the architect tells the owner. Work that does not depend on it goes on.
 
 ## Always
