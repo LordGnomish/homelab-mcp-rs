@@ -81,7 +81,7 @@ This item moved up on 23 December 2026, because the next items build on true ans
 - **Must:**
   - One function in the core sends, reads and checks. A server keeps only its address, its login header and what an answer means. CI refuses code that reads an answer anywhere else (`disallowed-methods` of clippy).
   - One shared limit for the size, with a clear error. It fits the memory of the example. Tools that need a small part of a large answer must not keep the rest, `render_template` included.
-  - An answer that is cut off, too large or in the wrong format is an error, also with status 200. For a read, an empty answer is an error too, and so is one in which the tool finds nothing that it knows. After a write the error says that the change may have been made. A tool that reads a list and writes it back sends nothing if the list is missing or cut off.
+  - An answer that is cut off, too large or in the wrong format is an error, also with status 200. For a read, an empty answer is an error too, and so is one in which the tool finds nothing that it knows. Two tools show a text that can be empty, `render_template` and `list_error_log_summary`: there an empty text is a result if the upstream says where it ends. After a write the error says that the change may have been made. A tool that reads a list and writes it back sends nothing if the list is missing or cut off.
   - After a write or for a health check, each server keeps what counts as a good answer today, also an empty or plain text one. An error keeps the status of the upstream. Its text is short and holds no address and no secret.
 - **Done when:** the first commit only moves the code, and every test passes unchanged. The second commit changes the rules. A shared test gives every tool an answer that is cut off: each tool that reads it says error, and no write follows. The pull request shows for all tools that the old and the new program send the same request and give the same result when the answer is good.
 - **Comes after:** R4 and R5. It comes before R6, because R6, R7, R9, R10, R12 and R14 build on these answers.
@@ -200,10 +200,12 @@ The owner's decision of 23 December 2026: sending is fine, but always with the o
 - **R17. evcc-mcp** (read): in `set_battery_grid_charge_limit` and `set_loadpoint_vehicle` a missing argument means "delete". Ask for an explicit `clear: true`.
 - **R18. unifi-mcp** (run): `get_isp_metrics` calls a path that no longer exists, the current one is `/v1/isp-metrics/...` (`read.rs:460`). `console_id` is offered by many tools and never used. The published maximum for `limit` is 200, not 500 (`tools/mod.rs:17`).
 - **R24. unifi-mcp** (read): an input `connection_states` for firewall policies. Without it a BLOCK or REJECT policy covers every state and can also stop replies.
+- **R27. home-assistant-mcp** (run): `run_script` says "ok" if the script is still running from an earlier start and did not start again. It has to say so, as `trigger_automation` does since R6.
 - **R19. Protocol** (run): `notifications/cancelled` must be answered with 202 and no body (`protocol.rs:187`).
 - **R20. Builds and documents** (read): build with `--locked`. Pin the scanner images in `ci.yml` and `security.yml`, they use `latest`. `SECURITY.md` names a different base image than the Dockerfile. The base image is `static-debian13`, because the Debian 12 one gets no updates any more. The secret scan also reads merge commits, and it is red if git gave it nothing to read. The crate `r3-read-only-table` stays, because the shared table of R4 lives there. It gets a name that fits both. The part that `tests/write_switch.rs` of the twelve servers already checks with the real programs goes. Remove what nothing uses: `validate_storage_name`, `validate_ipv4_or_cidr`, `validate_event_type`, and the dependency lines (`serde`, `tracing`, `tracing-subscriber`, `axum`) that their crates do not use.
 
 ## Not checked
 
 - How a real UniFi gateway reacts to the body sent today: it may refuse it or ignore parts of it.
+- Whether a real UniFi gateway always sends the list `port_overrides` of a switch, also if no port has settings of its own. Without that list `update_switch_port` sends nothing.
 - Whether TeslaMate knows the state `suspended` used in `teslamate-mcp/src/tools.rs:553`.
