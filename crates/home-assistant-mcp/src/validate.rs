@@ -39,25 +39,20 @@ pub const ALLOWED_CALL_SERVICE_DOMAINS: &[&str] = &[
 
 /// Allowed domains that also need `confirm_sensitive=true` and a named entity.
 /// The confirm stops slips. It is not an approval, because the model fills it in.
-/// A scene is not listed here: the confirm follows the devices the scene changes.
+/// A scene does without it if its state names its devices and all of them are harmless.
 pub const SENSITIVE_DOMAINS: &[&str] = &[
     "alarm_control_panel",
     "cover",
     "lock",
+    "scene",
     "siren",
     "valve",
     "water_heater",
 ];
 
-/// Domains that `call_service` still refuses. Scripts and automations can send
-/// to a person, so they run only through the listed tools.
-pub const INDIRECT_CALL_DOMAINS: &[&str] = &["automation", "script"];
-
-/// Domains whose members or actions decide which devices change.
-/// A settings group keeps the domain of its members, so it is found from the
-/// entity state rather than from this list. Old `group.` entities stay off
-/// `call_service`.
-pub const EXPANDABLE_DOMAINS: &[&str] = &["automation", "scene", "script"];
+/// Domains whose members run other actions, so the devices that change cannot
+/// be known from the service name alone.
+pub const INDIRECT_CALL_DOMAINS: &[&str] = &["automation", "group", "homeassistant", "script"];
 
 pub const INPUT_HELPER_DOMAINS: &[&str] = &[
     "input_boolean",
@@ -188,16 +183,10 @@ pub fn is_indirect_call_domain(domain: &str) -> bool {
     INDIRECT_CALL_DOMAINS.contains(&domain)
 }
 
-pub fn is_expandable_domain(domain: &str) -> bool {
-    EXPANDABLE_DOMAINS.contains(&domain)
-}
-
-pub fn is_sensitive_domain(domain: &str) -> bool {
-    SENSITIVE_DOMAINS.contains(&domain)
-}
-
-pub fn is_sensitive_entity(entity_id: &str) -> bool {
-    is_sensitive_domain(entity_domain(entity_id))
+/// Whether `call_service` changes this entity without the confirm.
+pub fn is_harmless(entity_id: &str) -> bool {
+    let domain = entity_domain(entity_id);
+    is_allowed_call_service_domain(domain) && !SENSITIVE_DOMAINS.contains(&domain)
 }
 
 pub fn entity_domain(entity_id: &str) -> &str {
@@ -248,32 +237,20 @@ pub fn allowed_actions_for_domain<'a>(actions: &'a [String], domain: &str) -> Ve
         .collect()
 }
 
-/// Parse `HOME_ASSISTANT_ALLOWED_ENTITIES`. Empty or unset means no extra restriction.
+/// Parse `HOME_ASSISTANT_ALLOWED_ENTITIES`. Empty or unset means that there is no such limit.
 pub fn parse_allowed_entities(raw: &str) -> Result<Vec<String>, McpError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
-
-    let mut entities = Vec::new();
-    for part in trimmed.split(',') {
-        let entry = part.trim();
-        if entry.is_empty() {
-            return Err(McpError::Config(
-                "HOME_ASSISTANT_ALLOWED_ENTITIES must be a comma-separated list of entity IDs"
-                    .to_string(),
-            ));
-        }
-        let entity_id = validate_entity_id(entry).map_err(|_| {
+    let parse = |entry: &str| {
+        validate_entity_id(entry).map_err(|_| {
             McpError::Config(format!(
-                "HOME_ASSISTANT_ALLOWED_ENTITIES entry '{entry}' must be an entity ID"
+                "HOME_ASSISTANT_ALLOWED_ENTITIES entry '{}' must be an entity ID",
+                entry.trim()
             ))
-        })?;
-        if !entities.iter().any(|existing| existing == &entity_id) {
-            entities.push(entity_id);
-        }
-    }
-    Ok(entities)
+        })
+    };
+    raw.split(',').map(parse).collect()
 }
 
 /// Parse `HOME_ASSISTANT_OWNER_DEVICES`. Empty or unset means no notify targets.
@@ -325,7 +302,7 @@ pub fn collect_entity_ids(
     Ok(ids)
 }
 
-fn collect_entity_id_value(
+pub fn collect_entity_id_value(
     value: &serde_json::Value,
     ids: &mut Vec<String>,
 ) -> Result<(), McpError> {
@@ -405,22 +382,15 @@ pub fn authorize_call_service(
                 "entity '{eid}' does not belong to allowed domain '{domain}'"
             )));
         }
-        if !is_allowed_call_service_domain(target_domain) && !is_expandable_domain(target_domain) {
+        if !is_allowed_call_service_domain(target_domain) {
             return Err(McpError::Forbidden(format!(
                 "entity '{eid}' is not on the call_service allow-list"
             )));
         }
-        if is_sensitive_entity(eid) && !confirm_sensitive {
-            return Err(McpError::Forbidden(format!(
-                "entity '{eid}' is sensitive and requires explicit confirm_sensitive=true"
-            )));
-        }
     }
 
-    let named_sensitive =
-        is_sensitive_domain(domain) || entity_ids.iter().any(|eid| is_sensitive_entity(eid));
-    if named_sensitive {
-        if !confirm_sensitive {
+    if SENSITIVE_DOMAINS.contains(&domain) {
+        if !confirm_sensitive && domain != "scene" {
             return Err(McpError::Forbidden(format!(
                 "domain '{domain}' is sensitive and requires explicit confirm_sensitive=true"
             )));
@@ -437,11 +407,6 @@ pub fn authorize_call_service(
     if domain == "scene" && service != "turn_on" {
         return Err(McpError::Forbidden(
             "only scene.turn_on is allowed".to_string(),
-        ));
-    }
-    if domain == "scene" && entity_ids.is_empty() {
-        return Err(McpError::Forbidden(
-            "domain 'scene' requires the exact entity_id".to_string(),
         ));
     }
     if service_data.values().any(asks_for_speech) {
@@ -481,132 +446,20 @@ fn authorize_owner_notify(
     ))
 }
 
-/// `None` means the devices that change could not be known.
-pub fn require_confirm_for_affected(
-    affected: Option<&[String]>,
-    confirm_sensitive: bool,
-) -> Result<(), McpError> {
-    if confirm_sensitive {
-        return Ok(());
-    }
-    match affected {
-        None => Err(McpError::Forbidden(
-            "the devices that will change cannot be known and require explicit confirm_sensitive=true"
-                .to_string(),
-        )),
-        Some(ids) if ids.iter().any(|id| is_sensitive_entity(id)) => Err(McpError::Forbidden(
-            "a device that will change is sensitive and requires explicit confirm_sensitive=true"
-                .to_string(),
-        )),
-        Some(_) => Ok(()),
-    }
-}
-
-/// Empty `allowed` means no extra restriction. Unknown affected devices are refused.
-pub fn require_allowed_entities(
-    named: &[String],
-    affected: Option<&[String]>,
-    allowed: &[String],
-) -> Result<(), McpError> {
-    if allowed.is_empty() {
-        return Ok(());
-    }
-    let Some(affected) = affected else {
-        return Err(McpError::Forbidden(
-            "the devices that will change cannot be known, so they cannot be checked against HOME_ASSISTANT_ALLOWED_ENTITIES"
-                .to_string(),
-        ));
+/// The entities that a scene or a group shows in its state, and none for a single device. `None` if
+/// nobody knows them: the state did not come, or a scene does not name its devices.
+pub fn members(entity_id: &str, state: &serde_json::Value) -> Option<Vec<String>> {
+    let members = match state.pointer("/attributes/entity_id") {
+        Some(ids) => {
+            let ids = ids.as_array()?.iter();
+            ids.map(|id| validate_entity_id(id.as_str()?).ok())
+                .collect::<Option<Vec<_>>>()?
+        }
+        None if state == "unknown" => return None,
+        None => Vec::new(),
     };
-    for id in named.iter().chain(affected.iter()) {
-        if !allowed.iter().any(|listed| listed == id) {
-            return Err(McpError::Forbidden(format!(
-                "entity '{id}' is not listed in HOME_ASSISTANT_ALLOWED_ENTITIES"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn looks_templated(text: &str) -> bool {
-    text.contains("{{") || text.contains("{%")
-}
-
-fn push_entity_ids_from_value(value: &serde_json::Value, ids: &mut Vec<String>) -> bool {
-    match value {
-        serde_json::Value::Null => true,
-        serde_json::Value::String(text) => {
-            if looks_templated(text) {
-                return false;
-            }
-            if validate_entity_id(text).is_ok() {
-                ids.push(text.trim().to_string());
-                true
-            } else {
-                false
-            }
-        }
-        serde_json::Value::Array(items) => items
-            .iter()
-            .all(|item| push_entity_ids_from_value(item, ids)),
-        _ => false,
-    }
-}
-
-/// Members named on a scene or group state. `None` if the list is missing or unreadable.
-pub fn members_from_state(state: &serde_json::Value) -> Option<Vec<String>> {
-    let value = state.get("attributes")?.get("entity_id")?;
-    let mut ids = Vec::new();
-    if !push_entity_ids_from_value(value, &mut ids) || ids.is_empty() {
-        return None;
-    }
-    ids.sort();
-    ids.dedup();
-    Some(ids)
-}
-
-fn walk_config_for_entities(value: &serde_json::Value, ids: &mut Vec<String>) -> bool {
-    match value {
-        serde_json::Value::String(text) => !looks_templated(text),
-        serde_json::Value::Array(items) => {
-            items.iter().all(|item| walk_config_for_entities(item, ids))
-        }
-        serde_json::Value::Object(map) => {
-            for (key, child) in map {
-                if UNKNOWN_TARGET_FIELDS.contains(&key.as_str()) {
-                    return false;
-                }
-                if key == "entity_id" {
-                    if !push_entity_ids_from_value(child, ids) {
-                        return false;
-                    }
-                    continue;
-                }
-                if !walk_config_for_entities(child, ids) {
-                    return false;
-                }
-            }
-            true
-        }
-        _ => true,
-    }
-}
-
-/// Entity IDs named in a script or automation config. `None` if a target cannot be known.
-pub fn members_from_config(config: &serde_json::Value) -> Option<Vec<String>> {
-    let mut ids = Vec::new();
-    if !walk_config_for_entities(config, &mut ids) {
-        return None;
-    }
-    if ids.is_empty() {
-        return None;
-    }
-    ids.sort();
-    ids.dedup();
-    Some(ids)
-}
-
-pub fn object_id(entity_id: &str) -> &str {
-    entity_id.split_once('.').map(|(_, id)| id).unwrap_or("")
+    let known = entity_domain(entity_id) != "scene" || !members.is_empty();
+    known.then_some(members)
 }
 
 /// Home Assistant writes these into its log without a name before the secret: a command that failed,

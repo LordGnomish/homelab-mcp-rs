@@ -56,9 +56,10 @@ impl HomeAssistantConfig {
         let allowed_actions = parse_allowed_actions(
             &std::env::var("HOME_ASSISTANT_ALLOWED_ACTIONS").unwrap_or_default(),
         )?;
-        let allowed_entities = parse_allowed_entities(
-            &std::env::var("HOME_ASSISTANT_ALLOWED_ENTITIES").unwrap_or_default(),
-        )?;
+        // `var_os`, because `var` reports a value that is not valid text like one that is not set.
+        let allowed_entities = std::env::var_os("HOME_ASSISTANT_ALLOWED_ENTITIES");
+        let allowed_entities =
+            parse_allowed_entities(&allowed_entities.unwrap_or_default().to_string_lossy())?;
 
         Ok(Self {
             base_url,

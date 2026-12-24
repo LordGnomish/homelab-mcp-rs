@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use mcp_core::audit::{old_value, AuditLogger};
@@ -13,13 +14,13 @@ use regex::Regex;
 use reqwest::Method;
 use serde_json::{json, Map, Value};
 use tokio::sync::Semaphore;
+use tokio::time::{timeout_at, Instant};
 use urlencoding::encode;
 
 use crate::client::HomeAssistantClient;
 use crate::validate::{
-    allowed_actions_for_domain, authorize_call_service, collect_entity_ids, entity_domain,
-    hide_logged_secrets, is_expandable_domain, is_sensitive_domain, members_from_config,
-    members_from_state, object_id, require_allowed_entities, require_confirm_for_affected,
+    allowed_actions_for_domain, authorize_call_service, collect_entity_id_value,
+    collect_entity_ids, entity_domain, hide_logged_secrets, is_harmless, members,
     sanitize_log_line, validate_domain, validate_entity_id, validate_entity_with_domain,
     validate_iso_timestamp, validate_prefix, validate_service, validate_template,
     ALLOWED_CALL_SERVICE_DOMAINS, INPUT_HELPER_DOMAINS, SENSITIVE_DOMAINS, UNKNOWN_TARGET_FIELDS,
@@ -245,16 +246,13 @@ pub fn register_tools(
         client: client.clone(),
         audit: audit.clone(),
         owner_devices: client.owner_devices().to_vec(),
-        allowed_entities: client.allowed_entities().to_vec(),
     });
     let allowed_actions = client.allowed_actions().to_vec();
-    let allowed_entities = client.allowed_entities().to_vec();
     if !allowed_actions_for_domain(&allowed_actions, "automation").is_empty() {
         registry.register(TriggerAutomationTool {
             client: client.clone(),
             audit: audit.clone(),
             allowed_actions: allowed_actions.clone(),
-            allowed_entities: allowed_entities.clone(),
         });
     }
     if !allowed_actions_for_domain(&allowed_actions, "script").is_empty() {
@@ -262,7 +260,6 @@ pub fn register_tools(
             client: client.clone(),
             audit: audit.clone(),
             allowed_actions,
-            allowed_entities,
         });
     }
     registry.register(SetInputHelperTool { client, audit });
@@ -391,23 +388,91 @@ fn logged_data(payload: &Value, is_code: bool) -> (Value, Vec<String>) {
     (shown, hidden)
 }
 
+/// An area, a label or a device stands for entities that nobody knows here.
+fn by_group(payload: &Value) -> bool {
+    let has = |field: &&str| payload.get(*field).is_some();
+    UNKNOWN_TARGET_FIELDS.iter().any(has)
+}
+
+/// Refuses what is not on the list of the owner: all that a call names, and all that is in a scene
+/// or a group, as far as the states tell. A script or an automation counts as itself.
+async fn check_list(
+    client: &HomeAssistantClient,
+    payload: &Value,
+    ids: &[String],
+    states: &[Value],
+    until: Instant,
+) -> Result<(), McpError> {
+    let no = |why: String| {
+        let why = format!("HOME_ASSISTANT_ALLOWED_ENTITIES is set, {why}");
+        Err(McpError::Forbidden(why))
+    };
+    if ids.is_empty() || by_group(payload) {
+        return no("so a call has to name its entities".to_string());
+    }
+    let (mut all, mut states) = (ids.to_vec(), states.to_vec());
+    // The other players of a `join`.
+    collect_entity_id_value(&payload["group_members"], &mut all)?;
+    let mut at = 0;
+    while let Some(id) = all.get(at).cloned() {
+        if !client.allowed_entities().contains(&id) {
+            return no(format!("and {id} is not on it"));
+        }
+        if at == states.len() {
+            let more = timeout_at(until, read_states(client, &all[at..])).await;
+            states.extend(more.unwrap_or_default());
+        }
+        let Some(mut inside) = states.get(at).and_then(|state| members(&id, state)) else {
+            return no(format!("and nobody knows what {id} changes"));
+        };
+        inside.retain(|id| !all.contains(id));
+        all.append(&mut inside);
+        at += 1;
+    }
+    Ok(())
+}
+
+/// Refuses a call that needs the confirm and does not have it, and says why. A scene and a group
+/// count as what is in them, as far as their state tells.
+fn check_confirm(ids: &[String], states: &[Value]) -> Result<(), McpError> {
+    let mut why = Vec::new();
+    for (id, state) in ids.iter().zip(states) {
+        // Nobody knows what a script or an automation does.
+        let tells = entity_domain(id) == "scene" || is_harmless(id);
+        let mut devices = match members(id, state).filter(|_| tells) {
+            Some(inside) => inside,
+            None if is_harmless(id) => continue,
+            None => vec!["any device".to_string()],
+        };
+        devices.retain(|device| !is_harmless(device));
+        why.extend(devices.iter().map(|it| format!("{id} can change {it}")));
+    }
+    if why.is_empty() {
+        return Ok(());
+    }
+    Err(McpError::Forbidden(format!(
+        "{}, this needs confirm_sensitive=true",
+        why.join(", ")
+    )))
+}
+
 /// One service call with its two audit lines. `asked` is the value that a helper has to have in the
 /// end, for a tool that sets one.
 async fn audited_write(
     client: &HomeAssistantClient,
     audit: &AuditLogger,
-    tool: &str,
-    target: &str,
+    (tool, target): (&str, &str),
     path: &str,
     payload: &Value,
+    confirmed: bool,
     asked: Option<&Value>,
 ) -> Result<Value, McpError> {
+    // Everything that is read before the write has these five seconds, because a stop must not wait.
+    let until = Instant::now() + Duration::from_secs(5);
     let ids = collect_entity_ids(None, payload.as_object().unwrap_or(&Map::new()))?;
     let states = read_states(client, &ids).await;
     let named = || ids.iter().zip(&states);
-    // An area, a label or a device stands for entities that nobody knows here.
-    let by_group = |field: &&str| payload.get(*field).is_some();
-    let nameless = ids.is_empty() || UNKNOWN_TARGET_FIELDS.iter().any(by_group);
+    let nameless = ids.is_empty() || by_group(payload);
     let is_code = nameless && may_be_a_code(target, &Value::Null)
         || named().any(|(id, state)| may_be_a_code(id, state));
 
@@ -417,7 +482,25 @@ async fn audited_write(
     }
     let mut old: Vec<Value> = named().map(|(id, state)| logged_state(id, state)).collect();
     old.extend(nameless.then(|| json!("unknown")));
-    let (action, change) = (format!("POST {path}"), json!({ "old": old, "new": new }));
+    let (action, mut change) = (format!("POST {path}"), json!({ "old": old, "new": new }));
+    let checks = async {
+        // A message changes nothing, and its receivers have a list of their own.
+        if path.starts_with("/api/services/notify/") {
+            return Ok(());
+        }
+        if !client.allowed_entities().is_empty() {
+            check_list(client, payload, &ids, &states, until).await?;
+        }
+        if confirmed {
+            return Ok(());
+        }
+        check_confirm(&ids, &states)
+    };
+    if let Err(no) = checks.await {
+        change["error"] = json!(no.to_string());
+        audit.log(tool, target, &action, "refused", &change);
+        return Err(no);
+    }
     let ticket = audit.intent(tool, target, &action, change).await?;
     let answer = client
         .request_json(Method::POST, path, &[], Some(payload))
@@ -427,12 +510,24 @@ async fn audited_write(
 
     // An empty list alone says nothing, because a device can report later. A helper cannot.
     let is_gone = |before: &Value| before.is_null() || before["state"] == "unavailable";
+    let is_empty = now == Some(&json!([]));
     let unchanged = match asked {
-        _ if now != Some(&json!([])) => false,
+        _ if !is_empty => false,
         Some(value) => !has_value(&read_states(client, &ids).await[0]["state"], value),
         None => !nameless && states.iter().all(is_gone),
     };
+    // An automation shows when it last ran. The answer does not say if its condition stopped it.
+    let last_run = |states: &[Value]| states[0].pointer("/attributes/last_triggered").cloned();
+    let not_started = is_empty
+        && tool == "trigger_automation"
+        && last_run(&states).is_some()
+        && last_run(&states) == last_run(&read_states(client, &ids).await);
     let res = match answer.map_err(|e| hide_in_error(e, &hidden)) {
+        Ok(_) if not_started => Err(McpError::Upstream {
+            status: 200,
+            message: "it did not start: its own condition is not met, or it is still running"
+                .to_string(),
+        }),
         Ok(_) if unchanged => Err(McpError::Upstream {
             status: 200,
             message:
@@ -459,148 +554,6 @@ async fn audited_write(
         "target": target,
         "result": project_ha_states(res?),
     }))
-}
-
-const EXPAND_DEPTH: usize = 8;
-
-async fn read_json(client: &HomeAssistantClient, path: &str) -> Option<Value> {
-    client.request_json(Method::GET, path, &[], None).await.ok()
-}
-
-async fn expand_entity(client: &HomeAssistantClient, entity_id: &str) -> Option<Vec<String>> {
-    let state_path = format!("/api/states/{}", encode(entity_id));
-    let state = read_json(client, &state_path).await;
-    if let Some(members) = state.as_ref().and_then(members_from_state) {
-        return Some(members);
-    }
-    match entity_domain(entity_id) {
-        "scene" => None,
-        "script" => {
-            let path = format!("/api/config/script/config/{}", encode(object_id(entity_id)));
-            members_from_config(&read_json(client, &path).await?)
-        }
-        "automation" => {
-            let config_id = state
-                .as_ref()
-                .and_then(|state| state["attributes"]["id"].as_str())
-                .unwrap_or_else(|| object_id(entity_id));
-            let path = format!("/api/config/automation/config/{}", encode(config_id));
-            members_from_config(&read_json(client, &path).await?)
-        }
-        _ => Some(vec![entity_id.to_string()]),
-    }
-}
-
-/// The devices a write will change. `None` means they cannot be known.
-async fn resolve_affected_entities(
-    client: &HomeAssistantClient,
-    domain: &str,
-    named: &[String],
-    service_data: &Map<String, Value>,
-) -> Option<Vec<String>> {
-    let by_selector = UNKNOWN_TARGET_FIELDS
-        .iter()
-        .any(|field| service_data.contains_key(*field));
-    if named.is_empty() {
-        if by_selector {
-            if is_sensitive_domain(domain) || is_expandable_domain(domain) {
-                return None;
-            }
-            return Some(Vec::new());
-        }
-        if is_expandable_domain(domain) || is_sensitive_domain(domain) {
-            return None;
-        }
-        return Some(Vec::new());
-    }
-
-    let mut affected = Vec::new();
-    let mut stack: Vec<(String, usize)> = named.iter().cloned().map(|id| (id, 0)).collect();
-    let mut seen = BTreeSet::new();
-    while let Some((entity_id, depth)) = stack.pop() {
-        if !seen.insert(entity_id.clone()) {
-            continue;
-        }
-        if depth >= EXPAND_DEPTH {
-            return None;
-        }
-        let members = expand_entity(client, &entity_id).await?;
-        if members.len() == 1 && members[0] == entity_id {
-            affected.push(entity_id);
-            continue;
-        }
-        for member in members {
-            stack.push((member, depth + 1));
-        }
-    }
-    if by_selector
-        && (is_expandable_domain(domain)
-            || named
-                .iter()
-                .any(|id| is_expandable_domain(entity_domain(id))))
-    {
-        return None;
-    }
-    affected.sort();
-    affected.dedup();
-    Some(affected)
-}
-
-fn refuse_write(
-    audit: &AuditLogger,
-    tool: &str,
-    target: &str,
-    action: &str,
-    err: McpError,
-) -> McpError {
-    audit.log(
-        tool,
-        target,
-        action,
-        "refused",
-        &json!({ "error": err.to_string() }),
-    );
-    err
-}
-
-struct AffectedWrite<'a> {
-    tool: &'a str,
-    target: &'a str,
-    domain: &'a str,
-    named: &'a [String],
-    service_data: &'a Map<String, Value>,
-    confirm_sensitive: bool,
-    allowed_entities: &'a [String],
-}
-
-async fn guard_affected_write(
-    client: &HomeAssistantClient,
-    audit: &AuditLogger,
-    call: AffectedWrite<'_>,
-) -> Result<(), McpError> {
-    let affected =
-        resolve_affected_entities(client, call.domain, call.named, call.service_data).await;
-    if let Err(err) =
-        require_allowed_entities(call.named, affected.as_deref(), call.allowed_entities)
-    {
-        return Err(refuse_write(
-            audit,
-            call.tool,
-            call.target,
-            "allowed_entities",
-            err,
-        ));
-    }
-    if let Err(err) = require_confirm_for_affected(affected.as_deref(), call.confirm_sensitive) {
-        return Err(refuse_write(
-            audit,
-            call.tool,
-            call.target,
-            "confirm_sensitive",
-            err,
-        ));
-    }
-    Ok(())
 }
 
 // =========================================================================
@@ -1246,7 +1199,6 @@ struct CallServiceTool {
     client: HomeAssistantClient,
     audit: AuditLogger,
     owner_devices: Vec<String>,
-    allowed_entities: Vec<String>,
 }
 
 #[async_trait]
@@ -1255,7 +1207,7 @@ impl ToolHandler for CallServiceTool {
         ToolDefinition {
             name: "call_service".to_string(),
             description: format!(
-                "Call a Home Assistant service (/api/services/<domain>/<service>) on an allow-listed domain ({}). Sensitive domains ({}) and any call whose affected devices are sensitive or unknown require confirm_sensitive=true. Scenes and groups that keep the domain of their members are checked against the devices they change. Notify is allowed only for entity IDs listed in HOME_ASSISTANT_OWNER_DEVICES, which is empty by default. HOME_ASSISTANT_ALLOWED_ENTITIES, if set, limits which entities a write may change.",
+                "Call a Home Assistant service (/api/services/<domain>/<service>) on an allow-listed domain ({}). Sensitive domains ({}) require confirm_sensitive=true and the exact entity_id. A scene does without the confirm if it names its devices and all of them are harmless. If not, the error says which ones are not. Notify is allowed only for entity IDs listed in HOME_ASSISTANT_OWNER_DEVICES, which is empty by default.",
                 ALLOWED_CALL_SERVICE_DOMAINS.join(", "),
                 SENSITIVE_DOMAINS.join(", ")
             ),
@@ -1303,46 +1255,30 @@ impl ToolHandler for CallServiceTool {
                 &json!({
                     "domain": domain,
                     "service": service,
-                    "entity_id": entity_id,
+                    "entity_id": collect_entity_ids(entity_id.as_deref(), &service_data).ok(),
                     "error": err.to_string(),
                 }),
             );
             return Err(err);
         }
 
-        let named = collect_entity_ids(entity_id.as_deref(), &service_data)?;
-        let target = entity_id
-            .clone()
-            .unwrap_or_else(|| format!("{domain}.{service}"));
-        guard_affected_write(
-            &self.client,
-            &self.audit,
-            AffectedWrite {
-                tool: "call_service",
-                target: &target,
-                domain: &domain,
-                named: &named,
-                service_data: &service_data,
-                confirm_sensitive,
-                allowed_entities: &self.allowed_entities,
-            },
-        )
-        .await?;
-
         if let Some(ref eid) = entity_id {
             service_data.insert("entity_id".to_string(), Value::String(eid.clone()));
         }
 
         let path = format!("/api/services/{domain}/{service}");
+        let target = entity_id
+            .clone()
+            .unwrap_or_else(|| format!("{domain}.{service}"));
         let payload = Value::Object(service_data);
 
         audited_write(
             &self.client,
             &self.audit,
-            "call_service",
-            &target,
+            ("call_service", &target),
             &path,
             &payload,
+            confirm_sensitive,
             None,
         )
         .await
@@ -1353,7 +1289,6 @@ struct TriggerAutomationTool {
     client: HomeAssistantClient,
     audit: AuditLogger,
     allowed_actions: Vec<String>,
-    allowed_entities: Vec<String>,
 }
 
 #[async_trait]
@@ -1361,7 +1296,7 @@ impl ToolHandler for TriggerAutomationTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "trigger_automation".to_string(),
-            description: "Trigger a listed Home Assistant automation entity (automation.*). Conditions are respected unless skip_condition=true. If the automation changes a sensitive device, or the devices cannot be known, confirm_sensitive=true is required.".to_string(),
+            description: "Trigger a listed Home Assistant automation entity (automation.*). Conditions are respected unless skip_condition=true. It can change any device, so it needs confirm_sensitive=true.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1394,22 +1329,6 @@ impl ToolHandler for TriggerAutomationTool {
         }
         let skip_condition = optional_bool(&args, "skip_condition")?.unwrap_or(false);
         let confirm_sensitive = optional_bool(&args, "confirm_sensitive")?.unwrap_or(false);
-        let named = vec![entity_id.clone()];
-        let no_data = Map::new();
-        guard_affected_write(
-            &self.client,
-            &self.audit,
-            AffectedWrite {
-                tool: "trigger_automation",
-                target: &entity_id,
-                domain: "automation",
-                named: &named,
-                service_data: &no_data,
-                confirm_sensitive,
-                allowed_entities: &self.allowed_entities,
-            },
-        )
-        .await?;
         let payload = json!({
             "entity_id": entity_id,
             "skip_condition": skip_condition,
@@ -1418,10 +1337,10 @@ impl ToolHandler for TriggerAutomationTool {
         audited_write(
             &self.client,
             &self.audit,
-            "trigger_automation",
-            &entity_id,
+            ("trigger_automation", &entity_id),
             "/api/services/automation/trigger",
             &payload,
+            confirm_sensitive,
             None,
         )
         .await
@@ -1432,7 +1351,6 @@ struct RunScriptTool {
     client: HomeAssistantClient,
     audit: AuditLogger,
     allowed_actions: Vec<String>,
-    allowed_entities: Vec<String>,
 }
 
 #[async_trait]
@@ -1441,7 +1359,7 @@ impl ToolHandler for RunScriptTool {
         ToolDefinition {
             name: "run_script".to_string(),
             description:
-                "Execute a listed Home Assistant script entity (script.*) with optional variables. If the script changes a sensitive device, or the devices cannot be known, confirm_sensitive=true is required."
+                "Execute a listed Home Assistant script entity (script.*) with optional variables. It can change any device, so it needs confirm_sensitive=true."
                     .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -1472,24 +1390,8 @@ impl ToolHandler for RunScriptTool {
             );
             return Err(err);
         }
-        let confirm_sensitive = optional_bool(&args, "confirm_sensitive")?.unwrap_or(false);
-        let named = vec![entity_id.clone()];
-        let no_data = Map::new();
-        guard_affected_write(
-            &self.client,
-            &self.audit,
-            AffectedWrite {
-                tool: "run_script",
-                target: &entity_id,
-                domain: "script",
-                named: &named,
-                service_data: &no_data,
-                confirm_sensitive,
-                allowed_entities: &self.allowed_entities,
-            },
-        )
-        .await?;
         let variables = optional_object(&args, "variables")?;
+        let confirm_sensitive = optional_bool(&args, "confirm_sensitive")?.unwrap_or(false);
         let mut payload = Map::new();
         payload.insert("entity_id".to_string(), Value::String(entity_id.clone()));
         if !variables.is_empty() {
@@ -1500,10 +1402,10 @@ impl ToolHandler for RunScriptTool {
         audited_write(
             &self.client,
             &self.audit,
-            "run_script",
-            &entity_id,
+            ("run_script", &entity_id),
             "/api/services/script/turn_on",
             &payload_val,
+            confirm_sensitive,
             None,
         )
         .await
@@ -1611,29 +1513,15 @@ impl ToolHandler for SetInputHelperTool {
             }
         };
 
-        if let Err(err) = require_allowed_entities(
-            std::slice::from_ref(&entity_id),
-            Some(std::slice::from_ref(&entity_id)),
-            self.client.allowed_entities(),
-        ) {
-            return Err(refuse_write(
-                &self.audit,
-                "set_input_helper",
-                &entity_id,
-                "allowed_entities",
-                err,
-            ));
-        }
-
         // An option goes out without the spaces around it.
         let sent = payload.get("value").or(payload.get("option"));
         audited_write(
             &self.client,
             &self.audit,
-            "set_input_helper",
-            &entity_id,
+            ("set_input_helper", &entity_id),
             &path,
             &payload,
+            false,
             sent.or(Some(value)),
         )
         .await
