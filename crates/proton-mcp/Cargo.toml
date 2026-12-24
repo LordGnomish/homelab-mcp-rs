@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Production-grade Streamable HTTP MCP server for Proton Mail Bridge over pinned loopback IMAP (8 tools)."
+description = "Production-grade Streamable HTTP MCP server for Proton Mail Bridge over pinned loopback IMAP, with send only after the owner approves."
 
 [dependencies]
 async-trait.workspace = true
@@ -24,3 +24,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+http-body-util.workspace = true
+rsa = { version = "0.9", features = ["sha2"] }
+rand = "0.8"
+tower.workspace = true

@@ -9,9 +9,12 @@ description = "Shared production-grade Streamable HTTP MCP server core with defe
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
+base64.workspace = true
 hex.workspace = true
+rand = "0.8"
 regex.workspace = true
 reqwest.workspace = true
+rsa = { version = "0.9", features = ["sha2"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

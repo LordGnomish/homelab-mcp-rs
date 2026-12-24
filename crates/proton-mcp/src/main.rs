@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
+use mcp_core::approval::{ApprovalHub, ApprovalSettings};
+use mcp_core::audit::AuditLogger;
 use mcp_core::protocol::ToolRegistry;
-use mcp_core::server::run_service;
+use mcp_core::server::{serve_with_approval, ServerConfig};
 
 use proton_mcp::client;
 use proton_mcp::tools;
@@ -11,18 +13,89 @@ const DEFAULT_PORT: u16 = 8776;
 
 #[tokio::main]
 async fn main() {
-    run_service(
-        SERVICE_NAME,
-        env!("CARGO_PKG_VERSION"),
-        DEFAULT_PORT,
-        || {
-            let client = Arc::new(client::ProtonClient::from_env()?);
-            let mut registry = ToolRegistry::new();
-            tools::register_all(&mut registry, Arc::clone(&client));
-            Ok::<_, mcp_core::error::McpError>((registry, client))
-        },
-    )
-    .await;
+    mcp_core::server::init_tracing();
+
+    let config = match ServerConfig::from_env(SERVICE_NAME, env!("CARGO_PKG_VERSION"), DEFAULT_PORT)
+    {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::error!(service = SERVICE_NAME, error = %err, "configuration error");
+            eprintln!("Configuration error: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let read_only = match mcp_core::read_only::enabled_for_service(SERVICE_NAME) {
+        Ok(read_only) => read_only,
+        Err(err) => {
+            tracing::error!(service = SERVICE_NAME, error = %err, "write switch error");
+            eprintln!("{SERVICE_NAME}: {err}");
+            std::process::exit(1);
+        }
+    };
+    if let Some(old_name) = mcp_core::read_only::legacy_env_name(SERVICE_NAME)
+        .filter(|name| std::env::var_os(name).is_some())
+    {
+        tracing::warn!(
+            service = SERVICE_NAME,
+            "{old_name} is an old name and will be removed, use {} instead",
+            mcp_core::read_only::ENV_NAME
+        );
+    }
+
+    let approval = match ApprovalSettings::from_env("PROTON", &config.allowed_hosts) {
+        Ok(settings) => settings,
+        Err(err) => {
+            tracing::error!(service = SERVICE_NAME, error = %err, "approval settings error");
+            eprintln!("{SERVICE_NAME}: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let client = match client::ProtonClient::from_env() {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::error!(service = SERVICE_NAME, error = %err, "client initialization error");
+            eprintln!("{SERVICE_NAME} client error: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let hub = if let Some(settings) = approval {
+        let audit = AuditLogger::new(SERVICE_NAME);
+        match ApprovalHub::open(
+            settings,
+            Arc::new(client.clone()),
+            audit,
+            config.allowed_hosts.clone(),
+        ) {
+            Ok(hub) => Some(hub),
+            Err(err) => {
+                tracing::error!(service = SERVICE_NAME, error = %err, "approval store error");
+                eprintln!("{SERVICE_NAME}: {err}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    let client = Arc::new(match hub.clone() {
+        Some(hub) => client.with_hub(hub),
+        None => client,
+    });
+    let mut registry = ToolRegistry::new();
+    tools::register_all(&mut registry, Arc::clone(&client));
+    registry.set_read_only(read_only);
+
+    AuditLogger::new(SERVICE_NAME).check_file();
+
+    let bind = config.bind_addr;
+    if let Err(err) = serve_with_approval(config, registry, client, hub).await {
+        tracing::error!(service = SERVICE_NAME, %bind, error = %err, "server exited with error");
+        eprintln!("Server error: {err}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
@@ -751,6 +824,7 @@ mod tests {
         ProtonConfig {
             bridge_host: "127.0.0.1".to_string(),
             bridge_imap_port: port,
+            bridge_smtp_port: 1025,
             allow_non_loopback: false,
             tls_mode: TlsMode::StartTls,
             tls_server_name: "127.0.0.1".to_string(),
@@ -1701,8 +1775,8 @@ mod tests {
         let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
         let debug = format!("{cfg:?}");
         assert!(
-            !debug.to_lowercase().contains("smtp"),
-            "unused SMTP setting must be gone"
+            debug.contains("bridge_smtp_port"),
+            "approved send uses the Bridge SMTP port"
         );
         let client =
             Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
@@ -1768,8 +1842,13 @@ mod tests {
                 table.iter().any(|(tool, _, _)| tool == name),
                 "table must name tool {name}"
             );
-            assert!(!name.contains("send"), "{name} must not be a send tool");
+            assert_ne!(name, "proton_send");
+            assert_ne!(name, "proton_send_message");
         }
+        assert!(
+            reg.get("proton_request_send").is_none(),
+            "without the page settings nothing can be approved"
+        );
 
         for (tool, args, refused) in table {
             assert!(!refused, "{tool} is not a refused send path");

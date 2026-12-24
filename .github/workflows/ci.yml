@@ -17,6 +17,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Run hygiene scan
         run: bash scripts/hygiene.sh
+      - name: Count every step from the button to the call that sends
+        run: bash scripts/send_guard.sh
 
   rust-check:
     name: Rust fmt, clippy & test

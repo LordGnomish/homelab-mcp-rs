@@ -331,5 +331,14 @@ services:
       PROTON_BRIDGE_CERT_SHA256: "${PROTON_BRIDGE_CERT_SHA256}"
       PROTON_BRIDGE_USERNAME: "${PROTON_BRIDGE_USERNAME}"
       PROTON_BRIDGE_PASSWORD: "${PROTON_BRIDGE_PASSWORD}"
+      PROTON_BRIDGE_SMTP_PORT: "1025"
+      # Send after approval: set all five, and give the page its own host name.
+      # PROTON_APPROVAL_BASE_URL: "https://approve.example.com"
+      # CF_ACCESS_TEAM_DOMAIN: "https://your-team.cloudflareaccess.com"
+      # CF_ACCESS_AUD: "${PROTON_APPROVAL_AUD}"
+      # PROTON_OWNER_EMAIL: "${PROTON_OWNER_EMAIL}"
+      # PROTON_APPROVAL_DIR: "/var/lib/proton-mcp"
+    # volumes:
+    #   - proton-approval:/var/lib/proton-mcp
     mem_limit: 64m
     cpus: 0.5

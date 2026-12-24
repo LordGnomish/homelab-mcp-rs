@@ -142,6 +142,20 @@ impl AuditLogger {
         }
     }
 
+    /// One line with this id. Used for a decision or a result that is not a tool call.
+    pub fn record(
+        &self,
+        id: &str,
+        tool: &str,
+        target: &str,
+        action: &str,
+        outcome: &str,
+        details: &Value,
+    ) {
+        let line = self.format_event_with(Some(id), None, (tool, target, action, outcome), details);
+        self.store_or_warn(&line);
+    }
+
     /// Format a single-line JSON audit event (with automatic secret redaction).
     pub fn format_event(
         &self,

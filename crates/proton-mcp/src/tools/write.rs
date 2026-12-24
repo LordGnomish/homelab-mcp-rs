@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use base64::Engine;
+use mcp_core::approval::{AttachmentMeta, Receiver, StoredMail};
 use mcp_core::args::{opt_bool, opt_str, opt_str_list, req_i64, req_str};
 use mcp_core::error::McpError;
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
@@ -9,12 +11,16 @@ use serde_json::Value;
 use crate::client::{to_json_value, DraftRequest, ProtonClient};
 use crate::imap::MoveResult;
 use crate::validate::{
-    validate_email_address, validate_email_list, validate_header_value, validate_mailbox,
-    validate_message_id, validate_uid, validate_uid_batch, validate_uid_validity, MAX_MOVE_UIDS,
-    MAX_SUBJECT_LEN,
+    build_rfc5322_mail, validate_email_address, validate_email_list, validate_header_value,
+    validate_mailbox, validate_message_id, validate_named_list, validate_uid, validate_uid_batch,
+    validate_uid_validity, NamedAddress, MAX_MOVE_UIDS, MAX_SUBJECT_LEN,
 };
 
 pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
+    if client.hub().is_some() {
+        register_request_send(reg, client);
+    }
+
     // 5. proton_create_draft (audited safe write — NEVER sends emails!)
     register_tool(
         reg,
@@ -261,6 +267,156 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
             })
         },
     );
+}
+
+fn register_request_send(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
+    register_tool(
+        reg,
+        client,
+        "proton_request_send",
+        "Store a mail and return the address of the owner's approval page. Nothing is sent. The owner opens the page, sees who gets what, and presses send. A field that says the owner agreed is not an approval.",
+        json!({
+            "type": "object",
+            "properties": {
+                "to": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "description": "Receivers, each an address or {name, address}"
+                },
+                "cc": { "type": "array", "maxItems": 50 },
+                "bcc": { "type": "array", "maxItems": 50 },
+                "from": { "type": "string" },
+                "from_name": { "type": "string" },
+                "subject": { "type": "string" },
+                "body": { "type": "string" },
+                "attachments": {
+                    "type": "array",
+                    "maxItems": 5,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "filename": { "type": "string" },
+                            "content_base64": { "type": "string" }
+                        },
+                        "required": ["filename", "content_base64"]
+                    }
+                }
+            },
+            "required": ["to", "subject", "body"]
+        }),
+        ToolAnnotations::destructive(),
+        |c, args| {
+            Box::pin(async move {
+                let hub = c.hub().ok_or_else(|| {
+                    McpError::Forbidden("nothing can be approved without the page settings".to_string())
+                })?;
+                hub.room_for_send().await?;
+
+                let to = validate_named_list("to", &args, true)?;
+                let cc = validate_named_list("cc", &args, false)?;
+                let bcc = validate_named_list("bcc", &args, false)?;
+                let from_address = match opt_str(&args, "from")? {
+                    Some(v) => validate_email_address("from", v)?,
+                    None => c
+                        .default_from()
+                        .ok_or_else(|| {
+                            McpError::Validation(
+                                "'from' is required when PROTON_BRIDGE_FROM_ADDRESS is not configured"
+                                    .to_string(),
+                            )
+                        })?
+                        .to_string(),
+                };
+                let from_name = opt_str(&args, "from_name")?.unwrap_or("").to_string();
+                if from_name.chars().any(|ch| ch.is_control()) {
+                    return Err(McpError::Validation(
+                        "'from_name' must not contain control characters".to_string(),
+                    ));
+                }
+                let subject = req_str(&args, "subject")?;
+                let body = req_str(&args, "body")?;
+                let attachments = read_attachments(&args)?;
+                let from = NamedAddress {
+                    name: from_name.clone(),
+                    address: from_address.clone(),
+                };
+                let rfc5322 = build_rfc5322_mail(&from, &to, &cc, &bcc, subject, body, &attachments)?;
+                let mail = StoredMail {
+                    from_name,
+                    from_address,
+                    to: to.iter().map(as_receiver).collect(),
+                    cc: cc.iter().map(as_receiver).collect(),
+                    bcc: bcc.iter().map(as_receiver).collect(),
+                    subject: subject.to_string(),
+                    body: body.to_string(),
+                    attachments: attachments
+                        .iter()
+                        .map(|(filename, bytes)| AttachmentMeta {
+                            filename: filename.clone(),
+                            size_bytes: bytes.len() as u64,
+                        })
+                        .collect(),
+                    rfc5322,
+                };
+                let item = hub.enqueue(mail).await?;
+                Ok(json!({
+                    "id": item.id,
+                    "status": "waiting_for_owner",
+                    "approval_url": hub.page_url(&item.id),
+                    "expires_at": item.expires_at,
+                }))
+            })
+        },
+    );
+}
+
+fn as_receiver(person: &NamedAddress) -> Receiver {
+    Receiver {
+        name: person.name.clone(),
+        address: person.address.clone(),
+    }
+}
+
+fn read_attachments(args: &Value) -> Result<Vec<(String, Vec<u8>)>, McpError> {
+    let Some(value) = args.get("attachments") else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(items) = value.as_array() else {
+        return Err(McpError::Validation(
+            "'attachments' must be a list".to_string(),
+        ));
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let filename = item
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::Validation("attachment needs a filename".to_string()))?;
+        if filename.is_empty()
+            || filename
+                .chars()
+                .any(|c| c.is_control() || c == '/' || c == '\\')
+        {
+            return Err(McpError::Validation(
+                "attachment filename is not usable".to_string(),
+            ));
+        }
+        let raw = item
+            .get("content_base64")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::Validation("attachment needs content_base64".to_string()))?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(raw)
+            .map_err(|_| {
+                McpError::Validation("attachment content_base64 is not valid".to_string())
+            })?;
+        out.push((filename.to_string(), bytes));
+    }
+    Ok(out)
 }
 
 fn req_uid_list(args: &Value, key: &str) -> Result<Vec<i64>, McpError> {

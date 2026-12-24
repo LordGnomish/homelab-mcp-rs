@@ -416,6 +416,232 @@ pub fn build_rfc5322_draft(
     Ok(raw.into_bytes())
 }
 
+pub const MAX_ATTACHMENT_BYTES: usize = 128 * 1024;
+pub const MAX_ATTACHMENTS: usize = 5;
+
+/// One receiver of a mail that waits for the owner.
+#[derive(Debug, Clone)]
+pub struct NamedAddress {
+    pub name: String,
+    pub address: String,
+}
+
+/// Read a list of receivers. Each entry is an address, or `{name, address}`.
+pub fn validate_named_list(
+    field: &str,
+    args: &serde_json::Value,
+    required: bool,
+) -> Result<Vec<NamedAddress>, McpError> {
+    let Some(value) = args.get(field) else {
+        if required {
+            return Err(McpError::Validation(format!(
+                "'{field}' must contain at least one recipient"
+            )));
+        }
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Err(McpError::Validation(format!("'{field}' must be a list")));
+    };
+    if required && items.is_empty() {
+        return Err(McpError::Validation(format!(
+            "'{field}' must contain at least one recipient"
+        )));
+    }
+    if items.len() > MAX_RECIPIENTS {
+        return Err(McpError::Validation(format!(
+            "'{field}' cannot exceed {MAX_RECIPIENTS} recipients"
+        )));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(validate_named_one(field, item)?);
+    }
+    Ok(out)
+}
+
+fn validate_named_one(field: &str, item: &serde_json::Value) -> Result<NamedAddress, McpError> {
+    if let Some(address) = item.as_str() {
+        return Ok(NamedAddress {
+            name: String::new(),
+            address: validate_email_address(field, address)?,
+        });
+    }
+    let Some(obj) = item.as_object() else {
+        return Err(McpError::Validation(format!(
+            "'{field}' entries must be an address or a name and an address"
+        )));
+    };
+    if obj.keys().any(|k| k != "name" && k != "address") {
+        return Err(McpError::Validation(format!(
+            "'{field}' entries take only name and address"
+        )));
+    }
+    let address = obj
+        .get("address")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| McpError::Validation(format!("'{field}' needs an address")))?;
+    let name = match obj.get("name") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => {
+            if s.chars().any(|c| c.is_control()) {
+                return Err(McpError::Validation(format!(
+                    "'{field}' name must not contain control characters"
+                )));
+            }
+            s.trim().to_string()
+        }
+        Some(_) => {
+            return Err(McpError::Validation(format!(
+                "'{field}' name must be a string"
+            )))
+        }
+    };
+    Ok(NamedAddress {
+        name,
+        address: validate_email_address(field, address)?,
+    })
+}
+
+fn format_mailbox(person: &NamedAddress) -> String {
+    if person.name.is_empty() {
+        person.address.clone()
+    } else {
+        format!(
+            "{} <{}>",
+            encode_rfc2047_if_needed(&person.name.replace(['\r', '\n'], "")),
+            person.address
+        )
+    }
+}
+
+/// RFC 5322 bytes of a mail that is stored until the owner says yes.
+pub fn build_rfc5322_mail(
+    from: &NamedAddress,
+    to: &[NamedAddress],
+    cc: &[NamedAddress],
+    bcc: &[NamedAddress],
+    subject: &str,
+    body: &str,
+    attachments: &[(String, Vec<u8>)],
+) -> Result<Vec<u8>, McpError> {
+    if to.is_empty() {
+        return Err(McpError::Validation(
+            "'to' must contain at least one recipient".to_string(),
+        ));
+    }
+    let valid_subject = validate_header_value("subject", subject, MAX_SUBJECT_LEN)?;
+    if body.len() > MAX_DRAFT_BODY_BYTES {
+        return Err(McpError::Validation(format!(
+            "body cannot exceed {MAX_DRAFT_BODY_BYTES} bytes"
+        )));
+    }
+    if body.contains('\0') {
+        return Err(McpError::Validation(
+            "body must not contain NUL bytes".to_string(),
+        ));
+    }
+    if attachments.len() > MAX_ATTACHMENTS {
+        return Err(McpError::Validation(format!(
+            "at most {MAX_ATTACHMENTS} attachments"
+        )));
+    }
+    let total: usize = attachments.iter().map(|(_, b)| b.len()).sum();
+    if total > MAX_ATTACHMENT_BYTES {
+        return Err(McpError::Validation(format!(
+            "attachments cannot exceed {MAX_ATTACHMENT_BYTES} bytes"
+        )));
+    }
+
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let msg_id = format!(
+        "<send-{now_nanos:x}.{}@proton-mcp.local>",
+        std::process::id()
+    );
+    let boundary = format!("mcp{now_nanos:x}");
+
+    let mut headers = Vec::new();
+    headers.push(format!("From: {}", format_mailbox(from)));
+    headers.push(format!(
+        "To: {}",
+        to.iter().map(format_mailbox).collect::<Vec<_>>().join(", ")
+    ));
+    if !cc.is_empty() {
+        headers.push(format!(
+            "Cc: {}",
+            cc.iter().map(format_mailbox).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !bcc.is_empty() {
+        headers.push(format!(
+            "Bcc: {}",
+            bcc.iter()
+                .map(format_mailbox)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    headers.push(format!(
+        "Subject: {}",
+        encode_rfc2047_if_needed(&valid_subject)
+    ));
+    headers.push(format!("Date: {}", utc_now_rfc2822()));
+    headers.push(format!("Message-ID: {msg_id}"));
+    headers.push("MIME-Version: 1.0".to_string());
+
+    let normalized_body = body
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\r\n");
+    let body_b64 = wrap_b64(normalized_body.as_bytes());
+
+    let mut raw = String::new();
+    if attachments.is_empty() {
+        headers.push(r#"Content-Type: text/plain; charset="utf-8""#.to_string());
+        headers.push("Content-Transfer-Encoding: base64".to_string());
+        raw.push_str(&headers.join("\r\n"));
+        raw.push_str("\r\n\r\n");
+        raw.push_str(&body_b64);
+    } else {
+        headers.push(format!(
+            "Content-Type: multipart/mixed; boundary=\"{boundary}\""
+        ));
+        raw.push_str(&headers.join("\r\n"));
+        raw.push_str("\r\n\r\n");
+        raw.push_str(&format!("--{boundary}\r\n"));
+        raw.push_str("Content-Type: text/plain; charset=\"utf-8\"\r\n");
+        raw.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+        raw.push_str(&body_b64);
+        for (filename, bytes) in attachments {
+            let safe = filename.replace(['\r', '\n', '"'], "");
+            raw.push_str(&format!("--{boundary}\r\n"));
+            raw.push_str("Content-Type: application/octet-stream\r\n");
+            raw.push_str(&format!(
+                "Content-Disposition: attachment; filename=\"{safe}\"\r\n"
+            ));
+            raw.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+            raw.push_str(&wrap_b64(bytes));
+        }
+        raw.push_str(&format!("--{boundary}--\r\n"));
+    }
+    Ok(raw.into_bytes())
+}
+
+fn wrap_b64(bytes: &[u8]) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mut wrapped = String::with_capacity(b64.len() + (b64.len() / 76) * 2 + 2);
+    for chunk in b64.as_bytes().chunks(76) {
+        if let Ok(s) = std::str::from_utf8(chunk) {
+            wrapped.push_str(s);
+            wrapped.push_str("\r\n");
+        }
+    }
+    wrapped
+}
+
 /// Strip HTML markup into readable plain text as a fallback when a message has no text/plain part.
 pub fn strip_html_to_text(html: &str) -> String {
     static RE_SCRIPT: OnceLock<Regex> = OnceLock::new();

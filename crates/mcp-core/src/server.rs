@@ -14,6 +14,7 @@ use serde::Serialize;
 use tower::limit::ConcurrencyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 
+use crate::approval::{has_audience, ApprovalHub};
 use crate::audit::AuditLogger;
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse, ToolRegistry};
 use crate::security::{
@@ -147,6 +148,7 @@ struct AppState {
     registry: ToolRegistry,
     health_probe: Arc<dyn HealthProbe>,
     rate_limiter: RateLimiter,
+    approval: Option<Arc<ApprovalHub>>,
 }
 
 #[derive(Serialize)]
@@ -204,7 +206,50 @@ async fn rate_limit_middleware(
     next.run(req).await
 }
 
+fn approval_host_name(host: &str) -> String {
+    let h = host.trim().to_ascii_lowercase();
+    h.split(':')
+        .next()
+        .unwrap_or(&h)
+        .trim_end_matches('.')
+        .to_string()
+}
+
+fn request_is_on_approval_host(headers: &HeaderMap, hub: &ApprovalHub) -> bool {
+    headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|h| approval_host_name(h) == hub.approval_host())
+        .unwrap_or(false)
+}
+
+fn token_has_page_audience(headers: &HeaderMap, hub: &ApprovalHub) -> bool {
+    let audience = hub.audience();
+    for name in [header::AUTHORIZATION.as_str(), "cf-access-jwt-assertion"] {
+        if let Some(raw) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            let token = raw
+                .strip_prefix("Bearer ")
+                .or_else(|| raw.strip_prefix("bearer "))
+                .unwrap_or(raw)
+                .trim();
+            if has_audience(token, audience) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 async fn handle_healthz(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(hub) = &state.approval {
+        if request_is_on_approval_host(&headers, hub) {
+            return (
+                StatusCode::MISDIRECTED_REQUEST,
+                "mcp answers only on its own host name",
+            )
+                .into_response();
+        }
+    }
     if !check_host_header(&headers, &state.config.allowed_hosts) {
         return (StatusCode::FORBIDDEN, "Forbidden Host header").into_response();
     }
@@ -226,6 +271,23 @@ async fn handle_mcp(
     headers: HeaderMap,
     Json(req): Json<JsonRpcRequest>,
 ) -> Response {
+    if let Some(hub) = &state.approval {
+        if request_is_on_approval_host(&headers, hub) {
+            return (
+                StatusCode::MISDIRECTED_REQUEST,
+                "mcp answers only on its own host name",
+            )
+                .into_response();
+        }
+        if token_has_page_audience(&headers, hub) {
+            return (
+                StatusCode::FORBIDDEN,
+                "the approval page needs its own Access application",
+            )
+                .into_response();
+        }
+    }
+
     if !check_host_header(&headers, &state.config.allowed_hosts) {
         return (StatusCode::FORBIDDEN, "Forbidden Host header").into_response();
     }
@@ -286,6 +348,16 @@ pub fn build_router(
     registry: ToolRegistry,
     health_probe: Arc<dyn HealthProbe>,
 ) -> Router {
+    build_router_with_approval(config, registry, health_probe, None)
+}
+
+/// The same router, plus the approval page of this server when `approval` is set.
+pub fn build_router_with_approval(
+    config: ServerConfig,
+    registry: ToolRegistry,
+    health_probe: Arc<dyn HealthProbe>,
+    approval: Option<Arc<ApprovalHub>>,
+) -> Router {
     let request_timeout = config.request_timeout;
     let max_concurrency = config.max_concurrency.max(1);
     let rate_limiter = RateLimiter::new(config.rate_limit_max_requests, config.rate_limit_window);
@@ -295,9 +367,10 @@ pub fn build_router(
         registry,
         health_probe,
         rate_limiter,
+        approval: approval.clone(),
     });
 
-    Router::new()
+    let mcp = Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/mcp", post(handle_mcp))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -313,7 +386,13 @@ pub fn build_router(
             request_timeout,
         ))
         .layer(middleware::from_fn(security_headers))
-        .with_state(state)
+        .with_state(state);
+    match approval {
+        Some(hub) => mcp.merge(
+            crate::approval::approval_router(hub).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        ),
+        None => mcp,
+    }
 }
 
 async fn shutdown_signal() {
@@ -355,11 +434,21 @@ pub async fn serve(
     registry: ToolRegistry,
     health_probe: Arc<dyn HealthProbe>,
 ) -> Result<(), std::io::Error> {
+    serve_with_approval(config, registry, health_probe, None).await
+}
+
+/// Start the server, with the approval page when this server sends after the owner says yes.
+pub async fn serve_with_approval(
+    config: ServerConfig,
+    registry: ToolRegistry,
+    health_probe: Arc<dyn HealthProbe>,
+    approval: Option<Arc<ApprovalHub>>,
+) -> Result<(), std::io::Error> {
     let addr = config.bind_addr;
     let service = config.service_name.clone();
     let tool_count = registry.len();
     let read_only = registry.is_read_only();
-    let app = build_router(config, registry, health_probe);
+    let app = build_router_with_approval(config, registry, health_probe, approval);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(
