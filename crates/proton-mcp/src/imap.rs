@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use base64::engine::{general_purpose, GeneralPurpose};
 use base64::{alphabet, Engine};
-use mail_parser::{Address, HeaderValue, MessageParser};
+use mail_parser::MessageParser;
 use mcp_core::error::McpError;
 use rustls::ClientConfig;
 use serde::Serialize;
@@ -46,6 +46,9 @@ const MAX_SEARCH_LINE_BYTES: usize = 2 * 1024 * 1024;
 /// BODYSTRUCTURE lists all parts of a mail on one line, about 450 bytes for a photo with a
 /// long name. In memory a part takes many times as much.
 const MAX_STRUCTURE_LINE_BYTES: usize = 512 * 1024;
+/// ENVELOPE holds every receiver of a mail on one line. A list with very many addresses
+/// exceeds the default line cap.
+const MAX_ENVELOPE_LINE_BYTES: usize = 512 * 1024;
 const MAX_LITERAL_BYTES: usize = 25 * 1024 * 1024;
 /// Only the beginning of a longer text is loaded. An answer holds at most 512 KiB of it, and
 /// decoding takes many times its size in memory.
@@ -241,9 +244,21 @@ fn line_limit_for_prefix(buf: &[u8]) -> usize {
         MAX_SEARCH_LINE_BYTES
     } else if buf.starts_with(b" BODYSTRUCTURE ") {
         MAX_STRUCTURE_LINE_BYTES
+    } else if buf.starts_with(b" ENVELOPE ") || fetch_line_may_hold_envelope(buf) {
+        MAX_ENVELOPE_LINE_BYTES.max(MAX_STRUCTURE_LINE_BYTES)
     } else {
         MAX_LINE_BYTES
     }
+}
+
+/// A FETCH line can carry ENVELOPE, and after a header literal the rest of that answer can
+/// carry ENVELOPE and BODYSTRUCTURE together. Until the line is long enough to tell, keep
+/// the higher cap so a short prefix is not refused.
+fn fetch_line_may_hold_envelope(buf: &[u8]) -> bool {
+    if !buf.starts_with(b"* ") {
+        return false;
+    }
+    buf.windows(7).any(|w| w.eq_ignore_ascii_case(b" FETCH ")) || buf.len() < 32
 }
 
 async fn read_buffered_line<R: AsyncRead + Unpin>(
@@ -899,8 +914,9 @@ impl ImapSession {
     }
 
     pub async fn mailbox_exists(&mut self, mailbox: &str) -> Result<bool, McpError> {
-        let quoted = Self::encode_mailbox_arg(mailbox)?;
-        let resp = self.command(&format!(r#"LIST "" {quoted}"#)).await?;
+        // LIST treats `*` and `%` as wildcards, even inside a quoted name. The full list
+        // is the only way to ask whether this exact folder is there.
+        let resp = self.command(r#"LIST "" "*""#).await?;
         Ok(resp
             .untagged
             .iter()
@@ -1051,9 +1067,7 @@ impl ImapSession {
             return Ok(Vec::new());
         }
         let uid_set = format_uid_set(uids);
-        let cmd = format!(
-            "UID FETCH {uid_set} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)])"
-        );
+        let cmd = format!("UID FETCH {uid_set} (UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE)");
         let resp = self.command(&cmd).await?;
         // In the order of `uids`, without lines about other messages.
         let mut summaries = Vec::new();
@@ -1077,9 +1091,11 @@ impl ImapSession {
         let examine = self.mailbox_command("EXAMINE", mailbox).await?;
         let uid_validity = require_uid_validity(&examine)?;
         // RFC822.HEADER is the header of this mail in every case, also if its type is
-        // message/rfc822. It comes first, so the first literal is the header.
+        // message/rfc822. Sender, receivers, subject and date come from ENVELOPE, the same
+        // values Bridge itself uses. The header literal stays, so a mail whose header Bridge
+        // cannot read still has a place for the rest of the answer.
         let cmd = format!(
-            "UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE RFC822.HEADER BODYSTRUCTURE)"
+            "UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE RFC822.HEADER BODYSTRUCTURE)"
         );
         let resp = self.command(&cmd).await?;
         let item = answer_for(&resp, uid).ok_or_else(|| {
@@ -1087,8 +1103,8 @@ impl ImapSession {
                 "Message UID {uid} not found in mailbox '{mailbox}'"
             ))
         })?;
-        let after_header = item.lines[1..].join(" ");
-        let structure = after_header
+        let answer = item.lines.join(" ");
+        let structure = answer
             .split_once("BODYSTRUCTURE ")
             .and_then(|(_, list)| parse_imap_list(list))
             .ok_or_else(|| {
@@ -1119,7 +1135,7 @@ impl ImapSession {
             text,
             max_body_bytes,
         )
-        .ok_or_else(|| upstream_err("IMAP FETCH did not return a usable header".to_string()))
+        .ok_or_else(|| upstream_err("IMAP FETCH did not return a usable envelope".to_string()))
     }
 
     pub async fn append_draft(
@@ -1600,22 +1616,101 @@ fn parse_appenduid(status_line: &str) -> (Option<u32>, Option<u32>) {
     (None, None)
 }
 
-fn format_addresses(addr: Option<&Address<'_>>) -> Vec<String> {
-    let Some(a) = addr else {
-        return Vec::new();
-    };
+fn decode_rfc2047(value: &str) -> String {
+    if !value.contains("=?") {
+        return value.to_string();
+    }
+    let header = format!("Subject: {value}\r\n\r\n");
+    MessageParser::default()
+        .parse(&header)
+        .and_then(|mail| mail.subject().map(str::to_string))
+        .unwrap_or_else(|| value.to_string())
+}
+
+fn format_envelope_date(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    Some(
+        mail_parser::DateTime::parse_rfc822(raw)
+            .map(|date| date.to_rfc3339())
+            .unwrap_or_else(|| raw.to_string()),
+    )
+}
+
+fn bracket_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('<') && trimmed.ends_with('>') {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("<{trimmed}>"))
+    }
+}
+
+/// Addresses of one ENVELOPE field. Bridge writes `(name NIL mailbox host)`. A group starts
+/// with an empty host and ends with both mailbox and host empty.
+fn format_envelope_addresses(list: &[ImapVal]) -> Vec<String> {
     let mut out = Vec::new();
-    for item in a.iter() {
-        match (item.name(), item.address()) {
-            (Some(name), Some(email)) if !name.trim().is_empty() => {
-                out.push(format!("{} <{}>", name.trim(), email.trim()));
+    for item in list {
+        let ImapVal::List(addr) = item else {
+            continue;
+        };
+        let name = decode_rfc2047(text_at(addr, 0));
+        let mailbox = text_at(addr, 2);
+        let host = text_at(addr, 3);
+        if host.is_empty() {
+            if mailbox.is_empty() && !name.trim().is_empty() {
+                out.push(name.trim().to_string());
             }
-            (_, Some(email)) => out.push(email.trim().to_string()),
-            (Some(name), None) => out.push(name.trim().to_string()),
-            (None, None) => {}
+            continue;
+        }
+        let email = if mailbox.is_empty() {
+            host.to_string()
+        } else {
+            format!("{mailbox}@{host}")
+        };
+        if name.trim().is_empty() {
+            out.push(email);
+        } else {
+            out.push(format!("{} <{}>", name.trim(), email));
         }
     }
     out
+}
+
+struct EnvelopeFields {
+    subject: String,
+    from: Vec<String>,
+    to: Vec<String>,
+    cc: Vec<String>,
+    reply_to: Vec<String>,
+    date: Option<String>,
+    message_id: Option<String>,
+    in_reply_to: Option<String>,
+}
+
+fn parse_envelope(meta: &str) -> Option<EnvelopeFields> {
+    let upper = meta.to_ascii_uppercase();
+    let at = upper.find("ENVELOPE ")?;
+    let list = parse_imap_list(meta[at + 9..].trim_start())?;
+    let subject = decode_rfc2047(text_at(&list, 1));
+    Some(EnvelopeFields {
+        subject: if subject.is_empty() {
+            "(no subject)".to_string()
+        } else {
+            subject
+        },
+        from: format_envelope_addresses(list_at(&list, 2)),
+        reply_to: format_envelope_addresses(list_at(&list, 4)),
+        to: format_envelope_addresses(list_at(&list, 5)),
+        cc: format_envelope_addresses(list_at(&list, 6)),
+        date: format_envelope_date(text_at(&list, 0)),
+        in_reply_to: bracket_id(text_at(&list, 8)),
+        message_id: bracket_id(text_at(&list, 9)),
+    })
 }
 
 fn parse_fetch_summary(
@@ -1634,32 +1729,16 @@ fn parse_fetch_summary(
     let internal_date = parse_fetch_internal_date(&meta);
     let size_bytes = parse_fetch_size(&meta);
 
-    let raw_headers = item.literals.first().map(Vec::as_slice).unwrap_or_default();
-    let parsed = MessageParser::default().parse(raw_headers);
-
-    let (subject, from, to, date) = match parsed {
-        Some(msg) => (
-            msg.subject().unwrap_or("(no subject)").to_string(),
-            format_addresses(msg.from()),
-            format_addresses(msg.to()),
-            msg.date().map(|d| d.to_rfc3339()),
-        ),
-        None => (
-            "(unparsed subject)".to_string(),
-            Vec::new(),
-            Vec::new(),
-            None,
-        ),
-    };
+    let envelope = parse_envelope(&meta)?;
 
     Some(MessageSummary {
         uid,
         uid_validity,
         mailbox: mailbox.to_string(),
-        subject,
-        from,
-        to,
-        date,
+        subject: envelope.subject,
+        from: envelope.from,
+        to: envelope.to,
+        date: envelope.date,
         internal_date,
         size_bytes,
         flags,
@@ -1702,30 +1781,22 @@ fn parse_fetch_full(
     let flagged = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Flagged"));
     let internal_date = parse_fetch_internal_date(meta);
     let size_bytes = parse_fetch_size(meta);
-
-    // If Bridge cannot read a line of the header, it takes the whole mail for the text.
-    let header = match item.literals.first()?.as_slice() {
-        [] => text.as_bytes(),
-        header => header,
-    };
-    let parsed = MessageParser::default().parse(header)?;
+    let envelope = parse_envelope(&item.lines.join(" "))?;
 
     let stripped;
+    let plain;
     let (raw_body, body_source) = match shown.map(|at| leaves[at].file.mime_type.as_str()) {
         Some("text/html") => {
             stripped = strip_html_to_text(&text);
             (&stripped, "text/html_stripped")
         }
-        Some(_) => (&text, "text/plain"),
+        Some(_) => {
+            plain = crate::validate::decode_html_entities(&text);
+            (&plain, "text/plain")
+        }
         None => (&text, "empty"),
     };
     let (body_text, body_truncated) = truncate_utf8(raw_body, max_body_bytes);
-
-    let in_reply_to = match parsed.in_reply_to() {
-        HeaderValue::Text(s) => Some(s.to_string()),
-        HeaderValue::TextList(list) => list.first().map(ToString::to_string),
-        _ => None,
-    };
 
     let mut attachments = Vec::new();
     for (at, leaf) in leaves.iter().enumerate() {
@@ -1738,15 +1809,15 @@ fn parse_fetch_full(
         uid,
         uid_validity,
         mailbox: mailbox.to_string(),
-        subject: parsed.subject().unwrap_or("(no subject)").to_string(),
-        from: format_addresses(parsed.from()),
-        to: format_addresses(parsed.to()),
-        cc: format_addresses(parsed.cc()),
-        reply_to: format_addresses(parsed.reply_to()),
-        date: parsed.date().map(|d| d.to_rfc3339()),
+        subject: envelope.subject,
+        from: envelope.from,
+        to: envelope.to,
+        cc: envelope.cc,
+        reply_to: envelope.reply_to,
+        date: envelope.date,
         internal_date,
-        message_id: parsed.message_id().map(|id| format!("<{id}>")),
-        in_reply_to,
+        message_id: envelope.message_id,
+        in_reply_to: envelope.in_reply_to,
         size_bytes,
         flags,
         seen,
@@ -1867,6 +1938,40 @@ mod tests {
         assert_eq!(decode_imap_utf7("Foo&-Bar").unwrap(), "Foo&Bar");
         assert!(decode_imap_utf7("&Jjo!").is_err());
         assert!(decode_imap_utf7("plain&").is_err());
+    }
+
+    /// Line recorded from the IMAP server of Bridge (gluon), with example.com addresses.
+    /// Same shape as gluon's envelope test: quoted date and subject, NIL for empty fields.
+    #[test]
+    fn envelope_from_bridge_gives_sender_receivers_subject_and_date() {
+        let line = concat!(
+            r#"* 1 FETCH (UID 7 FLAGS (\Seen) INTERNALDATE "03-Apr-2021 15:13:53 +0000" RFC822.SIZE 120 "#,
+            r#"ENVELOPE ("Sat, 03 Apr 2021 15:13:53 +0000" "this is currently a draft" "#,
+            r#"(("Alice" NIL "alice" "example.com")) (("Alice" NIL "alice" "example.com")) "#,
+            r#"(("Alice" NIL "alice" "example.com")) (("Bob" NIL "bob" "example.com")) NIL NIL NIL "#,
+            r#""<msg7@example.com>"))"#
+        );
+        let envelope = parse_envelope(line).unwrap();
+        assert_eq!(envelope.subject, "this is currently a draft");
+        assert_eq!(envelope.from, vec!["Alice <alice@example.com>"]);
+        assert_eq!(envelope.to, vec!["Bob <bob@example.com>"]);
+        assert_eq!(envelope.date.as_deref(), Some("2021-04-03T15:13:53Z"));
+        assert_eq!(envelope.message_id.as_deref(), Some("<msg7@example.com>"));
+        assert!(envelope.cc.is_empty());
+    }
+
+    #[test]
+    fn envelope_line_limit_is_above_the_default_imap_line() {
+        let prefix = b"* 1 FETCH (UID 1 FLAGS () ENVELOPE (";
+        assert!(line_limit_for_prefix(prefix) > MAX_LINE_BYTES);
+        assert!(line_limit_for_prefix(b" ENVELOPE (") > MAX_LINE_BYTES);
+        assert_eq!(
+            line_limit_for_prefix(b"* OK [UIDVALIDITY 1] the UIDs of this mailbox are valid"),
+            MAX_LINE_BYTES
+        );
+        let many = "((NIL NIL \"user\" \"example.com\"))".repeat(3_000);
+        assert!(many.len() > MAX_LINE_BYTES);
+        assert!(many.len() < MAX_ENVELOPE_LINE_BYTES);
     }
 
     #[test]

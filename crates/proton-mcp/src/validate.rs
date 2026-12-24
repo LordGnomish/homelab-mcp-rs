@@ -36,28 +36,20 @@ fn re_message_id() -> &'static Regex {
     })
 }
 
-/// Validate an IMAP mailbox name. Rejects control characters, CR/LF/NUL, and IMAP wildcards (*, %).
+/// Validate an IMAP mailbox name. The name is used as a quoted argument, so `*` and `%` are
+/// letters of the name, not wildcards. Spaces at either end stay, because Bridge can list them.
 pub fn validate_mailbox(name: &str) -> Result<String, McpError> {
-    if name.chars().any(|c| c.is_control()) {
-        return Err(McpError::Validation(
-            "mailbox must not contain control characters or IMAP wildcards (*, %)".to_string(),
-        ));
-    }
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > MAX_MAILBOX_LEN {
+    if name.is_empty() || name.chars().count() > MAX_MAILBOX_LEN {
         return Err(McpError::Validation(format!(
             "mailbox must be 1..={MAX_MAILBOX_LEN} characters"
         )));
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || c == '*' || c == '%')
-    {
+    if name.chars().any(|c| c.is_control()) {
         return Err(McpError::Validation(
-            "mailbox must not contain control characters or IMAP wildcards (*, %)".to_string(),
+            "mailbox must not contain control characters".to_string(),
         ));
     }
-    Ok(trimmed.to_string())
+    Ok(name.to_string())
 }
 
 /// Validate an IMAP UID (RFC 3501 nz-number: 1..=u32::MAX).
@@ -442,19 +434,214 @@ pub fn strip_html_to_text(html: &str) -> String {
     let s = re_style.replace_all(&s, "");
     let s = re_block.replace_all(&s, "\n");
     let s = re_tag.replace_all(&s, "");
-    let decoded = s
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'");
+    let decoded = decode_html_entities(&s);
     let cleaned = decoded
         .lines()
         .map(str::trim)
         .collect::<Vec<_>>()
         .join("\n");
     re_multi_nl.replace_all(cleaned.trim(), "\n\n").into_owned()
+}
+
+/// Letters written as HTML entities, named or numeric. `&amp;uuml;` stays `&uuml;`.
+pub fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some((decoded, used)) = parse_html_entity(rest) {
+            out.push_str(&decoded);
+            rest = &rest[used..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_html_entity(input: &str) -> Option<(String, usize)> {
+    let body = input.strip_prefix('&')?;
+    if let Some(num) = body.strip_prefix('#') {
+        let (digits, radix, skip) = if let Some(hex) = num.strip_prefix(['x', 'X']) {
+            (hex, 16, 3)
+        } else {
+            (num, 10, 2)
+        };
+        let len = digits.chars().take_while(|c| c.is_digit(radix)).count();
+        if len == 0 {
+            return None;
+        }
+        let value = u32::from_str_radix(&digits[..len], radix).ok()?;
+        let ch = char::from_u32(value).filter(|c| *c != '\0')?;
+        let mut used = skip + len;
+        if digits[len..].starts_with(';') {
+            used += 1;
+        }
+        let decoded = if ch == '\u{00a0}' {
+            " ".to_string()
+        } else {
+            ch.to_string()
+        };
+        return Some((decoded, used));
+    }
+    let len = body
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .count();
+    if len == 0 {
+        return None;
+    }
+    let name = &body[..len];
+    let with_semi = body[len..].starts_with(';');
+    let decoded = named_html_entity(name)?;
+    let used = 1 + len + usize::from(with_semi);
+    Some((decoded.to_string(), used))
+}
+
+fn named_html_entity(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "nbsp" => " ",
+        "iexcl" => "¡",
+        "cent" => "¢",
+        "pound" => "£",
+        "curren" => "¤",
+        "yen" => "¥",
+        "brvbar" => "¦",
+        "sect" => "§",
+        "uml" => "¨",
+        "copy" => "©",
+        "ordf" => "ª",
+        "laquo" => "«",
+        "not" => "¬",
+        "shy" => "\u{00ad}",
+        "reg" => "®",
+        "macr" => "¯",
+        "deg" => "°",
+        "plusmn" => "±",
+        "sup2" => "²",
+        "sup3" => "³",
+        "acute" => "´",
+        "micro" => "µ",
+        "para" => "¶",
+        "middot" => "·",
+        "cedil" => "¸",
+        "sup1" => "¹",
+        "ordm" => "º",
+        "raquo" => "»",
+        "frac14" => "¼",
+        "frac12" => "½",
+        "frac34" => "¾",
+        "iquest" => "¿",
+        "Agrave" => "À",
+        "Aacute" => "Á",
+        "Acirc" => "Â",
+        "Atilde" => "Ã",
+        "Auml" => "Ä",
+        "Aring" => "Å",
+        "AElig" => "Æ",
+        "Ccedil" => "Ç",
+        "Egrave" => "È",
+        "Eacute" => "É",
+        "Ecirc" => "Ê",
+        "Euml" => "Ë",
+        "Igrave" => "Ì",
+        "Iacute" => "Í",
+        "Icirc" => "Î",
+        "Iuml" => "Ï",
+        "ETH" => "Ð",
+        "Ntilde" => "Ñ",
+        "Ograve" => "Ò",
+        "Oacute" => "Ó",
+        "Ocirc" => "Ô",
+        "Otilde" => "Õ",
+        "Ouml" => "Ö",
+        "times" => "×",
+        "Oslash" => "Ø",
+        "Ugrave" => "Ù",
+        "Uacute" => "Ú",
+        "Ucirc" => "Û",
+        "Uuml" => "Ü",
+        "Yacute" => "Ý",
+        "THORN" => "Þ",
+        "szlig" => "ß",
+        "agrave" => "à",
+        "aacute" => "á",
+        "acirc" => "â",
+        "atilde" => "ã",
+        "auml" => "ä",
+        "aring" => "å",
+        "aelig" => "æ",
+        "ccedil" => "ç",
+        "egrave" => "è",
+        "eacute" => "é",
+        "ecirc" => "ê",
+        "euml" => "ë",
+        "igrave" => "ì",
+        "iacute" => "í",
+        "icirc" => "î",
+        "iuml" => "ï",
+        "eth" => "ð",
+        "ntilde" => "ñ",
+        "ograve" => "ò",
+        "oacute" => "ó",
+        "ocirc" => "ô",
+        "otilde" => "õ",
+        "ouml" => "ö",
+        "divide" => "÷",
+        "oslash" => "ø",
+        "ugrave" => "ù",
+        "uacute" => "ú",
+        "ucirc" => "û",
+        "uuml" => "ü",
+        "yacute" => "ý",
+        "thorn" => "þ",
+        "yuml" => "ÿ",
+        "quot" => "\"",
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "apos" => "'",
+        "OElig" => "Œ",
+        "oelig" => "œ",
+        "Scaron" => "Š",
+        "scaron" => "š",
+        "Yuml" => "Ÿ",
+        "circ" => "ˆ",
+        "tilde" => "˜",
+        "ensp" => " ",
+        "emsp" => " ",
+        "thinsp" => " ",
+        "zwnj" => "",
+        "zwj" => "",
+        "lrm" => "",
+        "rlm" => "",
+        "ndash" => "–",
+        "mdash" => "—",
+        "lsquo" => "‘",
+        "rsquo" => "’",
+        "sbquo" => "‚",
+        "ldquo" => "“",
+        "rdquo" => "”",
+        "bdquo" => "„",
+        "dagger" => "†",
+        "Dagger" => "‡",
+        "bull" => "•",
+        "hellip" => "…",
+        "permil" => "‰",
+        "prime" => "′",
+        "Prime" => "″",
+        "lsaquo" => "‹",
+        "rsaquo" => "›",
+        "oline" => "‾",
+        "frasl" => "⁄",
+        "euro" => "€",
+        "trade" => "™",
+        "minus" => "−",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -514,5 +701,29 @@ mod tests {
                 assert!(draft.is_err(), "{field} must reject {bad:?}");
             }
         }
+    }
+
+    #[test]
+    fn mailbox_names_keep_wildcards_and_spaces_at_the_end() {
+        assert_eq!(validate_mailbox("INBOX*").unwrap(), "INBOX*");
+        assert_eq!(validate_mailbox("100%").unwrap(), "100%");
+        assert_eq!(validate_mailbox("Notes ").unwrap(), "Notes ");
+        assert_eq!(validate_mailbox(" Notes").unwrap(), " Notes");
+        assert!(validate_mailbox("").is_err());
+        assert!(validate_mailbox("INBOX\r\nEXPUNGE").is_err());
+    }
+
+    #[test]
+    fn html_entities_become_the_letters_they_name() {
+        assert_eq!(decode_html_entities("Gr&uuml;&szlig;e"), "Grüße");
+        assert_eq!(decode_html_entities("12&euro;"), "12€");
+        assert_eq!(decode_html_entities("A &amp; B"), "A & B");
+        assert_eq!(decode_html_entities("&amp;uuml;"), "&uuml;");
+        assert_eq!(decode_html_entities("&#252; &#x20AC;"), "ü €");
+        assert_eq!(decode_html_entities("&#39;"), "'");
+        assert_eq!(
+            strip_html_to_text("<p>Gr&uuml;&szlig;e, 12&euro;</p>"),
+            "Grüße, 12€"
+        );
     }
 }

@@ -94,6 +94,8 @@ mod tests {
         raw: Vec<u8>,
         /// Recorded from the IMAP server of Bridge (gluon).
         structure: String,
+        /// Recorded ENVELOPE from Bridge (gluon). Empty means build one from `raw`.
+        envelope: String,
         /// Number and content of the text part. Bridge has no answer for any other part.
         text: (String, Vec<u8>),
     }
@@ -175,15 +177,97 @@ mod tests {
         mock_mailbox_name(rest.split('"').nth(1).unwrap_or(fallback))
     }
 
+    fn imap_nstring(value: &str) -> String {
+        if value.is_empty() {
+            return "NIL".to_string();
+        }
+        let mut out = String::from("\"");
+        for ch in value.chars() {
+            if ch == '\\' || ch == '"' {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+        out
+    }
+
+    fn envelope_address(name: &str, email: &str) -> String {
+        let (mailbox, host) = email.split_once('@').unwrap_or((email, ""));
+        format!(
+            "({} NIL {} {})",
+            imap_nstring(name),
+            imap_nstring(mailbox),
+            imap_nstring(host)
+        )
+    }
+
+    /// ENVELOPE in the form Bridge (gluon) writes: quoted strings, NIL for empty, From copied
+    /// to Sender and Reply-To when those headers are missing.
+    fn envelope_from_raw(raw: &[u8]) -> String {
+        let text = String::from_utf8_lossy(raw);
+        let header = text.split("\r\n\r\n").next().unwrap_or("");
+        let field = |name: &str| {
+            header.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case(name)
+                    .then(|| value.trim().to_string())
+            })
+        };
+        let parse_one = |value: &str| {
+            let value = value.trim();
+            if let Some((name, rest)) = value.split_once('<') {
+                let email = rest.trim_end_matches('>').trim();
+                envelope_address(name.trim().trim_matches('"'), email)
+            } else {
+                envelope_address("", value)
+            }
+        };
+        let parse_list = |value: Option<String>| match value {
+            Some(value) if !value.is_empty() => {
+                let addrs: Vec<_> = value.split(',').map(parse_one).collect();
+                format!("({})", addrs.join(" "))
+            }
+            _ => "NIL".to_string(),
+        };
+        let from = parse_list(field("From"));
+        let sender = field("Sender").map_or_else(|| from.clone(), |v| parse_list(Some(v)));
+        let reply = field("Reply-To").map_or_else(|| from.clone(), |v| parse_list(Some(v)));
+        format!(
+            "({} {} {from} {sender} {reply} {} {} {} {} {})",
+            imap_nstring(&field("Date").unwrap_or_default()),
+            imap_nstring(&field("Subject").unwrap_or_default()),
+            parse_list(field("To")),
+            parse_list(field("Cc")),
+            parse_list(field("Bcc")),
+            imap_nstring(&field("In-Reply-To").unwrap_or_default()),
+            imap_nstring(&field("Message-ID").unwrap_or_default()),
+        )
+    }
+
+    fn message_envelope(m: &MockMessage) -> String {
+        if !m.envelope.is_empty() {
+            m.envelope.clone()
+        } else if !m.raw.is_empty() {
+            envelope_from_raw(&m.raw)
+        } else {
+            envelope_from_raw(&m.text.1)
+        }
+    }
+
     /// The answers of Bridge to the two questions of `proton_get_message`. The first two lines
     /// do not answer them, a server may add such lines at any time.
     fn content_answer(m: &MockMessage, question: &str) -> Option<Vec<u8>> {
         let (number, text) = &m.text;
-        let (name, literal, rest) = if question.ends_with("RFC822.HEADER BODYSTRUCTURE)") {
+        let (name, literal, rest) = if question.ends_with("ENVELOPE RFC822.HEADER BODYSTRUCTURE)") {
             let end = m.raw.windows(4).position(|w| w == b"\r\n\r\n");
             let header = &m.raw[..end.map_or(0, |at| at + 4)];
-            let structure = format!(" BODYSTRUCTURE {}", m.structure);
-            ("RFC822.HEADER".to_string(), header, structure)
+            let rest = format!(
+                " ENVELOPE {} BODYSTRUCTURE {}",
+                message_envelope(m),
+                m.structure
+            );
+            ("RFC822.HEADER".to_string(), header, rest)
         } else if question.ends_with(&format!("(UID BODY.PEEK[{number}]<0.1048576>)")) {
             let text = &text[..text.len().min(1_048_576)];
             (format!("BODY[{number}]<0>"), text, String::new())
@@ -241,6 +325,7 @@ mod tests {
                         flags: vec!["\\Seen".to_string()],
                         raw: msg1.as_bytes().to_vec(),
                         structure: r#"(("text" "plain" ("charset" "utf-8") NIL NIL "7BIT" 44 1 NIL NIL NIL NIL)("application" "pdf" ("name" "invoice.pdf") NIL NIL "base64" 12 NIL ("attachment" ("filename" "invoice.pdf")) NIL NIL) "mixed" ("boundary" "BOUND1") NIL NIL NIL)"#.to_string(),
+                        envelope: String::new(),
                         text: ("1".to_string(), b"Hello Bob, please find the invoice attached.".to_vec()),
                     },
                     MockMessage {
@@ -248,6 +333,7 @@ mod tests {
                         flags: vec![],
                         raw: msg2.as_bytes().to_vec(),
                         structure: r#"("text" "html" ("charset" "utf-8") NIL NIL "7BIT" 102 1 NIL NIL NIL NIL)"#.to_string(),
+                        envelope: String::new(),
                         text: ("1".to_string(), msg2.split_once("\r\n\r\n").unwrap().1.into()),
                     },
                 ],
@@ -553,8 +639,9 @@ mod tests {
                                 rest.split_whitespace().nth(1).unwrap_or("")
                             };
                             let wanted = parse_imap_id_set(id_part);
-                            let wants_body =
-                                upper.contains("BODY.PEEK[]") || upper.contains("HEADER.FIELDS");
+                            let wants_envelope = upper.contains(" ENVELOPE")
+                                && !upper.contains("RFC822.HEADER")
+                                && !upper.contains("BODYSTRUCTURE");
                             if upper.ends_with("(UID)") || upper.ends_with("(UID FLAGS)") {
                                 // A server may report other messages at any time.
                                 let _ = reader
@@ -577,17 +664,15 @@ mod tests {
                                 let year = 2026 - older;
                                 if let Some(answer) = content_answer(m, &upper) {
                                     let _ = reader.get_mut().write_all(&answer).await;
-                                } else if wants_body {
-                                    let head = format!(
-                                        "* {} FETCH (UID {} FLAGS ({flags_str}) INTERNALDATE \"22-Dec-{year} 10:00:00 +0000\" RFC822.SIZE {} BODY[] {{{}}}\r\n",
+                                } else if wants_envelope {
+                                    let line = format!(
+                                        "* {} FETCH (UID {} FLAGS ({flags_str}) INTERNALDATE \"22-Dec-{year} 10:00:00 +0000\" RFC822.SIZE {} ENVELOPE {})\r\n",
                                         idx + 1,
                                         m.uid,
                                         m.raw.len(),
-                                        m.raw.len()
+                                        message_envelope(m)
                                     );
-                                    let _ = reader.get_mut().write_all(head.as_bytes()).await;
-                                    let _ = reader.get_mut().write_all(&m.raw).await;
-                                    let _ = reader.get_mut().write_all(b")\r\n").await;
+                                    let _ = reader.get_mut().write_all(line.as_bytes()).await;
                                 } else {
                                     let line = format!(
                                         "* {} FETCH (UID {} FLAGS ({flags_str}) INTERNALDATE \"22-Dec-{year} 10:00:00 +0000\")\r\n",
@@ -832,8 +917,9 @@ mod tests {
             "Folders/Tax 2026"
         );
         assert!(validate_mailbox("").is_err());
-        assert!(validate_mailbox("INBOX*").is_err());
-        assert!(validate_mailbox("INBOX%").is_err());
+        assert_eq!(validate_mailbox("INBOX*").unwrap(), "INBOX*");
+        assert_eq!(validate_mailbox("INBOX%").unwrap(), "INBOX%");
+        assert_eq!(validate_mailbox("Notes ").unwrap(), "Notes ");
         assert!(validate_mailbox("INBOX\r\nEXPUNGE").is_err());
         assert!(validate_mailbox(&"ü".repeat(256)).is_ok());
         assert!(validate_mailbox(&"ü".repeat(257)).is_err());
@@ -915,6 +1001,8 @@ mod tests {
         );
         assert!(txt.contains("Hello World"));
         assert!(txt.contains("A & B"));
+        let entities = strip_html_to_text("<p>Gr&uuml;&szlig;e, 12&euro;</p>");
+        assert_eq!(entities, "Grüße, 12€");
         assert!(!txt.contains("evil()"));
         assert!(!txt.contains("display:none"));
 
@@ -1825,7 +1913,7 @@ mod tests {
         assert_eq!(
             fetches,
             [
-                "UID FETCH 101 (UID FLAGS INTERNALDATE RFC822.SIZE RFC822.HEADER BODYSTRUCTURE)",
+                "UID FETCH 101 (UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE RFC822.HEADER BODYSTRUCTURE)",
                 "UID FETCH 101 (UID BODY.PEEK[1]<0.1048576>)",
             ]
         );
@@ -1842,6 +1930,11 @@ mod tests {
             uid: 7,
             raw: header.into(),
             structure: structure.to_string(),
+            envelope: envelope_from_raw(if header.is_empty() {
+                text.1
+            } else {
+                header.as_bytes()
+            }),
             text: (text.0.to_string(), text.1.to_vec()),
             ..Default::default()
         };
@@ -2066,5 +2159,240 @@ mod tests {
             assert!(error.contains("exactly one email address"), "{field}");
         }
         assert!(state.lock().await.commands.is_empty());
+    }
+
+    /// ENVELOPE recorded from Bridge (gluon). The header of the same mail says something else,
+    /// so a tool that still reads the header fails this test.
+    const RECORDED_ENVELOPE: &str = concat!(
+        r#"("Tue, 22 Dec 2026 10:00:00 +0000" "from envelope" "#,
+        r#"(("Alice" NIL "alice" "example.com")) (("Alice" NIL "alice" "example.com")) "#,
+        r#"(("Alice" NIL "alice" "example.com")) (("Bob" NIL "bob" "example.com") ("Carol" NIL "carol" "example.com")) "#,
+        r#"NIL NIL NIL "<msg7@example.com>")"#
+    );
+
+    fn header_fields(message: &Value) -> (Value, Value, Value, Value) {
+        (
+            message["from"].clone(),
+            message["to"].clone(),
+            message["subject"].clone(),
+            message["date"].clone(),
+        )
+    }
+
+    #[tokio::test]
+    async fn list_search_and_get_show_the_same_envelope_as_bridge() {
+        let mut state = MockBridgeState::sample();
+        let raw = concat!(
+            "From: Header Name <header@example.com>\r\n",
+            "To: other@example.com\r\n",
+            "Subject: from header\r\n",
+            "Date: Wed, 23 Dec 2026 08:30:00 +0000\r\n",
+            "Message-ID: <header@example.com>\r\n",
+            "MIME-Version: 1.0\r\n",
+            r#"Content-Type: text/plain; charset="utf-8""#,
+            "\r\n\r\n",
+            "Body for alice@example.com.\r\n"
+        );
+        state.mailboxes.insert(
+            "INBOX".to_string(),
+            vec![MockMessage {
+                uid: 7,
+                flags: vec!["\\Seen".to_string()],
+                raw: raw.as_bytes().to_vec(),
+                structure: PLAIN.to_string(),
+                envelope: RECORDED_ENVELOPE.to_string(),
+                text: ("1".to_string(), b"Body.".to_vec()),
+            }],
+        );
+        let bridge = spawn_mock_starttls_bridge(Arc::new(Mutex::new(state))).await;
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, true);
+        let client = ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap();
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, Arc::new(client));
+
+        let listed = reg
+            .get("proton_list_messages")
+            .unwrap()
+            .call(json!({ "mailbox": "INBOX", "limit": 10 }))
+            .await
+            .unwrap();
+        let searched = reg
+            .get("proton_search_messages")
+            .unwrap()
+            .call(json!({ "mailbox": "INBOX", "from": "alice@example.com" }))
+            .await
+            .unwrap();
+        let got = reg
+            .get("proton_get_message")
+            .unwrap()
+            .call(json!({ "mailbox": "INBOX", "uid": 7 }))
+            .await
+            .unwrap();
+
+        let want = (
+            json!(["Alice <alice@example.com>"]),
+            json!(["Bob <bob@example.com>", "Carol <carol@example.com>"]),
+            json!("from envelope"),
+            json!("2026-12-22T10:00:00Z"),
+        );
+        assert_eq!(header_fields(&listed["messages"][0]), want);
+        assert_eq!(header_fields(&searched["messages"][0]), want);
+        assert_eq!(header_fields(&got), want);
+        assert_eq!(got["message_id"], "<msg7@example.com>");
+    }
+
+    /// About 3,000 receivers make an ENVELOPE line longer than the default 64 KiB cap.
+    #[tokio::test]
+    async fn a_mail_with_very_many_receivers_is_listed_and_read() {
+        let receivers: String = (0..3_000)
+            .map(|n| format!("(NIL NIL \"user{n}\" \"example.com\")"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let envelope = format!(
+            r#"("Tue, 22 Dec 2026 10:00:00 +0000" "many receivers" ((NIL NIL "alice" "example.com")) ((NIL NIL "alice" "example.com")) ((NIL NIL "alice" "example.com")) ({receivers}) NIL NIL NIL "<many@example.com>")"#
+        );
+        assert!(envelope.len() > 64 * 1024);
+
+        let mut state = MockBridgeState::sample();
+        state.mailboxes.insert(
+            "INBOX".to_string(),
+            vec![MockMessage {
+                uid: 8,
+                raw: b"From: alice@example.com\r\nSubject: many receivers\r\n\r\nBody.\r\n"
+                    .to_vec(),
+                structure: PLAIN.to_string(),
+                envelope,
+                text: ("1".to_string(), b"Body.".to_vec()),
+                ..Default::default()
+            }],
+        );
+        let bridge = spawn_mock_starttls_bridge(Arc::new(Mutex::new(state))).await;
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, true);
+        let client = ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap();
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, Arc::new(client));
+
+        let listed = reg
+            .get("proton_list_messages")
+            .unwrap()
+            .call(json!({ "limit": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(listed["messages"][0]["to"].as_array().unwrap().len(), 3_000);
+        let got = reg
+            .get("proton_get_message")
+            .unwrap()
+            .call(json!({ "uid": 8 }))
+            .await
+            .unwrap();
+        assert_eq!(got["to"].as_array().unwrap().len(), 3_000);
+        assert_eq!(got["subject"], "many receivers");
+    }
+
+    #[tokio::test]
+    async fn listed_folder_names_work_in_every_other_tool() {
+        let mut state = MockBridgeState::sample();
+        for name in ["Sale*2026", "100%", "Notes "] {
+            state.mailboxes.insert(name.to_string(), vec![]);
+        }
+        state.mailboxes.insert(
+            "Sale*2026".to_string(),
+            vec![MockMessage {
+                uid: 11,
+                raw: b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: sale\r\nDate: Tue, 22 Dec 2026 10:00:00 +0000\r\n\r\nHi.\r\n".to_vec(),
+                structure: PLAIN.to_string(),
+                text: ("1".to_string(), b"Hi.".to_vec()),
+                ..Default::default()
+            }],
+        );
+        let state = Arc::new(Mutex::new(state));
+        let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
+        let client =
+            Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+
+        let listed = reg
+            .get("proton_list_mailboxes")
+            .unwrap()
+            .call(json!({}))
+            .await
+            .unwrap();
+        let names: Vec<&str> = listed["mailboxes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["name"].as_str())
+            .collect();
+        for name in ["Sale*2026", "100%", "Notes "] {
+            assert!(names.contains(&name), "{names:?}");
+            let list = reg
+                .get("proton_list_messages")
+                .unwrap()
+                .call(json!({ "mailbox": name, "limit": 10 }))
+                .await
+                .unwrap();
+            assert_eq!(list["mailbox"], name);
+            let search = reg
+                .get("proton_search_messages")
+                .unwrap()
+                .call(json!({ "mailbox": name, "unseen_only": true }))
+                .await
+                .unwrap();
+            assert_eq!(search["mailbox"], name);
+        }
+
+        let got = reg
+            .get("proton_get_message")
+            .unwrap()
+            .call(json!({ "mailbox": "Sale*2026", "uid": 11 }))
+            .await
+            .unwrap();
+        assert_eq!(got["mailbox"], "Sale*2026");
+        assert_eq!(got["subject"], "sale");
+
+        let moved = reg
+            .get("proton_move_message")
+            .unwrap()
+            .call(json!({
+                "source_mailbox": "Sale*2026",
+                "uid": 11,
+                "uid_validity": 1,
+                "destination_mailbox": "Notes "
+            }))
+            .await
+            .unwrap();
+        assert_eq!(moved["moved"], true);
+        assert_eq!(moved["destination_mailbox"], "Notes ");
+
+        let flags = reg
+            .get("proton_set_flags")
+            .unwrap()
+            .call(json!({
+                "mailbox": "Notes ",
+                "uid": 11,
+                "uid_validity": 1,
+                "seen": true
+            }))
+            .await
+            .unwrap();
+        assert_eq!(flags["mailbox"], "Notes ");
+    }
+
+    #[tokio::test]
+    async fn html_entities_are_decoded_in_the_message_text() {
+        let mail = read_mail(
+            OUTER,
+            HTML,
+            (
+                "1",
+                "<p>Gr&uuml;&szlig;e, 12&euro; &amp; more</p>".as_bytes(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mail["body_text"], "Grüße, 12€ & more");
+        assert_eq!(mail["body_source"], "text/html_stripped");
     }
 }
