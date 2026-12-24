@@ -14,18 +14,16 @@ use urlencoding::encode;
 
 use super::site_ref_param;
 use crate::client::UniFiClient;
-use crate::firewall;
+use crate::{firewall, switch_port};
 
-/// Each firewall write reads, compares and replaces a whole policy, so they run one after the other.
-static FIREWALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// A change of one port replaces the settings of all ports of the switch.
-static SWITCH_PORTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// These writes read, compare and replace a whole policy, or the settings of all ports of a switch.
+/// So they run one after the other.
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Before the server cuts a request off with an empty answer, after 30 seconds by default.
 const ANSWER_WITHIN: Duration = Duration::from_secs(27);
 
-/// Runs a firewall write to its end, with its audit line, also if the request behind it is cut off.
+/// Runs such a write to its end, with its audit line, also if the request behind it is cut off.
 /// The request itself waits for the turn, so a write whose caller is gone never starts.
 async fn to_the_end<F>(write: F) -> Result<Value, McpError>
 where
@@ -36,9 +34,9 @@ where
         message: message.to_string(),
     };
     let end = Instant::now() + ANSWER_WITHIN;
-    let Ok(turn) = timeout_at(end, FIREWALL.lock()).await else {
+    let Ok(turn) = timeout_at(end, TURN.lock()).await else {
         return Err(late(
-            "other firewall writes are still running. Nothing was sent, repeat the call later.",
+            "other writes are still running. Nothing was sent, repeat the call later.",
         ));
     };
     let work = tokio::spawn(async move {
@@ -46,14 +44,14 @@ where
         write.await
     });
     match timeout_at(end, work).await {
-        Ok(done) => done.map_err(|e| McpError::Internal(format!("firewall write stopped: {e}")))?,
-        Err(_) => Err(late("the gateway is slow. The write goes on, its result will be in the audit log. Look at the policy before you repeat the call.")),
+        Ok(done) => done.map_err(|e| McpError::Internal(format!("the write stopped: {e}")))?,
+        Err(_) => Err(late("the gateway is slow. The write goes on, its result will be in the audit log. Look at what is there before you repeat the call.")),
     }
 }
 
-/// Lets a running firewall write end, with its audit line, before the server stops.
+/// Lets a running write end, with its audit line, before the server stops.
 pub async fn finish_writes() {
-    let _ = timeout(Duration::from_secs(8), FIREWALL.lock()).await;
+    let _ = timeout(Duration::from_secs(8), TURN.lock()).await;
 }
 
 pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
@@ -157,18 +155,18 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
         reg,
         client,
         "update_switch_port",
-        "Update a switch port's native VLAN, port profile, name, tagged VLAN mode, or PoE. A VLAN id must match a network. Unknown ports are refused. Missing uplink data is refused. The port is read back after the change (audited, uplink-protected).",
+        "Change one port of a switch: name, PoE, open or closed, and its VLANs or its port profile. list_switch_ports shows the port. The switch's own uplink needs confirm_uplink=true. What hangs on another port, for example a second switch, is not checked. Refused: a port that is not there or does not say whether it is the uplink, a member of an aggregate, and VLAN settings next to a port profile. The gateway replaces the settings of all ports, so a change that somebody else makes at the same moment is lost.",
         json!({
             "type": "object",
             "properties": {
                 "device_name_or_mac": { "type": "string" },
                 "port_idx": { "type": "integer", "minimum": 1, "maximum": 64 },
-                "native_network_id": { "type": "string" },
-                "native_vlan_id": { "type": "integer", "minimum": 1, "maximum": 4094 },
-                "port_profile_id": { "type": "string" },
+                "native_network_id": { "type": "string", "description": "id from list_networks or _id from list_port_profiles" },
+                "native_vlan_id": { "type": "integer", "minimum": 1, "maximum": 4094, "description": "VLAN of a LAN, 1 is the LAN without a VLAN. forward and tagged_vlan_mgmt stay as they are: for an access port send native and block_all with it." },
+                "port_profile_id": { "type": "string", "description": "_id from list_port_profiles" },
                 "port_name": { "type": "string" },
-                "tagged_vlan_mgmt": { "type": "string", "enum": ["allow_all", "block_all", "custom"] },
-                "forward": { "type": "string", "enum": ["native", "all", "customize", "disabled"] },
+                "tagged_vlan_mgmt": { "type": "string", "enum": ["auto", "block_all"], "description": "auto lets every tagged VLAN pass. The web page of the gateway stores auto with forward=all, and block_all with native and disabled." },
+                "forward": { "type": "string", "enum": ["all", "native", "disabled"], "description": "disabled closes the port, PoE stays as it is. A port that was closed in the web page of the gateway has no native network and PoE off: name both when you open it." },
                 "poe_mode": { "type": "string", "enum": ["auto", "off", "pasv24", "passthrough"] },
                 "confirm_uplink": { "type": "boolean", "default": false },
                 "site_ref": { "type": "string" },
@@ -176,12 +174,11 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             },
             "required": ["device_name_or_mac", "port_idx"]
         }),
-        ToolAnnotations::write_idempotent(),
+        ToolAnnotations::destructive(),
         |c, args| {
             Box::pin(async move {
                 c.require_local("update_switch_port")?;
-                let _turn = SWITCH_PORTS.lock().await;
-                crate::switch_port::update(c, args).await
+                to_the_end(switch_port::update(c, args)).await
             })
         },
     );

@@ -3,13 +3,17 @@ mod write;
 
 use std::sync::Arc;
 
+pub(crate) use read::PORT_OVERRIDE_FIELDS;
 pub use write::finish_writes;
 
 use mcp_core::args::{opt_i64, opt_str};
 use mcp_core::error::McpError;
+use mcp_core::project::take_list;
 use mcp_core::protocol::ToolRegistry;
-use mcp_core::validate::validate_id;
+use mcp_core::validate::{validate_id, validate_no_control_chars};
+use reqwest::Method;
 use serde_json::{json, Value};
+use urlencoding::encode;
 
 use crate::client::UniFiClient;
 
@@ -72,22 +76,44 @@ pub(crate) fn validate_ip_version(val: &str) -> Result<&'static str, McpError> {
     }
 }
 
-pub(super) fn find_device<'a>(devices: &'a [Value], query: &str) -> Option<&'a Value> {
-    let q_lower = query.trim().to_ascii_lowercase();
-    let q_mac = q_lower.replace('-', ":");
-    devices.iter().find(|d| {
-        let name = d
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let mac = d
-            .get("mac")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        name == q_lower || mac == q_mac
-    })
+/// A list of the older API, for example `rest/networkconf`.
+pub(crate) async fn older_list(
+    client: &UniFiClient,
+    site: &str,
+    path: &str,
+    what: &str,
+) -> Result<Vec<Value>, McpError> {
+    let path = format!("/proxy/network/api/s/{}/{path}", encode(site));
+    let answer = client.local_request(Method::GET, &path, None, None).await?;
+    take_list(answer, "/data", what)
+}
+
+/// The one device with this name, MAC address or `_id`. Of two with the same name none is taken.
+pub(crate) async fn read_device(
+    client: &UniFiClient,
+    site: &str,
+    wanted: &str,
+) -> Result<Value, McpError> {
+    let wanted = validate_no_control_chars(wanted, "device_name_or_mac", 128)?;
+    let mac = wanted.replace('-', ":");
+    let mut devices = older_list(client, site, "stat/device", "devices").await?;
+    devices.retain(|device| {
+        let is = |field: &str, text: &str| {
+            let value = device[field].as_str().unwrap_or("");
+            !value.is_empty() && value.eq_ignore_ascii_case(text)
+        };
+        is("name", &wanted) || is("mac", &mac) || is("_id", &wanted)
+    });
+    if devices.len() > 1 {
+        let macs: Vec<&str> = devices.iter().filter_map(|d| d["mac"].as_str()).collect();
+        return Err(McpError::Validation(format!(
+            "{} devices have the name {wanted}, use the MAC address of one: {}",
+            devices.len(),
+            macs.join(", ")
+        )));
+    }
+    let device = devices.pop();
+    device.ok_or_else(|| McpError::NotFound(format!("Switch not found: {wanted}")))
 }
 
 pub(super) fn paged_site_schema() -> Value {

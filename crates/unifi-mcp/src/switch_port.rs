@@ -1,421 +1,258 @@
-//! Switch port settings. The port that is read back decides, not the answer to the write.
+//! Settings of a switch port.
+//!
+//! A write replaces the settings of all ports of the switch. So all of them are read back and
+//! compared, and what is stored decides, not the answer to the write.
 
 use std::sync::Arc;
 
-use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
+use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_i64, req_str};
 use mcp_core::error::McpError;
 use mcp_core::project::{project, take_list};
-use mcp_core::validate::{validate_id, validate_no_control_chars};
+use mcp_core::validate::validate_no_control_chars;
 use reqwest::Method;
 use serde_json::{json, Value};
 use urlencoding::encode;
 
 use crate::client::UniFiClient;
-use crate::tools::{find_device, site_ref_param};
-
-/// Fields of a stored port override that the answer may show.
-const STORED_FIELDS: &[&str] = &[
-    "port_idx",
-    "name",
-    "portconf_id",
-    "poe_mode",
-    "forward",
-    "native_networkconf_id",
-    "tagged_networkconf_ids",
-    "tagged_vlan_mgmt",
-    "excluded_networkconf_ids",
-    "op_mode",
-    "mirror_port_idx",
-    "isolation",
-    "autoneg",
-    "speed",
-    "full_duplex",
-    "port_security_enabled",
-    "port_security_mac_address",
-];
-
-/// Networks that are not a LAN VLAN.
-const NOT_A_LAN: &[&str] = &["wan", "vpn-client", "vpn-server", "site-vpn"];
+use crate::firewall::{answer_of, known, no_effect, reason, upstream, without_effect};
+use crate::tools::{older_list, read_device, site_ref_param, PORT_OVERRIDE_FIELDS};
 
 pub async fn update(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpError> {
-    let target_dev = validate_no_control_chars(
-        req_str(&args, "device_name_or_mac")?,
-        "device_name_or_mac",
-        128,
-    )?;
-    let port_idx = opt_i64(&args, "port_idx")?
-        .ok_or_else(|| McpError::Validation("port_idx is required".to_string()))?;
-    if !(1..=64).contains(&port_idx) {
-        return Err(McpError::Validation("port_idx must be 1..=64".to_string()));
-    }
-    let confirm_uplink = opt_bool_or(&args, "confirm_uplink", false)?;
-    let reason = validate_no_control_chars(opt_str(&args, "reason")?.unwrap_or(""), "reason", 256)?;
-    let sref = site_ref_param(&client, &args)?;
-    let s = encode(&sref);
-
-    let devices = read_devices(&client, &s).await?;
-    let Some(dev) = find_device(&devices, &target_dev) else {
-        return Err(McpError::NotFound(format!(
-            "Switch not found: {target_dev}"
-        )));
+    let number = req_i64(&args, "port_idx")?;
+    let confirmed = opt_bool_or(&args, "confirm_uplink", false)?;
+    let reason = reason(&args)?;
+    let site = site_ref_param(&client, &args)?;
+    let look = async {
+        let asked = asked_settings(&client, &site, &args).await?;
+        // The switch comes last: what somebody else changes after this read is lost with the write.
+        let device = read_device(&client, &site, req_str(&args, "device_name_or_mac")?).await?;
+        let before = port_settings(&device)?;
+        Ok((asked, device, before))
     };
-    let dev_id = dev
-        .get("_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| McpError::Internal("Switch record missing _id".to_string()))?
-        .to_string();
+    let (asked, device, before) = look.await.map_err(McpError::before_write)?;
 
-    let port = port_on_switch(dev, port_idx)?;
-    let uplink = uplink_status(port)?;
-    let target_label = format!("{target_dev}:port{port_idx}");
-    if uplink && !confirm_uplink {
+    let mut wanted = before.clone();
+    let place = before.iter().position(|port| port["port_idx"] == number);
+    let place = place.unwrap_or_else(|| {
+        wanted.push(json!({ "port_idx": number }));
+        before.len()
+    });
+    let unchanged = wanted[place].clone();
+    for (field, value) in asked.as_object().into_iter().flatten() {
+        wanted[place][field] = value.clone();
+    }
+    let new = &wanted[place];
+
+    let target = format!("{}:port{number}", device["name"].as_str().unwrap_or("?"));
+    if let Some(no) = refusal(&device, new, confirmed) {
+        let no = McpError::Forbidden(no);
         client.audit().log(
             "update_switch_port",
-            &target_label,
+            &target,
             "update_port",
             "blocked",
-            &json!({ "reason": "uplink port requires confirm_uplink=true" }),
+            &json!({ "site_ref": site, "mac": device["mac"], "error": no.to_string() }),
         );
-        return Err(McpError::Forbidden(
-            "Refused to modify uplink port without confirm_uplink=true".to_string(),
-        ));
+        return Err(no);
     }
-
-    // The call below replaces the settings of all ports, so it needs those that are there.
-    let overrides = dev["port_overrides"].clone();
-    let mut overrides =
-        take_list(overrides, "", "port settings").map_err(McpError::before_write)?;
-
-    let old_entry = overrides
-        .iter()
-        .position(|o| o.get("port_idx").and_then(|i| i.as_i64()) == Some(port_idx))
-        .map(|idx| overrides.remove(idx));
-    let mut entry = old_entry
-        .clone()
-        .unwrap_or_else(|| json!({ "port_idx": port_idx }));
-
-    let mut changed = false;
-    if let Some(network_id) = native_network(&client, &s, &args).await? {
-        entry["native_networkconf_id"] = json!(network_id);
-        changed = true;
-    }
-    if let Some(prof_id) = opt_str(&args, "port_profile_id")? {
-        entry["portconf_id"] = json!(validate_id(prof_id, "port_profile_id")?);
-        changed = true;
-    }
-    if let Some(pname) = opt_str(&args, "port_name")? {
-        entry["name"] = json!(validate_no_control_chars(pname, "port_name", 128)?);
-        changed = true;
-    }
-    if let Some(tvm) = opt_str(&args, "tagged_vlan_mgmt")? {
-        if !matches!(tvm, "allow_all" | "block_all" | "custom") {
-            return Err(McpError::Validation("Invalid tagged_vlan_mgmt".to_string()));
-        }
-        entry["tagged_vlan_mgmt"] = json!(tvm);
-        changed = true;
-    }
-    if let Some(fwd) = opt_str(&args, "forward")? {
-        if !matches!(fwd, "native" | "all" | "customize" | "disabled") {
-            return Err(McpError::Validation("Invalid forward mode".to_string()));
-        }
-        entry["forward"] = json!(fwd);
-        changed = true;
-    }
-    if let Some(poe) = opt_str(&args, "poe_mode")? {
-        if !matches!(poe, "auto" | "off" | "pasv24" | "passthrough") {
-            return Err(McpError::Validation("Invalid poe_mode".to_string()));
-        }
-        entry["poe_mode"] = json!(poe);
-        changed = true;
-    }
-    if !changed {
-        return Err(McpError::Validation(
-            "nothing to change: name a native VLAN, a network, a profile, a port name, a tagged VLAN mode, a forward mode or a PoE mode"
-                .to_string(),
-        ));
-    }
-
-    let wanted = entry.clone();
-    let change = json!({
-        "old": old_entry,
-        "new": entry,
-        "confirm_uplink": confirm_uplink,
-        "reason": reason,
-    });
-    overrides.push(entry);
-
-    let ticket = client
-        .audit()
-        .intent("update_switch_port", &target_label, "update_port", change)
-        .await?;
-    let put_path = format!("/proxy/network/api/s/{s}/rest/device/{}", encode(&dev_id));
-    let write = client
-        .local_request(
-            Method::PUT,
-            &put_path,
-            None,
-            Some(&json!({ "port_overrides": overrides })),
-        )
-        .await;
-    let stored = read_stored_port(&client, &s, &dev_id, port_idx).await;
-    let res = match (write, stored) {
-        (_, Err(e)) => Err(McpError::Upstream {
-            status: 504,
-            message: format!(
-                "not certain whether port {port_idx} was changed, it could not be read back ({e}). Read it with list_switch_ports before you repeat the call."
-            ),
-        }),
-        (Ok(_), Ok(port)) => compare_stored(&target_dev, &wanted, port.as_ref(), port_idx),
-        (Err(_), Ok(Some(port))) if differences(&wanted, &port).is_empty() => {
-            Ok(shown(&target_dev, port_idx, &port))
-        }
-        (Err(e), Ok(_)) => Err(e),
-    };
-    ticket.done(&res, Value::Null).await;
-    res
-}
-
-async fn read_devices(client: &UniFiClient, site: &str) -> Result<Vec<Value>, McpError> {
-    let devices_res = client
-        .local_request(
-            Method::GET,
-            &format!("/proxy/network/api/s/{site}/stat/device"),
-            None,
-            None,
-        )
-        .await?;
-    take_list(devices_res, "/data", "devices")
-}
-
-fn port_on_switch(dev: &Value, port_idx: i64) -> Result<&Value, McpError> {
-    let Some(table) = dev.get("port_table").and_then(Value::as_array) else {
-        return Err(McpError::Forbidden(
-            "Refused to change a port: the switch did not report its ports".to_string(),
-        ));
-    };
-    table
-        .iter()
-        .find(|p| p.get("port_idx").and_then(Value::as_i64) == Some(port_idx))
-        .ok_or_else(|| McpError::NotFound(format!("Port {port_idx} is not on this switch")))
-}
-
-/// Missing uplink data means the port is not known to be safe to change.
-fn uplink_status(port: &Value) -> Result<bool, McpError> {
-    let is_uplink = port.get("is_uplink").and_then(Value::as_bool);
-    let stp_uplink = port.get("stp_uplink").and_then(Value::as_bool);
-    match (is_uplink, stp_uplink) {
-        (Some(true), _) | (_, Some(true)) => Ok(true),
-        (Some(false), _) => Ok(false),
-        _ => Err(McpError::Forbidden(
-            "Refused to change a port: the uplink status is not known".to_string(),
-        )),
-    }
-}
-
-async fn native_network(
-    client: &UniFiClient,
-    site: &str,
-    args: &Value,
-) -> Result<Option<String>, McpError> {
-    let vlan_id = opt_i64(args, "native_vlan_id")?;
-    let network_id = opt_str(args, "native_network_id")?;
-    if vlan_id.is_none() && network_id.is_none() {
-        return Ok(None);
-    }
-    if let Some(vlan_id) = vlan_id {
-        if !(1..=4094).contains(&vlan_id) {
-            return Err(McpError::Validation(
-                "native_vlan_id must be 1..=4094".to_string(),
-            ));
-        }
-    }
-    let networks = read_networks(client, site).await?;
-    if let Some(vlan_id) = vlan_id {
-        let found = network_for_vlan(&networks, vlan_id)?;
-        if let Some(network_id) = network_id {
-            let network_id = validate_id(network_id, "native_network_id")?;
-            if found != network_id {
-                return Err(McpError::Validation(format!(
-                    "native_vlan_id {vlan_id} is network {found}, not {network_id}"
-                )));
-            }
-        }
-        return Ok(Some(found));
-    }
-    let Some(network_id) = network_id else {
-        return Ok(None);
-    };
-    let network_id = validate_id(network_id, "native_network_id")?;
-    if !networks
-        .iter()
-        .any(|n| network_key(n) == Some(network_id.as_str()))
-    {
-        return Err(McpError::NotFound(format!(
-            "No network with id {network_id}"
+    if *new == unchanged {
+        return Err(McpError::Validation(format!(
+            "nothing to change: port {number} is already as asked, or the call names no setting"
         )));
     }
-    Ok(Some(network_id))
+    let change = json!({
+        "site_ref": site,
+        "mac": device["mac"],
+        "old": before.get(place),
+        "new": new,
+        "confirm_uplink": confirmed,
+        "reason": reason,
+    });
+    let id = req_str(&device, "_id")?;
+    let ticket = client
+        .audit()
+        .intent("update_switch_port", &target, "update_port", change)
+        .await?;
+    let res = replace(&client, &site, id, &before, &wanted).await;
+    ticket.done(&res, Value::Null).await;
+    let mut stored = res?.into_iter();
+    let port = stored.find(|port| port["port_idx"] == number);
+    Ok(json!({
+        "device": device["name"],
+        "mac": device["mac"],
+        "port": project(port.unwrap_or_default(), PORT_OVERRIDE_FIELDS),
+    }))
 }
 
-async fn read_networks(client: &UniFiClient, site: &str) -> Result<Vec<Value>, McpError> {
-    let answer = client
-        .local_request(
-            Method::GET,
-            &format!("/proxy/network/api/s/{site}/rest/networkconf"),
-            None,
-            None,
-        )
-        .await
-        .map_err(McpError::before_write)?;
-    take_list(answer, "/data", "networks").map_err(McpError::before_write)
+/// The settings that the call names, with the names of the gateway.
+async fn asked_settings(client: &UniFiClient, site: &str, args: &Value) -> Result<Value, McpError> {
+    let mut asked = json!({});
+    let vlan = opt_i64(args, "native_vlan_id")?;
+    let id = opt_str(args, "native_network_id")?;
+    if vlan.is_some() || id.is_some() {
+        let mut lans = older_list(client, site, "rest/networkconf", "networks").await?;
+        lans.retain(|network| {
+            // The others are internet lines and VPNs.
+            ["corporate", "guest", "vlan-only"].contains(&network["purpose"].as_str().unwrap_or(""))
+                && vlan.is_none_or(|vlan| vlan_of(network) == Some(vlan))
+                // `list_networks` shows the id that stands here as `external_id`.
+                && id.is_none_or(|id| network["_id"] == id || network["external_id"] == id)
+        });
+        let [lan] = &lans[..] else {
+            let named = json!({ "native_vlan_id": vlan, "native_network_id": id });
+            return Err(McpError::NotFound(format!(
+                "{} LANs fit {named}, it has to be exactly one. list_port_profiles shows them",
+                lans.len()
+            )));
+        };
+        asked["native_networkconf_id"] = lan["_id"].clone();
+    }
+    if let Some(id) = opt_str(args, "port_profile_id")? {
+        let profiles = older_list(client, site, "rest/portconf", "port profiles").await?;
+        if !profiles.iter().any(|profile| profile["_id"] == id) {
+            return Err(McpError::NotFound(format!(
+                "no port profile has the id {id}. list_port_profiles shows them"
+            )));
+        }
+        asked["portconf_id"] = json!(id);
+    }
+    if let Some(name) = opt_str(args, "port_name")? {
+        asked["name"] = json!(validate_no_control_chars(name, "port_name", 128)?);
+    }
+    for field in ["forward", "poe_mode", "tagged_vlan_mgmt"] {
+        if let Some(mode) = opt_str(args, field)? {
+            asked[field] = json!(mode);
+        }
+    }
+    Ok(asked)
 }
 
-fn network_for_vlan(networks: &[Value], vlan_id: i64) -> Result<String, McpError> {
-    let matches: Vec<&Value> = networks
-        .iter()
-        .filter(|n| vlan_of(n) == Some(vlan_id))
-        .collect();
-    match matches.as_slice() {
-        [network] => network_key(network)
-            .map(str::to_string)
-            .ok_or_else(|| McpError::NotFound(format!("No network for VLAN {vlan_id}"))),
-        [] => Err(McpError::NotFound(format!("No network for VLAN {vlan_id}"))),
-        _ => Err(McpError::Validation(format!(
-            "VLAN {vlan_id} matches more than one network"
-        ))),
+/// A LAN without a VLAN of its own counts as VLAN 1, as in the answer of `list_networks`.
+fn vlan_of(lan: &Value) -> Option<i64> {
+    match lan["vlan_enabled"].as_bool()? {
+        true => lan["vlan"]
+            .as_i64()
+            .or_else(|| lan["vlan"].as_str()?.parse().ok()),
+        false => Some(1),
     }
 }
 
-fn vlan_of(network: &Value) -> Option<i64> {
-    let purpose = network.get("purpose").and_then(Value::as_str).unwrap_or("");
-    if NOT_A_LAN.contains(&purpose) {
-        return None;
-    }
-    if let Some(vlan) = parse_vlan(network.get("vlan")) {
-        return Some(vlan);
-    }
-    if network.get("vlan_enabled") == Some(&json!(false)) {
-        return Some(1);
-    }
-    None
-}
-
-fn parse_vlan(value: Option<&Value>) -> Option<i64> {
-    match value {
-        Some(Value::Number(n)) => n.as_i64(),
-        Some(Value::String(s)) => s.parse().ok(),
-        _ => None,
-    }
-}
-
-fn network_key(network: &Value) -> Option<&str> {
-    network.get("_id").and_then(Value::as_str)
-}
-
-async fn read_stored_port(
-    client: &UniFiClient,
-    site: &str,
-    dev_id: &str,
-    port_idx: i64,
-) -> Result<Option<Value>, McpError> {
-    let devices = read_devices(client, site).await?;
-    let Some(dev) = devices
-        .iter()
-        .find(|d| d.get("_id").and_then(Value::as_str) == Some(dev_id))
-    else {
-        return Err(McpError::NotFound(
-            "Switch not found after the change".to_string(),
+/// Why the port must not get these settings. What is not known counts as a no.
+fn refusal(device: &Value, new: &Value, confirmed: bool) -> Option<String> {
+    let number = &new["port_idx"];
+    let ports = device["port_table"].as_array().into_iter().flatten();
+    let ports: Vec<&Value> = ports.filter(|port| port["port_idx"] == *number).collect();
+    let [port] = ports[..] else {
+        let count = ports.len();
+        return Some(format!(
+            "the switch shows {count} ports with the number {number}"
         ));
     };
-    let overrides = take_list(dev["port_overrides"].clone(), "", "port settings")?;
-    Ok(overrides
-        .into_iter()
-        .find(|o| o.get("port_idx").and_then(Value::as_i64) == Some(port_idx)))
-}
-
-fn compare_stored(
-    device: &str,
-    wanted: &Value,
-    stored: Option<&Value>,
-    port_idx: i64,
-) -> Result<Value, McpError> {
-    let Some(stored) = stored else {
-        return Err(McpError::Upstream {
-            status: 200,
-            message: format!(
-                "port {port_idx} is stored, but differs from the request: the port has no stored settings. Read it with list_switch_ports, do not repeat the call."
-            ),
-        });
-    };
-    let differs = differences(wanted, stored);
-    if differs.is_empty() {
-        return Ok(shown(device, port_idx, stored));
+    // Only the lead of an aggregate says that it is the uplink.
+    if let Some(lead) = port["aggregated_by"].as_i64() {
+        return Some(format!(
+            "port {number} belongs to the aggregate of port {lead}, change port {lead} instead"
+        ));
     }
-    Err(McpError::Upstream {
-        status: 200,
-        message: format!(
-            "port {port_idx} is stored, but differs from the request: {}. Read it with list_switch_ports, do not repeat the call.",
-            differs.join("; ")
-        ),
+    if port["aggregated_by"] != false || !port["is_uplink"].is_boolean() {
+        return Some(format!(
+            "the switch does not say whether port {number} is its uplink"
+        ));
+    }
+    if (port["is_uplink"] == true || port["stp_uplink"] == true) && !confirmed {
+        return Some(format!(
+            "port {number} is the uplink of this switch, that needs confirm_uplink=true"
+        ));
+    }
+    // The web page of the gateway stores one or the other, never both.
+    let own = ["forward", "native_networkconf_id", "tagged_vlan_mgmt"];
+    let has_own = own.iter().any(|field| !new[*field].is_null());
+    (has_own && !new["portconf_id"].is_null()).then(|| {
+        format!("port {number} would have a port profile and VLAN settings of its own, and it is not known which of them counts. Use the web page of the gateway")
     })
 }
 
-fn shown(device: &str, port_idx: i64, stored: &Value) -> Value {
-    json!({
-        "device": device,
-        "port_idx": port_idx,
-        "port": project(stored.clone(), STORED_FIELDS),
-    })
+fn port_settings(device: &Value) -> Result<Vec<Value>, McpError> {
+    let settings = device["port_overrides"].clone();
+    take_list(settings, "", "port settings for this device")
 }
 
-/// Fields that were asked for and are not the same on the stored port.
-fn differences(wanted: &Value, stored: &Value) -> Vec<String> {
-    let Some(wanted) = wanted.as_object() else {
-        return vec!["wanted settings are not an object".to_string()];
+/// Writes the settings of all ports and returns what is stored then.
+async fn replace(
+    client: &UniFiClient,
+    site: &str,
+    id: &str,
+    before: &[Value],
+    wanted: &[Value],
+) -> Result<Vec<Value>, McpError> {
+    let path = format!(
+        "/proxy/network/api/s/{}/rest/device/{}",
+        encode(site),
+        encode(id)
+    );
+    let body = json!({ "port_overrides": wanted });
+    let write = client.local_request(Method::PUT, &path, None, Some(&body));
+    let write = match write.await {
+        // Refused, or not sent at all.
+        Err(no) if no.is_final() => return Err(no),
+        write => write,
     };
-    wanted
-        .iter()
-        .filter(|(key, value)| stored.get(key.as_str()) != Some(*value))
-        .map(|(key, value)| {
-            let stored_value = stored
-                .get(key)
-                .map_or("nothing".to_string(), Value::to_string);
-            format!("{key}: sent {value}, stored {stored_value}")
-        })
-        .collect()
+    let device = read_device(client, site, id).await;
+    let stored = device.and_then(|device| port_settings(&device));
+    let stored = stored.map_err(|e| {
+        upstream(format!(
+            "not certain whether the port was changed ({}), it could not be read back ({e}). Read it with list_switch_ports before you repeat the call.",
+            answer_of(&write)
+        ))
+    })?;
+    let differs = differences(wanted, &stored);
+    if differs.is_empty() {
+        return Ok(stored);
+    }
+    if stored == before {
+        let so_far = format!("the port was not changed so far: {}", no_effect(&write));
+        return Err(without_effect(&write, so_far));
+    }
+    Err(known(format!(
+        "the settings are stored, but differ from the request: {}. Read them with list_switch_ports, do not repeat the call.",
+        differs.join("; ")
+    )))
+}
+
+/// What was sent and is not there, on every port. Fields that the gateway adds do not count, and an
+/// empty value is the same as none. Each value stands behind its name, so the core can hide a secret.
+fn differences(sent: &[Value], stored: &[Value]) -> Vec<String> {
+    let is_empty = |value: &Value| value.is_null() || value == "" || *value == json!([]);
+    let mut differs = Vec::new();
+    for port in sent {
+        let number = &port["port_idx"];
+        let Some(same_port) = stored.iter().find(|other| other["port_idx"] == *number) else {
+            differs.push(format!("port {number}: no settings are stored"));
+            continue;
+        };
+        for (field, value) in port.as_object().into_iter().flatten() {
+            let now = &same_port[field];
+            if value != now && !(is_empty(value) && is_empty(now)) {
+                differs.push(format!(
+                    "port {number}: sent {field}={value}, stored {field}={now}"
+                ));
+            }
+        }
+    }
+    differs
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mcp_core::project::hide_secrets_in_text;
 
+    /// No setting of a port is a secret today. The core finds one by the name in front of its value.
     #[test]
-    fn a_vlan_id_finds_the_network_or_is_refused() {
-        let networks = vec![
-            json!({ "_id": "net-lan", "purpose": "corporate", "vlan_enabled": false }),
-            json!({ "_id": "net-10", "purpose": "corporate", "vlan": 10, "vlan_enabled": true }),
-            json!({ "_id": "net-20", "purpose": "corporate", "vlan": "20", "vlan_enabled": true }),
-            json!({ "_id": "net-wan", "purpose": "wan", "vlan": 10 }),
-        ];
-        assert_eq!(network_for_vlan(&networks, 1).unwrap(), "net-lan");
-        assert_eq!(network_for_vlan(&networks, 10).unwrap(), "net-10");
-        assert_eq!(network_for_vlan(&networks, 20).unwrap(), "net-20");
-        assert!(network_for_vlan(&networks, 30).is_err());
-    }
-
-    #[test]
-    fn missing_uplink_data_is_not_treated_as_safe() {
-        assert!(uplink_status(&json!({ "port_idx": 2 })).is_err());
-        assert!(!uplink_status(&json!({ "port_idx": 2, "is_uplink": false })).unwrap());
-        assert!(uplink_status(&json!({ "port_idx": 1, "is_uplink": true })).unwrap());
-        assert!(uplink_status(&json!({ "port_idx": 1, "stp_uplink": true })).unwrap());
-    }
-
-    #[test]
-    fn a_stored_port_that_differs_is_reported() {
-        let wanted = json!({ "port_idx": 2, "native_networkconf_id": "net-10" });
-        let stored = json!({ "port_idx": 2, "native_networkconf_id": "net-old" });
-        assert_eq!(differences(&wanted, &stored).len(), 1);
-        assert!(differences(&wanted, &wanted).is_empty());
+    fn a_difference_shows_no_secret() {
+        let sent = [json!({ "port_idx": 2, "x_password": "example-hidden" })];
+        let text = differences(&sent, &[json!({ "port_idx": 2 })]).join("; ");
+        assert!(text.contains("example-hidden"));
+        assert!(!hide_secrets_in_text(&text).contains("example-hidden"));
     }
 }

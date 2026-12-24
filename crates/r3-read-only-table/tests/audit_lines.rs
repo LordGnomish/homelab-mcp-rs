@@ -250,8 +250,8 @@ const STORED: &str = r#"{
     {"name": "before", "snaptime": 1700000000, "description": "example-hidden"}]},
 "/proxy/network/integration/v1/info": {"applicationVersion": "11.1.65"},
 "/proxy/network/api/s/default/stat/device": {"data": [{"_id": "dev-1", "name": "example-switch",
-    "port_table": [{"port_idx": 2, "is_uplink": false, "mac_table": [{"hostname": "example-hidden"}]},
-        {"port_idx": 3, "is_uplink": false}],
+    "port_table": [{"port_idx": 2, "is_uplink": false, "aggregated_by": false, "mac_table": [{"hostname": "example-hidden"}]},
+        {"port_idx": 3, "is_uplink": false, "aggregated_by": false}],
     "port_overrides": [{"port_idx": 1}, {"port_idx": 2, "native_networkconf_id": "net-old", "poe_mode": "auto"}]}]},
 "/proxy/network/api/s/default/rest/networkconf": {"data": [
     {"_id": "net-old", "name": "Lab", "purpose": "corporate", "vlan": 10, "vlan_enabled": true},
@@ -290,14 +290,9 @@ impl Row {
         self.server == "unifi-mcp" || adds_tags || tools.split(' ').any(|tool| tool == self.tool)
     }
 
-    /// A firewall write goes on when its caller is gone.
+    /// A write of a firewall policy or a switch port goes on when its caller is gone.
     fn runs_to_the_end(&self) -> bool {
-        self.tool.ends_with("_firewall_policy")
-    }
-
-    /// After the write the tool reads the object back, so a bad write answer can still be known.
-    fn looks_after_write(&self) -> bool {
-        self.runs_to_the_end() || self.tool == "update_switch_port"
+        self.tool.ends_with("_firewall_policy") || self.tool == "update_switch_port"
     }
 
     /// What the server takes as a good answer to a write, next to data: no body, or a plain text.
@@ -435,15 +430,9 @@ async fn answer(State(up): State<Upstream>, method: Method, uri: Uri, body: Byte
         Some(json!([{ "id": "example", "success": false, "error": error }]))
     } else if path == "/proxy/network/api/s/default/stat/device" && method == Method::GET {
         Some(up.device.lock().unwrap().clone())
-    } else if path.starts_with("/proxy/network/api/s/default/rest/device/") && method == Method::PUT
-    {
-        let mut device = up.device.lock().unwrap();
-        if let Some(overrides) = serde_json::from_slice::<Value>(&body)
-            .ok()
-            .and_then(|b| b.get("port_overrides").cloned())
-        {
-            device["data"][0]["port_overrides"] = overrides;
-        }
+    } else if path == "/proxy/network/api/s/default/rest/device/dev-1" {
+        let mut sent: Value = serde_json::from_slice(&body).unwrap();
+        up.device.lock().unwrap()["data"][0]["port_overrides"] = sent["port_overrides"].take();
         Some(json!({ "meta": { "rc": "ok" } }))
     } else if method == Method::GET {
         let stored: Value = serde_json::from_str(STORED).unwrap();
@@ -718,8 +707,8 @@ async fn nothing_is_sent_if_the_intent_line_cannot_be_stored() {
 #[tokio::test]
 async fn a_change_that_was_made_is_never_logged_as_an_error() {
     for row in table() {
-        // The firewall tools and the switch port tool look at what is there, the others cannot know.
-        let looks = row.looks_after_write();
+        // The same tools look at what is there, the others cannot know.
+        let looks = row.runs_to_the_end();
         let (empty, text) = row.accepts();
         for (mood, is_known) in [
             (Mood::Fails, looks),
@@ -819,11 +808,7 @@ async fn an_old_value_that_cannot_be_read_is_unknown() {
 /// replaces a whole list waits, and then the second call reads what the first one has written.
 #[tokio::test]
 async fn only_a_write_that_replaces_a_list_waits_for_the_one_before() {
-    let lists = [
-        "update_switch_port",
-        "add_custom_rule",
-        "assign_document_tags",
-    ];
+    let lists = ["add_custom_rule", "assign_document_tags"];
     for row in table().iter().filter(|row| !row.runs_to_the_end()) {
         let (tool, file) = (&row.tool, new_audit_file());
         let waits = lists.contains(&tool.as_str());
