@@ -39,8 +39,8 @@ mod tests {
     use mcp_core::audit::AuditLogger;
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::test_support::{
-        assert_answers, assert_broken_answers, assert_health, BrokenUpstream, MarkedUpstream,
-        R5_SECRET_MARKER as MARKER,
+        assert_answers, assert_broken_answers, assert_health, checked, serve, BrokenUpstream,
+        MarkedUpstream, R5_SECRET_MARKER as MARKER,
     };
     use serde_json::{json, Value};
     use tokio::sync::Mutex;
@@ -48,6 +48,8 @@ mod tests {
     use crate::SERVICE_NAME;
     use hetzner_mcp::client::{parse_protected_servers, HetznerClient};
     use hetzner_mcp::tools;
+
+    const OPENAPI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/openapi");
 
     #[derive(Default)]
     struct MockState {
@@ -158,13 +160,7 @@ mod tests {
                 },
             ))
             .with_state(Arc::clone(&state));
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        (format!("http://{addr}"), state)
+        (serve(checked(OPENAPI, app)).await, state)
     }
 
     fn test_audit_path(label: &str) -> PathBuf {
@@ -801,10 +797,13 @@ mod tests {
         let ip = |id: i64| {
             json!({
                 "id": id, "ip": "192.0.2.10", "dns_ptr": [{ "ip": "192.0.2.10", "dns_ptr": "a.example.com" }],
-                "description": "mail", "protection": { "delete": true }, "labels": labels
+                "protection": { "delete": true }, "labels": labels
             })
         };
-        let name = path.trim_start_matches('/').split('/').next().unwrap();
+        let name = match path {
+            "/servers/actions" => "actions",
+            _ => path.trim_start_matches('/').split('/').next().unwrap(),
+        };
         let entry = match name {
             "servers" => server.clone(),
             "firewalls" => firewall.clone(),
@@ -815,6 +814,7 @@ mod tests {
             "volumes" => json!({ "id": 3, "name": "data", "server": 101, "location": location }),
             "floating_ips" => {
                 let mut ip = ip(4);
+                ip["description"] = json!("mail");
                 ip["server"] = json!(101);
                 ip["home_location"] = location.clone();
                 ip
@@ -860,7 +860,11 @@ mod tests {
     #[tokio::test]
     async fn read_tools_show_their_fields_and_no_secret() {
         const WHOLE: &[&str] = &["rules", "applied_to", "labels"];
-        let upstream = MarkedUpstream::spawn(marked_answer, WHOLE).await;
+        let more = json!({
+            "name": "lab", "label_selector": "a=b", "ip": "192.0.2.10", "fingerprint": "aa:bb",
+            "sort": "id:asc"
+        });
+        let upstream = MarkedUpstream::spawn_checked(marked_answer, WHOLE, OPENAPI, more).await;
         let client = Arc::new(HetznerClient::new_for_test(
             upstream.base.clone(),
             "example-ro-token",
@@ -875,19 +879,25 @@ mod tests {
             &upstream,
             &[
                 ("list_servers", json!({}), Some("")),
+                ("list_servers", json!({ "status": "running" }), Some("")),
                 ("get_server", json!({ "server_id": 101 }), Some("")),
                 (
                     "get_server_metrics",
-                    json!({ "server_id": 101, "metric_type": "cpu" }),
+                    json!({
+                        "server_id": 101, "metric_type": "cpu",
+                        "start": "2026-12-24T00:00:00Z", "end": "2026-12-24T01:00:00Z"
+                    }),
                     Some(""),
                 ),
                 ("list_firewalls", json!({}), Some("")),
                 ("get_firewall", json!({ "firewall_id": 1 }), Some("")),
                 ("list_networks", json!({}), Some("")),
                 ("list_volumes", json!({}), Some("")),
+                ("list_volumes", json!({ "status": "available" }), Some("")),
                 ("list_floating_ips", json!({}), Some("")),
                 ("list_primary_ips", json!({}), Some("")),
                 ("list_images", json!({}), Some("")),
+                ("list_images", json!({ "status": "available" }), Some("")),
                 ("list_ssh_keys", json!({}), Some("")),
                 ("list_actions", json!({}), Some("")),
                 ("list_locations", json!({}), Some("")),

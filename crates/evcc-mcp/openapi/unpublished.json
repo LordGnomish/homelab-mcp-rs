@@ -1,0 +1,10 @@
+{
+ "GET /api/health": {"why": "evcc has this address up to 0.300. The health check asks there first."},
+ "GET /api/sessions": {"why": "Old versions, such as 0.200, pack an answer into `result`.", "answer": ["result"]},
+ "GET /api/state": {"why": "The same.", "answer": ["result"]},
+ "GET /api/tariff/{type}": {"why": "The same.", "answer": ["result"]},
+ "POST /api/vehicles/{name}/plan/repeating": {
+  "why": "evcc before 0.321 needs the time zone. Later versions ignore it and use the one of the site.",
+  "body": {"items": {"properties": {"tz": {"type": "string"}}}}
+ }
+}

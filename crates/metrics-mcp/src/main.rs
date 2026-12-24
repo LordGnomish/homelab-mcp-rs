@@ -32,15 +32,17 @@ mod tests {
     use axum::routing::get;
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
+    use mcp_core::server::HealthProbe;
     use mcp_core::test_support::{
-        assert_answers, assert_broken_answers, assert_health, BrokenUpstream, MarkedUpstream,
-        R5_SECRET_MARKER as MARKER, WEB_PAGE,
+        assert_answers, assert_broken_answers, assert_health, checked, serve, BrokenUpstream,
+        MarkedUpstream, R5_SECRET_MARKER as MARKER, WEB_PAGE,
     };
     use serde_json::{json, Value};
 
     use metrics_mcp::client::{parse_uptime_kuma_exposition, MetricsClient};
     use metrics_mcp::tools;
 
+    const OPENAPI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/openapi");
     const SAMPLE_KUMA_METRICS: &str = r#"# HELP monitor_status Monitor Status
 # TYPE monitor_status gauge
 monitor_status{monitor_name="unifi-mcp",monitor_type="json-query",monitor_url="http://127.0.0.1:8765/healthz"} 1
@@ -76,14 +78,12 @@ monitor_cert_is_valid{monitor_name="web-edge",monitor_type="http",monitor_url="h
                     Json(json!({ "status": "success", "data": ["node_cpu_seconds_total", "node_memory_MemFree_bytes", "up"] }))
                 }),
             )
+            .route(
+                "/api/v1/status/buildinfo",
+                get(|| async { Json(json!({ "status": "success", "data": { "version": "3.17.0" } })) }),
+            )
             .route("/metrics", get(|| async { SAMPLE_KUMA_METRICS }));
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        format!("http://{addr}")
+        serve(checked(OPENAPI, app)).await
     }
 
     #[test]
@@ -97,6 +97,8 @@ monitor_cert_is_valid{monitor_name="web-edge",monitor_type="http",monitor_url="h
     #[tokio::test]
     async fn registers_all_7_read_only_tools_and_validates_queries() {
         let base = spawn_mock_metrics().await;
+        let prometheus = MetricsClient::new_for_test(Some(base.clone()), None);
+        assert_eq!(prometheus.check().await, (true, true));
         let client = Arc::new(MetricsClient::new_for_test(
             Some(base.clone()),
             Some(format!("{base}/metrics")),
@@ -220,7 +222,8 @@ monitor_cert_is_valid{monitor_name="web-edge",monitor_type="http",monitor_url="h
     #[tokio::test]
     async fn read_tools_show_their_fields_and_no_secret() {
         const FREE: &[&str] = &["metric", "labels", "annotations"];
-        let upstream = MarkedUpstream::spawn(marked_answer, FREE).await;
+        let more = json!({ "time": "2026-12-24T00:00:00Z", "prefix": "node_" });
+        let upstream = MarkedUpstream::spawn_checked(marked_answer, FREE, OPENAPI, more).await;
         let client = Arc::new(MetricsClient::new_for_test(
             Some(upstream.base.clone()),
             Some(format!("{}/metrics", upstream.base)),

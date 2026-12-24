@@ -525,7 +525,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             "properties": {
                 "console_id": { "type": "string" },
                 "site_id": { "type": "string" },
-                "limit": { "type": "integer", "default": 100, "minimum": 1, "maximum": 500 },
+                "limit": { "type": "integer", "default": 100, "minimum": 1, "maximum": 200 },
                 "offset": { "type": "integer", "default": 0, "minimum": 0 },
                 "user_defined_only": { "type": "boolean", "default": false }
             }
@@ -749,7 +749,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 } else {
                     Some(params.as_slice())
                 };
-                let raw = c.cloud_get(&format!("/ea/isp-metrics/{mt}"), q).await?;
+                let raw = c.cloud_get(&format!("/isp-metrics/{mt}"), q).await?;
                 Ok(project_page(raw, ISP_FIELDS))
             })
         },

@@ -12,12 +12,13 @@ use serde_json::json;
 async fn an_immich_before_version_3_stops_the_start_and_is_not_healthy() {
     let old = |_: &str| json!({ "major": 2, "minor": 7, "patch": 5 });
     let new = |_: &str| json!({ "major": 5, "minor": 0, "patch": 0, "prerelease": null });
-    let old = MarkedUpstream::spawn(old, &[]).await.base;
-    let new = MarkedUpstream::spawn(new, &[]).await.base;
+    let openapi = concat!(env!("CARGO_MANIFEST_DIR"), "/openapi");
+    let old = MarkedUpstream::spawn_checked(old, &[], openapi, json!({})).await;
+    let new = MarkedUpstream::spawn_checked(new, &[], openapi, json!({})).await;
     let nobody = "http://127.0.0.1:1".to_string();
     for (base, starts, healthy, said) in [
-        (old, false, false, "Immich 2.7.5 is too old"),
-        (new, true, true, "starting MCP"),
+        (old.base, false, false, "Immich 2.7.5 is too old"),
+        (new.base, true, true, "starting MCP"),
         (nobody, true, false, "Immich cannot be reached"),
     ] {
         let env = [("IMMICH_BASE_URL", &*base), ("IMMICH_API_KEY", "example")];

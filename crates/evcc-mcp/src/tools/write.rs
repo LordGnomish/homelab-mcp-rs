@@ -533,7 +533,7 @@ impl ToolHandler for SetVehicleRepeatingPlansTool {
                                 },
                                 "tz": {
                                     "type": "string",
-                                    "description": "IANA timezone name (defaults to Europe/Berlin).",
+                                    "description": "IANA timezone name (defaults to Europe/Berlin). Only evcc before 0.321 uses it, later versions take the time zone of the site.",
                                     "default": "Europe/Berlin"
                                 },
                                 "soc": {

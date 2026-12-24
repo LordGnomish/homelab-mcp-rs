@@ -1,10 +1,15 @@
+use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::http::Uri;
+use axum::body::{to_bytes, Body};
+use axum::extract::Request;
+use axum::http::{StatusCode, Uri};
+use axum::middleware::{from_fn, Next};
 use axum::response::IntoResponse;
 use axum::routing::any;
 use axum::{Json, Router};
@@ -12,10 +17,36 @@ use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
-use crate::protocol::{JsonRpcRequest, ToolRegistry};
+use crate::openapi_check::{check_answer, check_request};
+use crate::protocol::{JsonRpcRequest, ToolDefinition, ToolRegistry};
 use crate::read_only::{legacy_env_name, ENV_NAME};
 use crate::server::HealthProbe;
 use crate::upstream::{send_json, CallKind, Good};
+
+/// Serves a fake upstream on a free port. Returns its address.
+pub async fn serve(app: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fake");
+    let base = format!("http://{}", listener.local_addr().expect("local_addr"));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    base
+}
+
+/// The fake `app`, but a request that does not fit the extracts at `openapi` gets HTTP 400.
+pub fn checked(openapi: &str, app: Router) -> Router {
+    let openapi = openapi.to_string();
+    app.layer(from_fn(move |request: Request, next: Next| {
+        let openapi = openapi.clone();
+        async move {
+            let (parts, body) = request.into_parts();
+            let body = to_bytes(body, usize::MAX).await.unwrap();
+            if let Err(why) = check_request(&openapi, &parts, &body) {
+                eprintln!("refused: {why}");
+                return (StatusCode::BAD_REQUEST, why).into_response();
+            }
+            next.run(Request::from_parts(parts, Body::from(body))).await
+        }
+    }))
+}
 
 /// Stands in a fake upstream wherever a value must not reach an answer.
 pub const R5_SECRET_MARKER: &str = "R5SECRETMARKER9f3a";
@@ -61,34 +92,56 @@ pub fn plant_markers(value: &mut Value, any_name: bool, free: &[&str]) {
 }
 
 /// A fake upstream that answers each path with `answer(path)` and the planted markers. A string
-/// goes out as plain text. It remembers what it sent.
+/// goes out as plain text. It remembers what it sent, with the path.
 pub struct MarkedUpstream {
     pub base: String,
-    sent: Arc<Mutex<Vec<Value>>>,
+    sent: Arc<Mutex<Vec<(String, Value)>>>,
+    /// The extracts, and a value for each argument whose schema does not name any.
+    checks: Option<(String, Value)>,
 }
 
 impl MarkedUpstream {
     pub async fn spawn(answer: fn(&str) -> Value, free: &'static [&'static str]) -> Self {
+        Self::start(answer, free, None).await
+    }
+
+    /// The same fake, but `assert_answers` compares requests and answers with the extracts at `openapi`.
+    pub async fn spawn_checked(
+        answer: fn(&str) -> Value,
+        free: &'static [&'static str],
+        openapi: &str,
+        more: Value,
+    ) -> Self {
+        Self::start(answer, free, Some((openapi.to_string(), more))).await
+    }
+
+    async fn start(
+        answer: fn(&str) -> Value,
+        free: &'static [&'static str],
+        checks: Option<(String, Value)>,
+    ) -> Self {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&sent);
-        let app = Router::new().fallback(any(move |uri: Uri| async move {
+        let mut app = Router::new().fallback(any(move |uri: Uri| async move {
             let mut body = answer(uri.path());
             plant_markers(&mut body, false, free);
-            log.lock().unwrap().push(body.clone());
+            let entry = (uri.path().to_string(), body.clone());
+            log.lock().unwrap().push(entry);
             match body {
                 Value::String(text) => text.into_response(),
                 body => Json(body).into_response(),
             }
         }));
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fake");
-        let base = format!("http://{}", listener.local_addr().expect("local_addr"));
-        tokio::spawn(async move { axum::serve(listener, app).await });
-        Self { base, sent }
+        if let Some((openapi, _)) = &checks {
+            app = checked(openapi, app);
+        }
+        let base = serve(app).await;
+        Self { base, sent, checks }
     }
 }
 
 /// `path = value` for every single value, and every list of single values, in a JSON value.
-fn leaves(value: &Value, path: &str, out: &mut Vec<String>) {
+pub(crate) fn leaves(value: &Value, path: &str, out: &mut Vec<String>) {
     match value {
         Value::Object(map) => map
             .iter()
@@ -100,6 +153,39 @@ fn leaves(value: &Value, path: &str, out: &mut Vec<String>) {
     }
 }
 
+/// Calls a tool with all that it takes for each of its arguments: the words of an enum, yes and no, both
+/// ends of a number, and for anything else what stands in `args` or in `more`. A request that does not fit
+/// the extract is an error. `passed` says for each argument whether a call with it came through.
+pub async fn try_arguments<F>(
+    tool: &ToolDefinition,
+    args: &Value,
+    more: &Value,
+    passed: &mut BTreeMap<String, bool>,
+    call: impl Fn(Value) -> F,
+) where
+    F: Future<Output = Result<Value, String>>,
+{
+    let arguments = tool.input_schema["properties"].as_object();
+    for (name, rule) in arguments.into_iter().flatten() {
+        let mut values = Vec::from_iter(args.get(name).or(more.get(name)));
+        values.extend(rule["enum"].as_array().into_iter().flatten());
+        let ends = ["minimum", "maximum"];
+        values.extend(ends.iter().filter_map(|end| rule.get(end)));
+        if rule["type"] == "boolean" {
+            values.extend([&Value::Bool(true), &Value::Bool(false)]);
+        }
+        let passed = passed.entry(format!("{}: {name}", tool.name)).or_default();
+        for value in values {
+            let mut args = args.clone();
+            args[name] = value.clone();
+            match call(args).await {
+                Ok(_) => *passed = true,
+                Err(e) => assert!(!e.contains("HTTP 400"), "{} {name} {value}: {e}", tool.name),
+            }
+        }
+    }
+}
+
 /// Calls the tools as a client does. No answer holds the marker. The third entry of a call says
 /// which part of what the upstream sent has to come out in full, as a JSON pointer.
 /// Every read tool of the registry has to be in the list.
@@ -108,7 +194,16 @@ pub async fn assert_answers(
     upstream: &MarkedUpstream,
     calls: &[(&str, Value, Option<&str>)],
 ) {
+    let (tools, mut passed) = (reg.list(), BTreeMap::new());
     for (name, args, part) in calls {
+        if let Some((_, more)) = &upstream.checks {
+            let (tool, handler) = (tools.iter().find(|t| t.name == *name), reg.get(name));
+            let call = |args| {
+                let answer = handler.as_ref().unwrap().call(args);
+                async { answer.await.map_err(|e| e.to_string()) }
+            };
+            try_arguments(tool.unwrap(), args, more, &mut passed, call).await;
+        }
         upstream.sent.lock().unwrap().clear();
         let req = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
@@ -118,17 +213,23 @@ pub async fn assert_answers(
         };
         let result = reg.dispatch("test", "0.1.0", req).await.unwrap().result;
         let result = result.unwrap_or_else(|| panic!("{name} was refused"));
-        assert_eq!(result["isError"], false, "{name} answers with an error");
+        assert_eq!(result["isError"], false, "{name}: {result}");
         assert!(
             !result.to_string().contains(R5_SECRET_MARKER),
             "{name} lets the marker through"
         );
+        let sent = upstream.sent.lock().unwrap();
+        for (path, answer) in sent.iter() {
+            if let Some((openapi, _)) = &upstream.checks {
+                check_answer(openapi, path, answer).unwrap();
+            }
+        }
         let Some(part) = part else { continue };
         let text = result["content"][0]["text"].as_str().unwrap();
         let mut shown = Vec::new();
         leaves(&serde_json::from_str(text).unwrap(), "", &mut shown);
         let mut wanted = Vec::new();
-        for sent in upstream.sent.lock().unwrap().iter() {
+        for (_, sent) in sent.iter() {
             if let Some(sent) = sent.pointer(part) {
                 leaves(sent, "", &mut wanted);
             }
@@ -142,13 +243,15 @@ pub async fn assert_answers(
             );
         }
     }
-    for tool in reg.list().iter().filter(|t| t.annotations.read_only_hint) {
+    for tool in tools.iter().filter(|t| t.annotations.read_only_hint) {
         assert!(
             calls.iter().any(|(name, ..)| *name == tool.name),
             "{} is not in the test",
             tool.name
         );
     }
+    passed.retain(|_, passed| !*passed);
+    assert!(passed.is_empty(), "never came through: {passed:?}");
 }
 
 /// Spawn a local TCP listener that counts every incoming connection attempt.
@@ -781,10 +884,8 @@ pub async fn assert_every_part_is_checked(
                 false => Json(good),
             }
         });
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fake");
-        let base = format!("http://{}", listener.local_addr().expect("local_addr"));
-        tokio::spawn(async move { axum::serve(listener, app).await });
-        let answer = registry(base).get(tool).unwrap().call(json!({})).await;
+        let tool_registry = registry(serve(app).await);
+        let answer = tool_registry.get(tool).unwrap().call(json!({})).await;
         assert!(answer.is_err(), "{tool}: {path}");
     }
 }
