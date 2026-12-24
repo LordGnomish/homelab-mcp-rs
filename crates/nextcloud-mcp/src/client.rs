@@ -11,7 +11,7 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use reqwest::Method;
 use serde_json::{json, Value};
-use urlencoding::encode;
+use urlencoding::{decode, encode};
 
 /// Strictly normalize a Nextcloud WebDAV path and reject any traversal or injection.
 pub fn normalize_webdav_path(raw: &str) -> Result<String, McpError> {
@@ -82,6 +82,106 @@ fn encode_webdav_segments(normalized: &str) -> String {
         .map(|seg| encode(seg).into_owned())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+fn decode_segment(seg: &str) -> String {
+    decode(seg)
+        .map(|decoded| decoded.into_owned())
+        .unwrap_or_else(|_| seg.to_string())
+}
+
+/// Decode each path segment of a WebDAV href. `%2F` stays inside its segment.
+pub fn decode_dav_href(href: &str) -> String {
+    let path = href
+        .split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
+        .unwrap_or(href);
+    let trailing = path.ends_with('/');
+    let decoded = path
+        .split('/')
+        .map(decode_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    if trailing && !decoded.ends_with('/') {
+        format!("{decoded}/")
+    } else {
+        decoded
+    }
+}
+
+/// The path under the user's files root, decoded, or `None` if the href is not a files href.
+pub fn dav_user_path(href: &str) -> Option<String> {
+    let decoded = decode_dav_href(href);
+    let marker = "/remote.php/dav/files/";
+    let rest = decoded.split_once(marker)?.1;
+    let after_user = rest.split_once('/').map(|(_, path)| path).unwrap_or("");
+    let trimmed = after_user.trim_matches('/');
+    if trimmed.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(format!("/{trimmed}"))
+    }
+}
+
+/// Drop the listed folder itself from a Depth: 1 PROPFIND result.
+pub fn without_listed_folder(entries: Vec<Value>, listed_path: &str) -> Vec<Value> {
+    entries
+        .into_iter()
+        .filter(|entry| {
+            let href = entry.get("href").and_then(Value::as_str).unwrap_or("");
+            dav_user_path(href).as_deref() != Some(listed_path)
+        })
+        .collect()
+}
+
+fn ocs_statuscode(meta: &Value) -> Option<i64> {
+    match meta.get("statuscode") {
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::String(s)) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+/// An OCS answer is good only when its own status says so. HTTP 200 is not enough.
+pub fn check_ocs_status(raw: &Value, kind: CallKind) -> Result<(), McpError> {
+    let Some(meta) = raw.pointer("/ocs/meta") else {
+        return Err(ocs_failure(
+            kind,
+            502,
+            "Nextcloud answered without an OCS status",
+        ));
+    };
+    let code = ocs_statuscode(meta);
+    let status_ok = meta
+        .get("status")
+        .and_then(Value::as_str)
+        .map(|status| status.eq_ignore_ascii_case("ok"))
+        .unwrap_or(true);
+    if matches!(code, Some(100 | 200)) && status_ok {
+        return Ok(());
+    }
+    let status = match code {
+        Some(code) if (400..=599).contains(&code) => code as u16,
+        _ => 200,
+    };
+    let message = meta
+        .get("message")
+        .and_then(Value::as_str)
+        .map(short)
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "OCS status is not ok".to_string());
+    Err(ocs_failure(kind, status, &message))
+}
+
+fn ocs_failure(kind: CallKind, status: u16, message: &str) -> McpError {
+    let error = McpError::Upstream {
+        status,
+        message: format!("Nextcloud {message}"),
+    };
+    match kind {
+        CallKind::Write => error.after_write(),
+        CallKind::Read => error,
+    }
 }
 
 /// Parse a WebDAV PROPFIND multistatus XML document into structured JSON entries.
@@ -155,6 +255,7 @@ pub fn parse_propfind_xml(xml: &str) -> Result<Vec<Value>, McpError> {
             Ok(Event::End(ref e)) => {
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 if name == "response" && in_response {
+                    let href = decode_dav_href(&href);
                     let trimmed = href.trim_end_matches('/');
                     let display_name = trimmed.rsplit('/').next().unwrap_or("").to_string();
                     items.push(json!({
@@ -257,6 +358,13 @@ impl NextcloudClient {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn new_for_test_with_audit(base_url: String, username: &str, audit: AuditLogger) -> Self {
+        let mut client = Self::new_for_test(base_url, username);
+        client.audit = audit;
+        client
+    }
+
     pub fn username(&self) -> &str {
         &self.username
     }
@@ -305,7 +413,9 @@ impl NextcloudClient {
             req = req.form(fields);
         }
 
-        send_json("Nextcloud", req, kind, Good::default()).await
+        let raw = send_json("Nextcloud", req, kind, Good::default()).await?;
+        check_ocs_status(&raw, kind)?;
+        Ok(raw)
     }
 
     pub async fn propfind(&self, normalized_path: &str, depth: u8) -> Result<Vec<Value>, McpError> {

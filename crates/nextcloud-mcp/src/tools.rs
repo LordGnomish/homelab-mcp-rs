@@ -11,7 +11,7 @@ use reqwest::Method;
 use serde_json::{json, Value};
 use urlencoding::encode;
 
-use crate::client::{normalize_webdav_path, NextcloudClient};
+use crate::client::{normalize_webdav_path, without_listed_folder, NextcloudClient};
 
 fn project_ocs(raw: Value, data_fields: &[&str]) -> Value {
     let meta = ["ocs.meta.{status,statuscode,message,totalitems,itemsperpage}"];
@@ -143,7 +143,7 @@ impl ToolHandler for ListFilesTool {
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let raw_path = opt_str(&args, "path")?.unwrap_or("/");
         let path = normalize_webdav_path(raw_path)?;
-        let entries = self.0.propfind(&path, 1).await?;
+        let entries = without_listed_folder(self.0.propfind(&path, 1).await?, &path);
         Ok(Value::from_iter([
             ("path", Value::from(path)),
             ("count", entries.len().into()),
@@ -491,7 +491,7 @@ impl ToolHandler for CreateShareTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "create_share".to_string(),
-            description: "Create a Nextcloud public-link share (share_type=3). Shares that notify a person or a group are refused."
+            description: "Create a Nextcloud public-link share (share_type=3). Shares that notify a person or a group are refused. A public link is read-only unless permissions are given, needs an expiry date or a password, and needs confirm_public_link=true. That confirm stops slips; it is not an approval by the owner."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -499,8 +499,10 @@ impl ToolHandler for CreateShareTool {
                     "path": { "type": "string" },
                     "share_type": { "type": "integer", "enum": [0, 1, 3, 4] },
                     "share_with": { "type": "string" },
-                    "permissions": { "type": "integer", "minimum": 1, "maximum": 31 },
-                    "expire_date": { "type": "string", "description": "YYYY-MM-DD" },
+                    "permissions": { "type": "integer", "minimum": 1, "maximum": 31, "description": "Default 1 (read-only). Other rights only when asked." },
+                    "expire_date": { "type": "string", "description": "YYYY-MM-DD. Required unless a password is set." },
+                    "password": { "type": "string", "description": "Password for the public link. Required unless expire_date is set." },
+                    "confirm_public_link": { "type": "boolean", "default": false, "description": "Must be true to create a public link. Not an approval by the owner." },
                     "note": { "type": "string" }
                 },
                 "required": ["path", "share_type"]
@@ -551,20 +553,67 @@ impl ToolHandler for CreateShareTool {
             }
         }
 
-        if let Some(perms) = opt_i64(&args, "permissions")? {
-            if !(1..=31).contains(&perms) {
+        if !opt_bool_or(&args, "confirm_public_link", false)? {
+            let err = McpError::Forbidden(
+                "create_share needs confirm_public_link=true; that confirm is not an approval by the owner"
+                    .to_string(),
+            );
+            self.0.audit().log(
+                "create_share",
+                &path,
+                "refuse_public_link",
+                "refused",
+                &json!({ "error": err.to_string() }),
+            );
+            return Err(err);
+        }
+
+        let permissions = match opt_i64(&args, "permissions")? {
+            Some(perms) if (1..=31).contains(&perms) => perms,
+            Some(_) => {
                 return Err(McpError::Validation(
                     "permissions must be 1..=31".to_string(),
                 ));
             }
-            form.push(("permissions".to_string(), perms.to_string()));
+            None => 1,
+        };
+        form.push(("permissions".to_string(), permissions.to_string()));
+
+        let expire_date = match opt_str(&args, "expire_date")? {
+            Some(exp) if !exp.trim().is_empty() => Some(validate_date_ymd(exp, "expire_date")?),
+            _ => None,
+        };
+        if let Some(exp) = &expire_date {
+            form.push(("expireDate".to_string(), exp.clone()));
         }
 
-        if let Some(exp) = opt_str(&args, "expire_date")? {
-            form.push((
-                "expireDate".to_string(),
-                validate_date_ymd(exp, "expire_date")?,
-            ));
+        let password = match opt_str(&args, "password")? {
+            Some(raw) => {
+                let password = validate_no_control_chars(raw, "password", 256)?;
+                if password.is_empty() {
+                    None
+                } else {
+                    Some(password)
+                }
+            }
+            None => None,
+        };
+        if expire_date.is_none() && password.is_none() {
+            let err = McpError::Validation(
+                "a public link needs an expiry date or a password".to_string(),
+            );
+            self.0.audit().log(
+                "create_share",
+                &path,
+                "refuse_public_link",
+                "refused",
+                &json!({ "error": err.to_string() }),
+            );
+            return Err(err);
+        }
+        let password_set = password.is_some();
+        if let Some(password) = password {
+            form.push(("password".to_string(), password));
         }
 
         if let Some(note) = opt_str(&args, "note")? {
@@ -574,10 +623,22 @@ impl ToolHandler for CreateShareTool {
             ));
         }
 
-        let fields = form.iter().map(|(key, value)| (key.clone(), json!(value)));
-        let mut new = Value::Object(fields.collect());
-        // Text for whoever opens the link.
-        only_length(&mut new, "note");
+        // Each field stands by itself. The password is never written, only whether one is set.
+        let mut new = json!({
+            "path": path,
+            "rights": permissions,
+            "expire_date": expire_date,
+            "password_set": password_set,
+        });
+        if form.iter().any(|(key, _)| key == "note") {
+            let note = form
+                .iter()
+                .find(|(key, _)| key == "note")
+                .map(|(_, value)| value.as_str())
+                .unwrap_or("");
+            new["note"] = json!(note);
+            only_length(&mut new, "note");
+        }
         let change = json!({ "old": Value::Null, "new": new });
         let ticket = self
             .0

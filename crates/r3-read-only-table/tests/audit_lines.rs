@@ -151,8 +151,8 @@ const TABLE: &str = r#"[
 
 ["nextcloud-mcp", "create_folder", {"path": "/Projects/2026"}, null, "args"],
 ["nextcloud-mcp", "create_share",
-    {"path": "/Projects", "share_type": 3, "permissions": 1, "expire_date": "2030-01-01", "note": "example-hidden"},
-    null, {"path": "/Projects", "permissions": "1", "expireDate": "2030-01-01", "note": {"bytes": 14}}],
+    {"path": "/Projects", "share_type": 3, "permissions": 1, "expire_date": "2030-01-01", "confirm_public_link": true, "note": "example-hidden"},
+    null, {"path": "/Projects", "rights": 1, "expire_date": "2030-01-01", "password_set": false, "note": {"bytes": 14}}],
 ["nextcloud-mcp", "delete_share", {"share_id": 17},
     {"path": "/Projects", "share_type": 3, "share_with": "[REDACTED]", "permissions": 1, "expiration": null}, null],
 ["nextcloud-mcp", "delete_share", {"share_id": 18},
@@ -234,11 +234,11 @@ const STORED: &str = r#"{
 "/api/states/input_text.new_pin": {"state": "", "attributes": {"mode": "text"}},
 "/api/states/input_text.guest_wifi": {"state": "example-hidden", "attributes": {"mode": "text", "friendly_name": "WiFi password"}},
 "/api/states/input_text.guest": {"state": "example-hidden", "attributes": {"mode": "password"}},
-"/ocs/v2.php/apps/files_sharing/api/v1/shares/17": {"ocs": {"data": [{"path": "/Projects", "share_type": 3,
+"/ocs/v2.php/apps/files_sharing/api/v1/shares/17": {"ocs": {"meta": {"status": "ok", "statuscode": 200}, "data": [{"path": "/Projects", "share_type": 3,
     "permissions": 1, "expiration": null, "url": "https://cloud.example.com/s/example-hidden", "share_with": "example-hidden"}]}},
-"/ocs/v2.php/apps/files_sharing/api/v1/shares/18": {"ocs": {"data": [{"path": "/Projects", "share_type": 1,
+"/ocs/v2.php/apps/files_sharing/api/v1/shares/18": {"ocs": {"meta": {"status": "ok", "statuscode": 200}, "data": [{"path": "/Projects", "share_type": 1,
     "permissions": 31, "expiration": null, "share_with": "family"}]}},
-"/ocs/v2.php/apps/files_sharing/api/v1/shares/19": {"ocs": {"data": [{"path": "/Projects", "share_type": 3,
+"/ocs/v2.php/apps/files_sharing/api/v1/shares/19": {"ocs": {"meta": {"status": "ok", "statuscode": 200}, "data": [{"path": "/Projects", "share_type": 3,
     "permissions": 1, "expiration": null, "share_with": null}]}},
 "/api/documents/7/": {"title": "Old title", "correspondent": 3, "tags": [1, 2]},
 "/api2/json/nodes/pve01/qemu/100/status/current": {"data": {"status": "running"}},
@@ -434,6 +434,11 @@ async fn answer(State(up): State<Upstream>, method: Method, uri: Uri, body: Byte
             state("sensor.shows_the_code", shown),
         ];
         Some(json!([light("on"), codes[0], codes[1], light("off")]))
+    } else if path.contains("/ocs/") {
+        // Nextcloud 36 OCS v2 success: HTTP 200 and meta.statuscode 200.
+        Some(
+            json!({ "ocs": { "meta": { "status": "ok", "statuscode": 200, "message": "OK" }, "data": { "id": 8 } } }),
+        )
     } else {
         let action = json!({ "id": 7, "status": "running" });
         Some(json!({ "data": "example", "action": action, "image": { "id": 8 } }))

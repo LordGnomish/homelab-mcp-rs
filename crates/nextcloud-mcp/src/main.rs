@@ -39,7 +39,11 @@ mod tests {
     };
     use serde_json::{json, Value};
 
-    use nextcloud_mcp::client::{normalize_webdav_path, parse_propfind_xml, NextcloudClient};
+    use mcp_core::upstream::CallKind;
+    use nextcloud_mcp::client::{
+        check_ocs_status, dav_user_path, decode_dav_href, normalize_webdav_path,
+        parse_propfind_xml, NextcloudClient,
+    };
     use nextcloud_mcp::tools;
 
     const SAMPLE_PROPFIND: &str = r#"<?xml version="1.0"?>
@@ -65,6 +69,20 @@ mod tests {
   </d:response>
 </d:multistatus>"#;
 
+    /// OCS JSON as Nextcloud 36 returns it: meta.status ok and statuscode 200 (v2) or 100 (v1).
+    fn ocs_ok(statuscode: i64, data: Value) -> Value {
+        json!({ "ocs": { "meta": { "status": "ok", "statuscode": statuscode, "message": "OK" }, "data": data } })
+    }
+
+    fn public_link(path: &str) -> Value {
+        json!({
+            "path": path,
+            "share_type": 3,
+            "expire_date": "2026-12-31",
+            "confirm_public_link": true
+        })
+    }
+
     async fn spawn_mock_nextcloud() -> String {
         let app = Router::new()
             .route(
@@ -75,38 +93,46 @@ mod tests {
             )
             .route(
                 "/ocs/v2.php/apps/serverinfo/api/v1/info",
-                get(|| async { Json(json!({ "ocs": { "data": { "nextcloud": { "system": { "version": "30.0.4" } } } } })) }),
+                get(|| async {
+                    Json(ocs_ok(
+                        200,
+                        json!({ "nextcloud": { "system": { "version": "30.0.4" } } }),
+                    ))
+                }),
             )
             .route(
                 "/ocs/v2.php/search/providers/files/search",
-                get(|| async { Json(json!({ "ocs": { "data": { "entries": [{ "title": "report.pdf" }] } } })) }),
+                get(|| async { Json(ocs_ok(200, json!({ "entries": [{ "title": "report.pdf" }] }))) }),
             )
             .route(
                 "/ocs/v2.php/apps/files_sharing/api/v1/shares",
                 get(|| async {
-                    Json(json!({ "ocs": { "data": [
-                        { "id": 7, "share_type": 3, "password": "example-hash", "share_with": "example-hash" },
-                        { "id": 8, "share_type": 3, "password": null },
-                        { "id": 9, "share_type": 0, "share_with": "bob" }
-                    ] } }))
+                    Json(ocs_ok(
+                        200,
+                        json!([
+                            { "id": 7, "share_type": 3, "password": "example-hash", "share_with": "example-hash" },
+                            { "id": 8, "share_type": 3, "password": null },
+                            { "id": 9, "share_type": 0, "share_with": "bob" }
+                        ]),
+                    ))
                 })
-                    .post(|| async { Json(json!({ "ocs": { "data": { "id": 8, "token": "sharetok" } } })) }),
+                .post(|| async { Json(ocs_ok(200, json!({ "id": 8, "token": "sharetok" }))) }),
             )
             .route(
                 "/ocs/v2.php/apps/files_sharing/api/v1/shares/8",
-                delete(|| async { Json(json!({ "ocs": { "meta": { "statuscode": 200 } } })) }),
+                delete(|| async { Json(ocs_ok(200, json!([]))) }),
             )
             .route(
                 "/ocs/v1.php/cloud/apps",
-                get(|| async { Json(json!({ "ocs": { "data": { "apps": ["files", "calendar"] } } })) }),
+                get(|| async { Json(ocs_ok(100, json!({ "apps": ["files", "calendar"] }))) }),
             )
             .route(
                 "/ocs/v1.php/cloud/users",
-                get(|| async { Json(json!({ "ocs": { "data": { "users": ["alice", "bob"] } } })) }),
+                get(|| async { Json(ocs_ok(100, json!({ "users": ["alice", "bob"] }))) }),
             )
             .route(
                 "/ocs/v1.php/cloud/users/alice",
-                get(|| async { Json(json!({ "ocs": { "data": { "quota": { "used": 1024, "free": 99999 } } } })) }),
+                get(|| async { Json(ocs_ok(100, json!({ "quota": { "used": 1024, "free": 99999 } }))) }),
             )
             .route(
                 "/remote.php/dav/files/alice/{*path}",
@@ -155,6 +181,52 @@ mod tests {
     }
 
     #[test]
+    fn propfind_names_are_decoded() {
+        let xml = r#"<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/remote.php/dav/files/alice/Documents/</d:href>
+    <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/files/alice/Documents/My%20File.txt</d:href>
+    <d:propstat><d:prop><d:getcontentlength>4</d:getcontentlength></d:prop></d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/files/alice/Documents/K%C3%BCche.txt</d:href>
+    <d:propstat><d:prop><d:getcontentlength>5</d:getcontentlength></d:prop></d:propstat>
+  </d:response>
+</d:multistatus>"#;
+        let items = parse_propfind_xml(xml).unwrap();
+        assert_eq!(items[1]["name"], "My File.txt");
+        assert_eq!(items[2]["name"], "Küche.txt");
+        assert_eq!(
+            decode_dav_href("/remote.php/dav/files/alice/Documents/My%20File.txt"),
+            "/remote.php/dav/files/alice/Documents/My File.txt"
+        );
+        assert_eq!(
+            dav_user_path("/remote.php/dav/files/alice/Documents/"),
+            Some("/Documents".to_string())
+        );
+    }
+
+    #[test]
+    fn an_ocs_error_inside_http_200_is_an_error() {
+        let failed = json!({
+            "ocs": { "meta": { "status": "failure", "statuscode": 404, "message": "not found" }, "data": [] }
+        });
+        let err = check_ocs_status(&failed, CallKind::Read).unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+        let v1_missing = json!({
+            "ocs": { "meta": { "status": "failure", "statuscode": 998, "message": "not found" } }
+        });
+        assert!(check_ocs_status(&v1_missing, CallKind::Read).is_err());
+        assert!(check_ocs_status(&ocs_ok(200, json!([])), CallKind::Read).is_ok());
+        assert!(check_ocs_status(&ocs_ok(100, json!([])), CallKind::Read).is_ok());
+        assert!(check_ocs_status(&json!({ "ocs": { "data": [] } }), CallKind::Read).is_err());
+    }
+
+    #[test]
     fn a_list_of_files_without_its_end_is_an_error() {
         for end in 0..SAMPLE_PROPFIND.len() {
             let cut_off = parse_propfind_xml(&SAMPLE_PROPFIND[..end]);
@@ -188,7 +260,8 @@ mod tests {
             .call(json!({ "path": "/Documents" }))
             .await
             .unwrap();
-        assert_eq!(files["count"], 2);
+        assert_eq!(files["count"], 1);
+        assert_eq!(files["entries"][0]["name"], "report.pdf");
 
         let shares = reg.get("list_shares").unwrap().call(json!({})).await;
         let shares = &shares.unwrap()["ocs"]["data"];
@@ -208,7 +281,7 @@ mod tests {
         let sh = reg
             .get("create_share")
             .unwrap()
-            .call(json!({ "path": "/Documents", "share_type": 3, "expire_date": "2026-12-31" }))
+            .call(public_link("/Documents"))
             .await
             .unwrap();
         assert_eq!(sh["ocs"]["data"]["id"], 8);
@@ -265,7 +338,7 @@ mod tests {
             "alice" => json!({ "id": "alice", "quota": { "used": 1024, "relative": 0.1 } }),
             _ => panic!("no answer for {path}"),
         };
-        json!({ "ocs": { "meta": { "statuscode": 200 }, "data": data } })
+        ocs_ok(200, data)
     }
 
     #[tokio::test]
@@ -319,10 +392,7 @@ mod tests {
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
         let to = json!({ "source_path": "/a.txt", "destination_path": "/b.txt" });
-        let args = [
-            ("create_share", json!({ "path": "/a.txt", "share_type": 3 })),
-            ("move_path", to),
-        ];
+        let args = [("create_share", public_link("/a.txt")), ("move_path", to)];
         assert_broken_answers(&reg, &upstream, &args).await;
     }
 
@@ -425,7 +495,7 @@ mod tests {
         allow_reg
             .get("create_share")
             .unwrap()
-            .call(json!({ "path": "/Documents", "share_type": 3, "expire_date": "2026-12-31" }))
+            .call(public_link("/Documents"))
             .await
             .expect("public-link shares remain available");
 
