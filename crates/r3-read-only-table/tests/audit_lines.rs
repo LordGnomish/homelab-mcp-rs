@@ -53,7 +53,7 @@ const TABLE: &str = r#"[
 ["evcc-mcp", "delete_vehicle_plan", {"vehicle_name": "car1"}, {"soc": 60, "time": "2030-01-01T06:00:00Z"}, null],
 ["evcc-mcp", "delete_vehicle_plan", {"vehicle_name": "car2"}, null, null],
 ["evcc-mcp", "set_vehicle_repeating_plans",
-    {"vehicle_name": "car1", "plans": [{"weekdays": [1], "time": "07:30", "tz": "UTC", "soc": 80, "active": true}]},
+    {"vehicle_name": "car1", "plans": [{"weekdays": [1], "time": "07:30", "soc": 80, "active": true}]},
     [{"soc": 50}], "args"],
 ["evcc-mcp", "set_battery_priority_soc", {"soc": 50}, 20, "args"],
 ["evcc-mcp", "set_battery_buffer_soc", {"soc": 50}, 30, "args"],

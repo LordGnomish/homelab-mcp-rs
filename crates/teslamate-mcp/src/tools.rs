@@ -550,7 +550,7 @@ impl ToolHandler for GetVampireDrainTool {
             FROM states s
             WHERE s.car_id = $1
               AND s.start_date >= NOW() - make_interval(days => $2)
-              AND s.state IN ('asleep', 'online', 'suspended')
+              AND s.state IN ('asleep', 'online')
             GROUP BY s.state
             ORDER BY total_hours DESC
             "#,

@@ -29,6 +29,7 @@ async fn main() {
 mod tests {
     use std::sync::Arc;
 
+    use axum::middleware::from_fn;
     use axum::routing::get;
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
@@ -76,7 +77,19 @@ monitor_cert_is_valid{monitor_name="web-edge",monitor_type="http",monitor_url="h
                     Json(json!({ "status": "success", "data": ["node_cpu_seconds_total", "node_memory_MemFree_bytes", "up"] }))
                 }),
             )
-            .route("/metrics", get(|| async { SAMPLE_KUMA_METRICS }));
+            .route("/metrics", get(|| async { SAMPLE_KUMA_METRICS }))
+            .layer(from_fn(|req, next| async move {
+                // Extract of Prometheus v3.17.0 OpenAPI golden file, fetched 2026-12-24.
+                // /metrics is the Uptime Kuma exposition, which has no published OpenAPI file.
+                mcp_core::test_support::check_published(
+                    "prometheus",
+                    "/api/v1",
+                    &["/metrics"],
+                    req,
+                    next,
+                )
+                .await
+            }));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -220,7 +233,14 @@ monitor_cert_is_valid{monitor_name="web-edge",monitor_type="http",monitor_url="h
     #[tokio::test]
     async fn read_tools_show_their_fields_and_no_secret() {
         const FREE: &[&str] = &["metric", "labels", "annotations"];
-        let upstream = MarkedUpstream::spawn(marked_answer, FREE).await;
+        let upstream = MarkedUpstream::spawn_checked(
+            marked_answer,
+            FREE,
+            "prometheus",
+            "/api/v1",
+            &["/metrics"],
+        )
+        .await;
         let client = Arc::new(MetricsClient::new_for_test(
             Some(upstream.base.clone()),
             Some(format!("{}/metrics", upstream.base)),

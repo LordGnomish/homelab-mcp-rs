@@ -31,6 +31,7 @@ mod tests {
     use std::sync::Arc;
 
     use axum::http::StatusCode;
+    use axum::middleware::from_fn;
     use axum::routing::{delete, get, post};
     use axum::{Json, Router};
     use mcp_core::audit::AuditLogger;
@@ -158,7 +159,11 @@ mod tests {
             .route(
                 "/api2/json/nodes/errnode/qemu",
                 get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "errors": "pve error" }))) }),
-            );
+            )
+            .layer(from_fn(|req, next| async move {
+                // Extract of Proxmox VE 9.3.1 apidoc.js, fetched 2026-12-24.
+                mcp_core::test_support::check_published("proxmox", "/api2/json", &[], req, next).await
+            }));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -632,7 +637,14 @@ mod tests {
 
     #[tokio::test]
     async fn read_tools_show_their_fields_and_no_secret() {
-        let upstream = MarkedUpstream::spawn(marked_answer, &["children"]).await;
+        let upstream = MarkedUpstream::spawn_checked(
+            marked_answer,
+            &["children"],
+            "proxmox",
+            "/api2/json",
+            &[],
+        )
+        .await;
         let client = Arc::new(ProxmoxClient::new_for_test(
             upstream.base.clone(),
             "mcp@pve!test",

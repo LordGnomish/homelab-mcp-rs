@@ -29,6 +29,7 @@ async fn main() {
 mod tests {
     use std::sync::Arc;
 
+    use axum::middleware::from_fn;
     use axum::routing::{get, post, put};
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
@@ -75,7 +76,11 @@ mod tests {
                 post(|Json(_b): Json<Value>| async {
                     Json(json!({ "assets": { "total": 1, "items": [{ "id": SAMPLE_ASSET_ID }] } }))
                 }),
-            );
+            )
+            .layer(from_fn(|req, next| async move {
+                // Extract of Immich v1.132.3 immich-openapi-specs.json, fetched 2026-12-24.
+                mcp_core::test_support::check_published("immich", "/api", &[], req, next).await
+            }));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -178,7 +183,8 @@ mod tests {
 
     #[tokio::test]
     async fn read_tools_show_their_fields_and_no_secret() {
-        let upstream = MarkedUpstream::spawn(marked_answer, &[]).await;
+        let upstream =
+            MarkedUpstream::spawn_checked(marked_answer, &[], "immich", "/api", &[]).await;
         let client = Arc::new(ImmichClient::new_for_test(
             upstream.base.clone(),
             "example-api-key",

@@ -157,6 +157,10 @@ mod tests {
                     next.run(req).await
                 },
             ))
+            .layer(axum::middleware::from_fn(|req, next| async move {
+                // Extract of the Hetzner Cloud OpenAPI file dated 2026-12-18.
+                mcp_core::test_support::check_published("hetzner", "", &[], req, next).await
+            }))
             .with_state(Arc::clone(&state));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -308,7 +312,7 @@ mod tests {
         assert!(reg
             .get("list_actions")
             .unwrap()
-            .call(json!({ "sort": "DROP TABLE" }))
+            .call(json!({ "id": [] }))
             .await
             .is_err());
 
@@ -860,7 +864,8 @@ mod tests {
     #[tokio::test]
     async fn read_tools_show_their_fields_and_no_secret() {
         const WHOLE: &[&str] = &["rules", "applied_to", "labels"];
-        let upstream = MarkedUpstream::spawn(marked_answer, WHOLE).await;
+        let upstream =
+            MarkedUpstream::spawn_checked(marked_answer, WHOLE, "hetzner", "", &[]).await;
         let client = Arc::new(HetznerClient::new_for_test(
             upstream.base.clone(),
             "example-ro-token",
@@ -878,7 +883,12 @@ mod tests {
                 ("get_server", json!({ "server_id": 101 }), Some("")),
                 (
                     "get_server_metrics",
-                    json!({ "server_id": 101, "metric_type": "cpu" }),
+                    json!({
+                        "server_id": 101,
+                        "metric_type": "cpu",
+                        "start": "2026-12-24T00:00:00Z",
+                        "end": "2026-12-24T01:00:00Z"
+                    }),
                     Some(""),
                 ),
                 ("list_firewalls", json!({}), Some("")),
@@ -889,7 +899,7 @@ mod tests {
                 ("list_primary_ips", json!({}), Some("")),
                 ("list_images", json!({}), Some("")),
                 ("list_ssh_keys", json!({}), Some("")),
-                ("list_actions", json!({}), Some("")),
+                ("list_actions", json!({ "id": [8] }), Some("")),
                 ("list_locations", json!({}), Some("")),
                 ("get_pricing", json!({}), Some("")),
             ],

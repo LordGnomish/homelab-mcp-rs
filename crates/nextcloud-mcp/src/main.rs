@@ -30,6 +30,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use axum::http::{Method, StatusCode, Uri};
+    use axum::middleware::from_fn;
     use axum::routing::{any, delete, get};
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
@@ -143,7 +144,19 @@ mod tests {
                         _ => (StatusCode::METHOD_NOT_ALLOWED, String::new()),
                     }
                 }),
-            );
+            )
+            .layer(from_fn(|req, next| async move {
+                // Extract of Nextcloud Server v35.0.4 openapi.json, fetched 2026-12-24.
+                // WebDAV and serverinfo are served by Nextcloud and are not in that file.
+                mcp_core::test_support::check_published(
+                    "nextcloud",
+                    "",
+                    &["/remote.php/dav/", "/ocs/v2.php/apps/serverinfo/"],
+                    req,
+                    next,
+                )
+                .await
+            }));
 
         (serve(app).await, form)
     }
@@ -430,7 +443,14 @@ mod tests {
             "activeUsers",
             "apps",
         ];
-        let upstream = MarkedUpstream::spawn(marked_answer, FREE).await;
+        let upstream = MarkedUpstream::spawn_checked(
+            marked_answer,
+            FREE,
+            "nextcloud",
+            "",
+            &["/remote.php/dav/", "/ocs/v2.php/apps/serverinfo/"],
+        )
+        .await;
         let client = Arc::new(NextcloudClient::new_for_test(
             upstream.base.clone(),
             "alice",

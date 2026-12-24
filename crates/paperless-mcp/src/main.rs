@@ -30,6 +30,7 @@ mod tests {
     use std::sync::Arc;
 
     use axum::http::StatusCode;
+    use axum::middleware::from_fn;
     use axum::routing::get;
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
@@ -91,7 +92,11 @@ mod tests {
             .route(
                 "/api/statistics/",
                 get(|| async { Json(json!({ "documents_total": 120, "documents_inbox": 3 })) }),
-            );
+            )
+            .layer(from_fn(|req, next| async move {
+                // Extract of the OpenAPI answer of Paperless-ngx 3.6.3, dumped 2026-12-24.
+                mcp_core::test_support::check_published("paperless", "", &[], req, next).await
+            }));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -304,7 +309,8 @@ mod tests {
 
     #[tokio::test]
     async fn read_tools_show_their_fields_and_no_secret() {
-        let upstream = MarkedUpstream::spawn(marked_answer, &["children"]).await;
+        let upstream =
+            MarkedUpstream::spawn_checked(marked_answer, &["children"], "paperless", "", &[]).await;
         let client = Arc::new(PaperlessClient::new_for_test(
             upstream.base.clone(),
             "example-token",

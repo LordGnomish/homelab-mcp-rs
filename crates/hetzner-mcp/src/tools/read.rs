@@ -8,8 +8,8 @@ use mcp_core::validate::validate_positive_i64;
 use serde_json::{json, Value};
 
 use super::{
-    opt_filter, pagination_params, push_opt, re_sort, register_ro, req_positive_id,
-    ALLOWED_ACTION_STATUSES, ALLOWED_IMAGE_TYPES, ALLOWED_METRIC_TYPES,
+    opt_filter, pagination_params, push_opt, register_ro, req_positive_id, ALLOWED_IMAGE_TYPES,
+    ALLOWED_METRIC_TYPES,
 };
 use crate::client::HetznerClient;
 
@@ -219,7 +219,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 "end": { "type": "string" },
                 "step": { "type": "integer", "minimum": 1 }
             },
-            "required": ["server_id"]
+            "required": ["server_id", "start", "end"]
         }),
         |c, args| {
             Box::pin(async move {
@@ -231,9 +231,15 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                         "metric_type must be one of {ALLOWED_METRIC_TYPES:?}"
                     )));
                 }
-                let mut params = vec![("type".to_string(), mtype)];
-                push_opt(&mut params, "start", opt_filter(&args, "start", 64)?);
-                push_opt(&mut params, "end", opt_filter(&args, "end", 64)?);
+                let start = opt_filter(&args, "start", 64)?
+                    .ok_or_else(|| McpError::Validation("start is required".to_string()))?;
+                let end = opt_filter(&args, "end", 64)?
+                    .ok_or_else(|| McpError::Validation("end is required".to_string()))?;
+                let mut params = vec![
+                    ("type".to_string(), mtype),
+                    ("start".to_string(), start),
+                    ("end".to_string(), end),
+                ];
                 if let Some(step) = opt_i64(&args, "step")? {
                     let s = validate_positive_i64(step, "step")?;
                     params.push(("step".to_string(), s.to_string()));
@@ -525,39 +531,42 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
     );
 
     // 12. list_actions
+    // Hetzner Cloud API file of 2026-12-18: GET /actions returns the actions named by `id`.
     register_ro(
         reg,
         client,
         "list_actions",
-        "List recent Hetzner Cloud actions (operations log).",
+        "Get Hetzner Cloud actions by id.",
         json!({
             "type": "object",
             "properties": {
-                "status": { "type": "string", "enum": ["running", "success", "error"] },
-                "sort": { "type": "string", "default": "started:desc" },
-                "page": { "type": "integer", "default": 1, "minimum": 1 },
-                "per_page": { "type": "integer", "default": 25, "minimum": 1, "maximum": 50 }
-            }
+                "id": {
+                    "type": "array",
+                    "items": { "type": "integer", "minimum": 1 },
+                    "minItems": 1,
+                    "maxItems": 50
+                }
+            },
+            "required": ["id"]
         }),
         |c, args| {
             Box::pin(async move {
-                let mut params = pagination_params(&args)?;
-                if let Some(st) = opt_filter(&args, "status", 32)? {
-                    if !ALLOWED_ACTION_STATUSES.contains(&st.as_str()) {
-                        return Err(McpError::Validation(format!(
-                            "status must be one of {ALLOWED_ACTION_STATUSES:?}"
-                        )));
-                    }
-                    params.push(("status".to_string(), st));
-                }
-                let sort =
-                    opt_filter(&args, "sort", 64)?.unwrap_or_else(|| "started:desc".to_string());
-                if !re_sort().is_match(&sort) {
+                let ids = args.get("id").and_then(|v| v.as_array()).ok_or_else(|| {
+                    McpError::Validation("'id' must be an array of action ids".to_string())
+                })?;
+                if ids.is_empty() || ids.len() > 50 {
                     return Err(McpError::Validation(
-                        "Invalid sort parameter: expected '<field>:<asc|desc>'".to_string(),
+                        "'id' must name between 1 and 50 actions".to_string(),
                     ));
                 }
-                params.push(("sort".to_string(), sort));
+                let mut params = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let n = id.as_i64().ok_or_else(|| {
+                        McpError::Validation("each id must be a positive integer".to_string())
+                    })?;
+                    let n = validate_positive_i64(n, "id")?;
+                    params.push(("id".to_string(), n.to_string()));
+                }
                 let raw = c.get("/actions", Some(&params)).await?;
                 Ok(project_named_list(
                     raw,

@@ -67,7 +67,8 @@ There is nothing to convert, and the new settings can stay. But the old version 
 Your assistant learns them from the new list of tools. In prompts, workflows and scripts you have to change them yourself. The calls of adguard, evcc, immich, metrics, paperless, proxmox and teslamate stay the same.
 
 - **All servers:** an argument that a tool does not know is refused, and so is a number above its limit.
-- **hetzner:** `change_server_protection` is now `enable_server_protection` and `disable_server_protection`. Both take `server_id`, the second one also the exact name of the server in `confirm_server_name`.
+- **hetzner:** `change_server_protection` is now `enable_server_protection` and `disable_server_protection`. Both take `server_id`, the second one also the exact name of the server in `confirm_server_name`. `get_server_metrics` needs `start` and `end`. `list_actions` needs `id`, a list of action ids.
+- **evcc:** `set_vehicle_repeating_plans` has no `tz`. A plan uses the time zone of the site.
 - **home-assistant:** `fire_event` is gone. `run_script`, `trigger_automation` and `render_template` need the settings of section 1, and the first two also `confirm_sensitive: true`. `trigger_automation` respects the conditions of the automation, unless the call has `skip_condition: true`.
 - **home-assistant, `call_service`:**
   - Only the domains in its description work. Others are refused, for example `script`, `automation`, `homeassistant`, `tts` and `todo`, and so are `entity_id: all` and groups such as `group.all_lights`. `notify` reaches only the devices of section 1.

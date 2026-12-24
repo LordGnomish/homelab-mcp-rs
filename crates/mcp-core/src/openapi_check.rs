@@ -1,17 +1,21 @@
-//! Test-only: checks requests against the published format of the UniFi Network Integration API.
-//! The extracts come from `openapi/extract.py`.
+//! Test-only: checks requests against extracts of the published vendor API files.
+//! The extracts come from `scripts/extract.py`.
 
 use std::sync::OnceLock;
 
 use serde_json::Value;
 
 /// A schema that uses anything else is an error, so that no rule is skipped without a word.
-const KNOWN: [&str; 18] = [
+const KNOWN: [&str; 32] = [
     "$ref",
+    "additionalProperties",
     "allOf",
+    "anyOf",
     "default",
     "discriminator",
     "enum",
+    "exclusiveMaximum",
+    "exclusiveMinimum",
     "format",
     "items",
     "maxItems",
@@ -20,11 +24,21 @@ const KNOWN: [&str; 18] = [
     "minItems",
     "minLength",
     "minimum",
+    "nullable",
+    "oneOf",
+    "pattern",
     "properties",
+    "readOnly",
     "required",
     "title",
     "type",
     "uniqueItems",
+    "writeOnly",
+    "const",
+    "prefixItems",
+    "unevaluatedProperties",
+    "dependentRequired",
+    "propertyNames",
 ];
 
 #[derive(Debug, Clone)]
@@ -71,10 +85,7 @@ pub fn check_request(version: &str, req: &RecordedRequest) -> Result<(), String>
         let schema = call["query"]
             .get(name)
             .ok_or_else(|| format!("query.{name} is not published"))?;
-        let value = match schema["type"].as_str() {
-            Some("integer" | "boolean") => serde_json::from_str(text).unwrap_or(Value::Null),
-            _ => Value::from(text.as_str()),
-        };
+        let value = query_value(schema, text);
         check(format, schema, &value, &format!("query.{name}"))?;
     }
     match (&call["body"], &req.body) {
@@ -124,7 +135,59 @@ fn fits(template: &str, called: &str) -> bool {
             .all(|(t, c)| t == c || (t.starts_with('{') && !c.is_empty()))
 }
 
+fn schema_type(part: &Value) -> &str {
+    match &part["type"] {
+        Value::String(kind) => kind,
+        Value::Array(kinds) => kinds
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|kind| *kind != "null")
+            .unwrap_or(""),
+        _ => "",
+    }
+}
+
+fn type_allows(part: &Value, name: &str) -> bool {
+    match &part["type"] {
+        Value::String(kind) => kind == name,
+        Value::Array(kinds) => kinds.iter().any(|kind| kind == name),
+        _ => false,
+    }
+}
+
+fn query_value(schema: &Value, text: &str) -> Value {
+    match schema_type(schema) {
+        "integer" | "number" => serde_json::from_str(text).unwrap_or(Value::from(text)),
+        "boolean" => match text {
+            "true" | "1" => Value::Bool(true),
+            "false" | "0" => Value::Bool(false),
+            _ => Value::from(text),
+        },
+        "array" => {
+            let items: Vec<Value> = text
+                .split(',')
+                .filter(|part| !part.is_empty())
+                .map(|part| query_value(&schema["items"], part))
+                .collect();
+            Value::Array(items)
+        }
+        _ => Value::from(text),
+    }
+}
+
 fn check(format: &Value, schema: &Value, value: &Value, at: &str) -> Result<(), String> {
+    if let Some(variants) = schema["oneOf"]
+        .as_array()
+        .or_else(|| schema["anyOf"].as_array())
+    {
+        if variants
+            .iter()
+            .any(|variant| check(format, variant, value, at).is_ok())
+        {
+            return Ok(());
+        }
+        return Err(format!("{at} matches none of the published variants"));
+    }
     let mut parts = Vec::new();
     collect(format, schema, value, at, &mut parts)?;
     for part in &parts {
@@ -209,7 +272,10 @@ fn collect<'a>(
 }
 
 fn check_limits(format: &Value, part: &Value, value: &Value, at: &str) -> Result<(), String> {
-    let kind = part["type"].as_str().unwrap_or("");
+    if value.is_null() && (part["nullable"] == true || type_allows(part, "null")) {
+        return Ok(());
+    }
+    let kind = schema_type(part);
     let fits = match kind {
         "" => true,
         "array" => value.is_array(),
@@ -218,6 +284,7 @@ fn check_limits(format: &Value, part: &Value, value: &Value, at: &str) -> Result
         "number" => value.is_number(),
         "object" => value.is_object(),
         "string" => value.is_string(),
+        "null" => value.is_null(),
         _ => false,
     };
     if !fits {
@@ -246,7 +313,12 @@ fn check_limits(format: &Value, part: &Value, value: &Value, at: &str) -> Result
         text.split(mark).map(str::len).collect()
     };
     match part["format"].as_str() {
-        None | Some("int32" | "int64" | "double") => {}
+        None
+        | Some(
+            "int32" | "int64" | "uint64" | "double" | "float" | "date-time" | "duration" | "uri"
+            | "email" | "byte" | "binary" | "password" | "hostname" | "ipv4" | "ipv6" | "unixtime",
+        ) => {}
+        Some(other) if other.starts_with("pve-") || other == "CIDR" || other == "mac-address" => {}
         Some("uuid") if parts_of_text('-') == [8, 4, 4, 4, 12] => {}
         Some("date") if parts_of_text('-') == [4, 2, 2] => {}
         Some("uuid") => return Err(format!("{at} is not a UUID")),
@@ -266,6 +338,134 @@ fn check_limits(format: &Value, part: &Value, value: &Value, at: &str) -> Result
         }
     }
     Ok(())
+}
+
+/// The extract of one vendor, loaded once.
+pub fn extract(name: &str) -> &'static Value {
+    static HETZNER: OnceLock<Value> = OnceLock::new();
+    static ADGUARD: OnceLock<Value> = OnceLock::new();
+    static EVCC: OnceLock<Value> = OnceLock::new();
+    static IMMICH: OnceLock<Value> = OnceLock::new();
+    static NEXTCLOUD: OnceLock<Value> = OnceLock::new();
+    static PROMETHEUS: OnceLock<Value> = OnceLock::new();
+    static PROXMOX: OnceLock<Value> = OnceLock::new();
+    static PAPERLESS: OnceLock<Value> = OnceLock::new();
+    let load =
+        |text: &'static str| serde_json::from_str(text).expect("extract of the published file");
+    match name {
+        "hetzner" => {
+            HETZNER.get_or_init(|| load(include_str!("../../hetzner-mcp/openapi/cloud.json")))
+        }
+        "adguard" => ADGUARD
+            .get_or_init(|| load(include_str!("../../adguard-mcp/openapi/adguard-1.0.3.json"))),
+        "evcc" => {
+            EVCC.get_or_init(|| load(include_str!("../../evcc-mcp/openapi/evcc-0.321.1.json")))
+        }
+        "immich" => IMMICH
+            .get_or_init(|| load(include_str!("../../immich-mcp/openapi/immich-1.132.3.json"))),
+        "nextcloud" => NEXTCLOUD.get_or_init(|| {
+            load(include_str!(
+                "../../nextcloud-mcp/openapi/nextcloud-35.0.4.json"
+            ))
+        }),
+        "prometheus" => PROMETHEUS.get_or_init(|| {
+            load(include_str!(
+                "../../metrics-mcp/openapi/prometheus-3.17.0.json"
+            ))
+        }),
+        "proxmox" => {
+            PROXMOX.get_or_init(|| load(include_str!("../../proxmox-mcp/openapi/pve-9.3.1.json")))
+        }
+        "paperless" => PAPERLESS.get_or_init(|| {
+            load(include_str!(
+                "../../paperless-mcp/openapi/paperless-3.6.3.json"
+            ))
+        }),
+        other => panic!("no extract named {other}"),
+    }
+}
+
+/// Check path, query and body against one extract. `prefix` is stripped from the request path.
+pub fn check_against(name: &str, prefix: &str, req: &RecordedRequest) -> Result<(), String> {
+    let format = extract(name);
+    let mut path = req
+        .path
+        .strip_prefix(prefix)
+        .unwrap_or(req.path.as_str())
+        .to_string();
+    if name == "nextcloud" {
+        path = path.replacen("/ocs/v1.php/", "/ocs/v2.php/", 1);
+    }
+    let called = format!("{} {path}", req.method);
+    let call = published_call(format, &called)?;
+    for required in call["required"].as_array().into_iter().flatten() {
+        if !req.query.iter().any(|(sent, _)| required == sent.as_str()) {
+            return Err(format!("query.{required} is missing"));
+        }
+    }
+    for (param, text) in &req.query {
+        if name == "nextcloud" && param == "format" {
+            continue; // OCS asks for JSON with this standard parameter; the OpenAPI file leaves it out.
+        }
+        let schema = call["query"]
+            .get(param)
+            .ok_or_else(|| format!("query.{param} is not published"))?;
+        check(
+            format,
+            schema,
+            &query_value(schema, text),
+            &format!("query.{param}"),
+        )?;
+    }
+    match (&call["body"], &req.body) {
+        (Value::Null, None) => Ok(()),
+        (Value::Null, Some(body)) if body.as_object().is_some_and(|o| o.is_empty()) => Ok(()),
+        (Value::Null, Some(_)) => Err(format!("{called} takes no body")),
+        (schema, None)
+            if schema["required"]
+                .as_array()
+                .is_none_or(|required| required.is_empty()) =>
+        {
+            Ok(())
+        }
+        (_, None) => Err(format!("{called} needs a body")),
+        (schema, Some(body)) => check(format, schema, &coerce_body(schema, body), "body"),
+    }
+}
+
+/// JSON body, or a form body as an object of strings.
+fn coerce_body(schema: &Value, body: &Value) -> Value {
+    let Some(fields) = body.as_object() else {
+        return body.clone();
+    };
+    let props = schema["properties"].as_object();
+    let mut out = serde_json::Map::new();
+    for (name, value) in fields {
+        let coerced = match (props.and_then(|p| p.get(name)), value.as_str()) {
+            (Some(field), Some(text)) => query_value(field, text),
+            _ => value.clone(),
+        };
+        out.insert(name.clone(), coerced);
+    }
+    Value::Object(out)
+}
+
+pub fn parse_body(bytes: &[u8]) -> Option<Value> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
+        return Some(value);
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !text.contains('=') {
+        return None;
+    }
+    let mut map = serde_json::Map::new();
+    for (name, value) in parse_query(Some(text)) {
+        map.insert(name, Value::from(value));
+    }
+    Some(Value::Object(map))
 }
 
 pub fn parse_query(query: Option<&str>) -> Vec<(String, String)> {

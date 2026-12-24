@@ -531,11 +531,6 @@ impl ToolHandler for SetVehicleRepeatingPlansTool {
                                     "type": "string",
                                     "description": "Target departure time in 24-hour HH:MM format (e.g. 07:30)."
                                 },
-                                "tz": {
-                                    "type": "string",
-                                    "description": "IANA timezone name (defaults to Europe/Berlin).",
-                                    "default": "Europe/Berlin"
-                                },
                                 "soc": {
                                     "type": "integer",
                                     "minimum": 0,

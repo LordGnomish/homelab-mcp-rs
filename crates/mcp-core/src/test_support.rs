@@ -4,8 +4,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::http::Uri;
-use axum::response::IntoResponse;
+use axum::body::{to_bytes, Body};
+use axum::extract::Request;
+use axum::http::{StatusCode, Uri};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::{Json, Router};
 use serde_json::{json, Map, Value};
@@ -19,6 +22,36 @@ use crate::upstream::{send_json, CallKind, Good};
 
 #[path = "openapi_check.rs"]
 pub mod openapi_check;
+
+/// Refuse a request that the published extract does not allow. `skip` names paths that the
+/// vendor serves but does not publish, such as a health URL or WebDAV.
+pub async fn check_published(
+    vendor: &'static str,
+    prefix: &'static str,
+    skip: &'static [&'static str],
+    request: Request,
+    next: Next,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let bytes = to_bytes(body, 2 * 1024 * 1024).await.unwrap_or_default();
+    let path = parts.uri.path();
+    if !skip
+        .iter()
+        .any(|allowed| path == *allowed || path.starts_with(allowed))
+    {
+        let recorded = openapi_check::RecordedRequest {
+            method: parts.method.as_str().to_string(),
+            path: path.to_string(),
+            query: openapi_check::parse_query(parts.uri.query()),
+            body: openapi_check::parse_body(&bytes),
+        };
+        if let Err(err) = openapi_check::check_against(vendor, prefix, &recorded) {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
+        }
+    }
+    next.run(Request::from_parts(parts, Body::from(bytes)))
+        .await
+}
 
 /// Stands in a fake upstream wherever a value must not reach an answer.
 pub const R5_SECRET_MARKER: &str = "R5SECRETMARKER9f3a";
@@ -72,15 +105,54 @@ pub struct MarkedUpstream {
 
 impl MarkedUpstream {
     pub async fn spawn(answer: fn(&str) -> Value, free: &'static [&'static str]) -> Self {
+        Self::spawn_inner(answer, free, None).await
+    }
+
+    /// The same fake, and every request is checked against the published extract.
+    pub async fn spawn_checked(
+        answer: fn(&str) -> Value,
+        free: &'static [&'static str],
+        vendor: &'static str,
+        prefix: &'static str,
+        skip: &'static [&'static str],
+    ) -> Self {
+        Self::spawn_inner(answer, free, Some((vendor, prefix, skip))).await
+    }
+
+    async fn spawn_inner(
+        answer: fn(&str) -> Value,
+        free: &'static [&'static str],
+        check: Option<(&'static str, &'static str, &'static [&'static str])>,
+    ) -> Self {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&sent);
-        let app = Router::new().fallback(any(move |uri: Uri| async move {
-            let mut body = answer(uri.path());
-            plant_markers(&mut body, false, free);
-            log.lock().unwrap().push(body.clone());
-            match body {
+        let app = Router::new().fallback(any(move |request: Request| async move {
+            let (parts, body) = request.into_parts();
+            let bytes = to_bytes(body, 2 * 1024 * 1024).await.unwrap_or_default();
+            if let Some((vendor, prefix, skip)) = check {
+                let path = parts.uri.path();
+                if !skip
+                    .iter()
+                    .any(|allowed| path == *allowed || path.starts_with(allowed))
+                {
+                    let recorded = openapi_check::RecordedRequest {
+                        method: parts.method.as_str().to_string(),
+                        path: path.to_string(),
+                        query: openapi_check::parse_query(parts.uri.query()),
+                        body: openapi_check::parse_body(&bytes),
+                    };
+                    if let Err(err) = openapi_check::check_against(vendor, prefix, &recorded) {
+                        return (StatusCode::BAD_REQUEST, Json(json!({ "error": err })))
+                            .into_response();
+                    }
+                }
+            }
+            let mut answer_body = answer(parts.uri.path());
+            plant_markers(&mut answer_body, false, free);
+            log.lock().unwrap().push(answer_body.clone());
+            match answer_body {
                 Value::String(text) => text.into_response(),
-                body => Json(body).into_response(),
+                answer_body => Json(answer_body).into_response(),
             }
         }));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fake");

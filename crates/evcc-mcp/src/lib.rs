@@ -458,6 +458,12 @@ mod tests {
                     },
                 ),
             )
+            .layer(axum::middleware::from_fn(|req, next| async move {
+                // Extract of evcc 0.321.1 openapi.yaml, fetched 2026-12-24.
+                // /api/health is served by the fake and is not in that file.
+                mcp_core::test_support::check_published("evcc", "/api", &["/api/health"], req, next)
+                    .await
+            }))
             .with_state(state.clone());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -553,7 +559,7 @@ mod tests {
         assert!(validate_timezone("Invalid Zone").is_err());
 
         let parsed_plans = validate_repeating_plans(&[
-            json!({ "weekdays": [2, 1], "time": "07:30", "tz": "Europe/Berlin", "soc": 95, "active": true }),
+            json!({ "weekdays": [2, 1], "time": "07:30", "soc": 95, "active": true }),
             json!({ "weekdays": [0, 3, 4, 5, 6], "time": "07:30", "soc": 70 }),
         ])
         .unwrap();
@@ -984,7 +990,6 @@ mod tests {
                     {
                         "weekdays": [1, 2],
                         "time": "07:30",
-                        "tz": "Europe/Berlin",
                         "soc": 95,
                         "active": true
                     },
@@ -1007,7 +1012,6 @@ mod tests {
             set_resp["result"]["result"][1]["weekdays"],
             json!([0, 3, 4, 5, 6])
         );
-        assert_eq!(set_resp["result"]["result"][1]["tz"], "Europe/Berlin");
         assert_eq!(set_resp["result"]["result"][1]["active"], true);
         assert_eq!(set_resp["result"]["result"][1]["soc"], 70);
 
@@ -1076,9 +1080,8 @@ mod tests {
             json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [1], "time": "7:30", "soc": 80 }] }),
             json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [1], "time": "24:00", "soc": 80 }] }),
             json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [1], "time": "12:60", "soc": 80 }] }),
-            // Invalid timezone
-            json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [1], "time": "07:30", "tz": "", "soc": 80 }] }),
-            json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [1], "time": "07:30", "tz": "../etc/passwd", "soc": 80 }] }),
+            // The published repeating plan has no time zone field.
+            json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [1], "time": "07:30", "tz": "Europe/Berlin", "soc": 80 }] }),
             // Invalid SoC
             json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [1], "time": "07:30", "soc": -1 }] }),
             json!({ "vehicle_name": "prius_phev", "plans": [{ "weekdays": [1], "time": "07:30", "soc": 101 }] }),
@@ -1204,7 +1207,9 @@ mod tests {
 
     #[tokio::test]
     async fn read_tools_show_their_fields_and_no_secret() {
-        let upstream = MarkedUpstream::spawn(marked_answer, &[]).await;
+        let upstream =
+            MarkedUpstream::spawn_checked(marked_answer, &[], "evcc", "/api", &["/api/health"])
+                .await;
         let (reg, _) =
             build_test_registry(upstream.base.clone(), None, AuditLogger::new(SERVICE_NAME));
         assert_answers(

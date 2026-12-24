@@ -21,6 +21,22 @@ jobs:
   rust-check:
     name: Rust fmt, clippy & test
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: teslamate
+          POSTGRES_PASSWORD: example
+          POSTGRES_DB: teslamate
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U teslamate -d teslamate"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      TESLAMATE_TEST_DATABASE_URL: postgres://teslamate:example@127.0.0.1:5432/teslamate
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust toolchain

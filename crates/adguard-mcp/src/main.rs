@@ -30,6 +30,7 @@ mod tests {
     use std::sync::Arc;
 
     use axum::http::StatusCode;
+    use axum::middleware::from_fn;
     use axum::routing::{get, post};
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
@@ -97,7 +98,11 @@ mod tests {
             .route(
                 "/control/filtering/set_rules",
                 post(|Json(_b): Json<Value>| async { Json(json!({ "ok": true })) }),
-            );
+            )
+            .layer(from_fn(|req, next| async move {
+                // Extract of AdGuard Home v1.0.3 openapi.yaml, fetched 2026-12-24.
+                mcp_core::test_support::check_published("adguard", "/control", &[], req, next).await
+            }));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -347,7 +352,8 @@ mod tests {
 
     #[tokio::test]
     async fn read_tools_show_their_fields_and_no_secret() {
-        let upstream = MarkedUpstream::spawn(marked_answer, &[]).await;
+        let upstream =
+            MarkedUpstream::spawn_checked(marked_answer, &[], "adguard", "/control", &[]).await;
         let client = Arc::new(AdGuardClient::new_for_test(upstream.base.clone()));
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
