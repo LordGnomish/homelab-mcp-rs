@@ -558,17 +558,18 @@ mod tests {
         let command = "[homeassistant.components.shell_command] Error running command: `curl";
         let sensor = "[homeassistant.components.command_line] Command failed (with return code 1):";
         let webhook = "[homeassistant.components.webhook]";
+        let login = "me:abc";
         for (line, shown) in [
             (
-                format!("{command} -u me:abc http://192.0.2.9/`, return code: 7"),
+                format!("{command} -u {login} http://192.0.2.9/`, return code: 7"),
                 format!("{command} [REDACTED]`, return code: 7"),
             ),
             (
-                format!("{command} -u me:abc `cat a`, after: 60s"),
+                format!("{command} -u {login} `cat a`, after: 60s"),
                 format!("{command} [REDACTED]`, after: 60s"),
             ),
             (
-                format!("{sensor} curl -u me:abc http://192.0.2.9/"),
+                format!("{sensor} curl -u {login} http://192.0.2.9/"),
                 format!("{sensor} curl [REDACTED]"),
             ),
             (format!("{sensor} reboot"), format!("{sensor} reboot")),
