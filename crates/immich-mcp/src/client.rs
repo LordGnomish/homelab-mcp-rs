@@ -7,6 +7,8 @@ use mcp_core::upstream::{kind_for_method, send_json, CallKind, Good};
 use reqwest::Method;
 use serde_json::Value;
 
+use crate::version::{parse_server_version, require_supported};
+
 #[derive(Clone)]
 pub struct ImmichClient {
     http: reqwest::Client,
@@ -91,6 +93,32 @@ impl ImmichClient {
             text: None,
         };
         send_json("Immich", req, kind, good).await
+    }
+
+    /// Reads the Immich version and refuses a release this server is not written for.
+    pub async fn require_supported_version(&self) -> Result<(), McpError> {
+        let raw = self
+            .request(Method::GET, "/api/server/version", &[], None)
+            .await
+            .map_err(|_| McpError::Config("The Immich version could not be read".to_string()))?;
+        let (major, minor, patch) = parse_server_version(&raw)?;
+        require_supported(major, minor, patch)
+    }
+
+    /// Same check as [`Self::require_supported_version`], for the synchronous start of the program.
+    pub fn require_supported_version_at_start(&self) -> Result<(), McpError> {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                tokio::task::block_in_place(|| handle.block_on(self.require_supported_version()))
+            }
+            Err(_) => {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| McpError::Internal(e.to_string()))?;
+                runtime.block_on(self.require_supported_version())
+            }
+        }
     }
 }
 

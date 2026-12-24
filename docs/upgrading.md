@@ -64,7 +64,7 @@ There is nothing to convert, and the new settings can stay. But the old version 
 
 ## 5. Calls that are different
 
-Your assistant learns them from the new list of tools. In prompts, workflows and scripts you have to change them yourself. The calls of adguard, evcc, immich, metrics, paperless, proxmox and teslamate stay the same.
+Your assistant learns them from the new list of tools. In prompts, workflows and scripts you have to change them yourself. The calls of adguard, evcc, metrics, paperless, proxmox and teslamate stay the same.
 
 - **All servers:** an argument that a tool does not know is refused, and so is a number above its limit.
 - **hetzner:** `change_server_protection` is now `enable_server_protection` and `disable_server_protection`. Both take `server_id`, the second one also the exact name of the server in `confirm_server_name`.
@@ -76,6 +76,7 @@ Your assistant learns them from the new list of tools. In prompts, workflows and
 - **proton:** `proton_move_message` and `proton_set_flags` need the `uid_validity` that list, search and get now return. Folder names are written as you see them, `Folders/Übersicht` instead of `Folders/&ANw-bersicht`, also in the setting `PROTON_DRAFTS_MAILBOX`. Each entry in `to` and `cc` is exactly one address.
 - **unifi:** changes of firewall policies need UniFi Network 10.2 or later. `index` is gone. A policy with ports needs `ip_protocol` `TCP`, `UDP` or `TCP_UDP`. A new policy needs a name that its two zones do not have yet. An update that changes nothing is an error.
 - **unifi, `update_switch_port`:** `tagged_vlan_mgmt` takes `"auto"` instead of `"allow_all"`. Its value `custom` and the value `customize` of `forward` are gone. It refuses a VLAN, a network, a profile or a port that does not exist, VLAN settings next to a port profile, and a call that changes nothing.
+- **immich:** the server needs Immich 3.0 through 4.x and does not start on any other version. `list_albums` takes `is_shared` and `is_owned` instead of `shared`. `get_album` no longer takes `without_assets`; the assets come with the album. `get_timeline_buckets` takes `visibility` (`ARCHIVE`, `TIMELINE`, `HIDDEN`, `LOCKED`) instead of `size` and `is_archived`.
 
 ## 6. What your own programs notice
 

@@ -56,10 +56,7 @@ const ALBUM_FIELDS: &[&str] = &[
     "description",
     "albumThumbnailAssetId",
     "shared",
-    "isShared",
     "assetCount",
-    "ownerId",
-    "owner.{id,name,email}",
     "createdAt",
     "updatedAt",
     "startDate",
@@ -67,11 +64,16 @@ const ALBUM_FIELDS: &[&str] = &[
     "lastModifiedAssetTimestamp",
     "hasSharedLink",
     "isActivityEnabled",
+    "isPinned",
     "order",
     "albumUsers.role",
     "albumUsers.user.{id,name,email}",
     "contributorCounts.{userId,assetCount}",
 ];
+/// How many album assets one `get_album` answer may hold. The rest is reported as cut off.
+const MAX_ALBUM_ASSETS: usize = 1000;
+const ALBUM_ASSET_PAGE: i64 = 100;
+const MAX_ALBUM_ASSET_PAGES: i64 = 20;
 const ASSET_FIELDS: &[&str] = &[
     "id",
     "type",
@@ -210,11 +212,13 @@ impl ToolHandler for ListAlbumsTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "list_albums".to_string(),
-            description: "List Immich albums (optionally filtered by shared status).".to_string(),
+            description: "List Immich albums (optionally filtered by shared status and ownership)."
+                .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "shared": { "type": "boolean" }
+                    "is_shared": { "type": "boolean" },
+                    "is_owned": { "type": "boolean" }
                 }
             }),
             annotations: ToolAnnotations::read_only(),
@@ -223,8 +227,11 @@ impl ToolHandler for ListAlbumsTool {
 
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let mut query = Vec::new();
-        if let Some(shared) = opt_bool(&args, "shared")? {
-            query.push(("shared".to_string(), shared.to_string()));
+        if let Some(shared) = opt_bool(&args, "is_shared")? {
+            query.push(("isShared".to_string(), shared.to_string()));
+        }
+        if let Some(owned) = opt_bool(&args, "is_owned")? {
+            query.push(("isOwned".to_string(), owned.to_string()));
         }
         let raw = self
             .0
@@ -246,8 +253,7 @@ impl ToolHandler for GetAlbumTool {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "album_id": { "type": "string", "description": "Album UUID" },
-                    "without_assets": { "type": "boolean", "default": false }
+                    "album_id": { "type": "string", "description": "Album UUID" }
                 },
                 "required": ["album_id"]
             }),
@@ -257,19 +263,91 @@ impl ToolHandler for GetAlbumTool {
 
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let id = validate_uuid(req_str(&args, "album_id")?, "album_id")?;
-        let mut query = Vec::new();
-        if let Some(wa) = opt_bool(&args, "without_assets")? {
-            query.push(("withoutAssets".to_string(), wa.to_string()));
-        }
         let path = format!("/api/albums/{id}");
-        let raw = self.0.request(Method::GET, &path, &query, None).await?;
-        Ok(project_named_list(
-            raw,
-            "assets",
-            ASSET_FIELDS,
-            ALBUM_FIELDS,
-        ))
+        let raw = self.0.request(Method::GET, &path, &[], None).await?;
+        if raw.get("id").and_then(|v| v.as_str()).is_none() {
+            return Err(McpError::Upstream {
+                status: 502,
+                message: "Immich did not return the album".to_string(),
+            });
+        }
+        let mut album = project(raw, ALBUM_FIELDS);
+        let (assets, truncated) = album_assets(&self.0, &id).await?;
+        let shown = project(Value::Array(assets), ASSET_FIELDS);
+        if let Some(obj) = album.as_object_mut() {
+            obj.insert("assets".to_string(), shown);
+            obj.insert("assetsTruncated".to_string(), json!(truncated));
+        }
+        Ok(album)
     }
+}
+
+/// Album answers no longer carry `assets`. Immich 3 says to load them with metadata search.
+async fn album_assets(
+    client: &ImmichClient,
+    album_id: &str,
+) -> Result<(Vec<Value>, bool), McpError> {
+    let mut items = Vec::new();
+    let mut page: i64 = 1;
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_ALBUM_ASSET_PAGES {
+        let mut body = Map::new();
+        body.insert("albumIds".to_string(), json!([album_id]));
+        body.insert("size".to_string(), json!(ALBUM_ASSET_PAGE));
+        body.insert("withExif".to_string(), json!(true));
+        body.insert("withPeople".to_string(), json!(true));
+        if let Some(next) = cursor.as_deref() {
+            body.insert("cursor".to_string(), json!(next));
+        } else if page > 1 {
+            body.insert("page".to_string(), json!(page));
+        }
+        let payload = Value::Object(body);
+        let raw = client
+            .request(Method::POST, "/api/search/metadata", &[], Some(&payload))
+            .await?;
+        let page_items = raw
+            .pointer("/assets/items")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| McpError::Upstream {
+                status: 502,
+                message: "Immich did not return the album assets".to_string(),
+            })?;
+        for item in page_items {
+            if items.len() >= MAX_ALBUM_ASSETS {
+                return Ok((items, true));
+            }
+            items.push(item.clone());
+        }
+        if let Some(next) = raw
+            .pointer("/assets/nextCursor")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            cursor = Some(next.to_string());
+            continue;
+        }
+        if let Some(next) = next_page_token(raw.pointer("/assets/nextPage")) {
+            page = next;
+            cursor = None;
+            continue;
+        }
+        return Ok((items, false));
+    }
+    Ok((items, true))
+}
+
+fn next_page_token(value: Option<&Value>) -> Option<i64> {
+    let value = value?;
+    if value.is_null() {
+        return None;
+    }
+    if let Some(n) = value.as_i64() {
+        return (n > 1).then_some(n);
+    }
+    value
+        .as_str()
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|n| *n > 1)
 }
 
 // 6. search_assets
@@ -372,7 +450,7 @@ impl ToolHandler for SearchAssetsTool {
             raw,
             "assets.items",
             ASSET_FIELDS,
-            &["{assets,albums}.{total,count}", "assets.nextPage"],
+            &["assets.{total,count,nextPage,nextCursor}"],
         ))
     }
 }
@@ -444,12 +522,14 @@ impl ToolHandler for GetTimelineBucketsTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "get_timeline_buckets".to_string(),
-            description: "Fetch Immich timeline buckets grouped by MONTH or DAY.".to_string(),
+            description: "Fetch Immich timeline buckets, grouped by month.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "size": { "type": "string", "enum": ["MONTH", "DAY"], "default": "MONTH" },
-                    "is_archived": { "type": "boolean" }
+                    "visibility": {
+                        "type": "string",
+                        "enum": ["ARCHIVE", "TIMELINE", "HIDDEN", "LOCKED"]
+                    }
                 }
             }),
             annotations: ToolAnnotations::read_only(),
@@ -457,15 +537,14 @@ impl ToolHandler for GetTimelineBucketsTool {
     }
 
     async fn call(&self, args: Value) -> Result<Value, McpError> {
-        let size = opt_str(&args, "size")?.unwrap_or("MONTH");
-        if size != "MONTH" && size != "DAY" {
-            return Err(McpError::Validation(
-                "size must be 'MONTH' or 'DAY'".to_string(),
-            ));
-        }
-        let mut query = vec![("size".to_string(), size.to_string())];
-        if let Some(arch) = opt_bool(&args, "is_archived")? {
-            query.push(("isArchived".to_string(), arch.to_string()));
+        let mut query = Vec::new();
+        if let Some(visibility) = opt_str(&args, "visibility")? {
+            if !matches!(visibility, "ARCHIVE" | "TIMELINE" | "HIDDEN" | "LOCKED") {
+                return Err(McpError::Validation(
+                    "visibility must be ARCHIVE, TIMELINE, HIDDEN, or LOCKED".to_string(),
+                ));
+            }
+            query.push(("visibility".to_string(), visibility.to_string()));
         }
         let raw = self
             .0
