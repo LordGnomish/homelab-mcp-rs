@@ -755,7 +755,8 @@ mod tests {
             .await
             .unwrap();
 
-        let calls = mock.calls.lock().unwrap().clone();
+        let mut calls = mock.calls.lock().unwrap().clone();
+        calls.retain(|call| !call.starts_with("GET "));
         assert_eq!(calls.len(), 15);
         assert!(calls.contains(&"POST /api/loadpoints/1/mode/minpv".to_string()));
         assert!(calls.contains(&"DELETE /api/loadpoints/1/vehicle".to_string()));
@@ -763,14 +764,39 @@ mod tests {
         assert!(calls.contains(&"POST /api/batterydischargecontrol/true".to_string()));
 
         let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
-        let audit_lines: Vec<&str> = audit_contents.lines().collect();
+        let audit_lines: Vec<&str> = audit_contents.lines().filter(is_result).collect();
         assert_eq!(audit_lines.len(), 15);
         for line in audit_lines {
             let parsed: Value = serde_json::from_str(line).unwrap();
             assert_eq!(parsed["service"], SERVICE_NAME);
             assert_eq!(parsed["outcome"], "ok");
+            if parsed["tool"] == "set_battery_grid_charge_limit" {
+                assert_eq!(parsed["details"]["old"], 0.15);
+            }
         }
         let _ = std::fs::remove_file(&audit_path);
+    }
+
+    /// The `intent` lines belong to one table for all servers.
+    fn is_result(line: &&str) -> bool {
+        !line.contains("\"phase\":\"intent\"")
+    }
+
+    #[tokio::test]
+    async fn a_login_without_an_answer_means_that_nothing_was_sent() {
+        let (base_url, ..) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
+        let client = EvccClient::new(EvccConfig {
+            base_url,
+            api_token: None,
+            password: Some("example-password".to_string()),
+            tls_fingerprint: None,
+            timeout_secs: 5,
+            read_only: false,
+        });
+        let sent = client.unwrap();
+        let sent = sent.request(reqwest::Method::POST, "/api/prioritysoc/50", &[], false);
+        let error = sent.await.unwrap_err();
+        assert!(matches!(error, mcp_core::error::McpError::NotSent(_)));
     }
 
     #[tokio::test]
@@ -997,7 +1023,8 @@ mod tests {
         assert_eq!(clear_resp["status"], "ok");
         assert_eq!(clear_resp["result"]["result"], json!([]));
 
-        let calls = mock.calls.lock().unwrap().clone();
+        let mut calls = mock.calls.lock().unwrap().clone();
+        calls.retain(|call| !call.starts_with("GET "));
         assert_eq!(
             calls,
             vec![
@@ -1014,7 +1041,7 @@ mod tests {
         assert_eq!(bodies[1].1, json!([]));
 
         let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
-        let audit_lines: Vec<&str> = audit_contents.lines().collect();
+        let audit_lines: Vec<&str> = audit_contents.lines().filter(is_result).collect();
         assert_eq!(audit_lines.len(), 2);
         for line in audit_lines {
             let parsed: Value = serde_json::from_str(line).unwrap();

@@ -27,12 +27,14 @@ const LEFT_OUT: &str = "\0left_out";
 const MAX_NAME: usize = 100;
 const MAX_NAMES: usize = 3000;
 
-const SECRET_WORDS: &str =
-    "passwords?|passwd|passphrases?|psk|secrets?|token|credentials?|cookies?";
+const SECRET_WORDS: &str = "passwords?|passwd|passphrases?|psk|secrets?|token|credentials?|cookies?\
+    |passwort|kennwort|geheimzahl|(api|netzwerk|wlan)_?schl(ü|ue?)ssel|[sş]ifre(si)?|parola(s[iı])?|kodu";
 /// A `key` after one of these words is a secret, also in one word such as `sshkey`. Not `monkey`.
 const SECRET_KEYS: &str = "access|api|app|auth|encryption|host|license|master|private|public|secret|session|shared|ssh|wg";
-/// Only as whole words. Not `mapping`, `spinning` or `status_code`.
-const SECRET_SHORT_WORDS: &str = "pwd|passcode|pin_?code|pin|t?otp|session_?id|webhook_?(id|url)|(access|alarm|door|lock|security|unlock|user)_?code";
+/// Only as whole words. Not `mapping`, `spin` or `status_code`.
+const SECRET_SHORT_WORDS: &str = "pwd|passcode|pin_?code|([^_]*[^s_])?pin|t?otp|session_?id|webhook_?(id|url)|(access|alarm|door|lock|security|unlock|user)_?code";
+/// A name that ends in `code` is a secret, but not after one of these words.
+const EVERYDAY_CODES: &str = "status|state|error|err|fault|warning|exit|ret|return|response|result|reason|event|type|country|currency|language|region|area|postal|post|zip|bar|qr|source|colou?r|weather|condition|icon|product|trans|uni|en|de";
 
 fn static_regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("static regex")
@@ -42,9 +44,16 @@ fn static_regex(pattern: &str) -> Regex {
 /// `total_tokens` and `keyboard` pass. `more` is what counts only in one of these places.
 fn secret_names(more: &str) -> Regex {
     static_regex(&format!(
-        r"({SECRET_WORDS}|({SECRET_KEYS})_?key|(^|_)({SECRET_SHORT_WORDS}))\d*(_|$)|(^|_)(pass|authorization)$|{more}"
+        r"({SECRET_WORDS}|({SECRET_KEYS})_?key|(^|_)({SECRET_SHORT_WORDS}))\d*(_|$)|(^|_)(pass|authorization)$|codes?_?\d*$|{more}"
     ))
 }
+
+/// `code` alone is the number of an error. A low pass is a filter.
+static EVERYDAY: LazyLock<Regex> = LazyLock::new(|| {
+    static_regex(&format!(
+        r"^_*code_*$|(^|_)(({EVERYDAY_CODES})_?codes?_?\d*|(low|high|by)_pass)$"
+    ))
+});
 
 /// `wifiPassword`, `wifi-password` and `WIFI password` are all `wifi_password`.
 fn words_of(name: &str) -> String {
@@ -56,7 +65,9 @@ fn words_of(name: &str) -> String {
         if c.is_uppercase() && (last.is_lowercase() || last.is_uppercase() && next_is_lower) {
             words.push('_');
         }
-        words.extend(if c.is_alphanumeric() { c } else { '_' }.to_lowercase());
+        // The small letter of `İ` is an `i` with a mark of its own.
+        let small = if c.is_alphanumeric() { c } else { '_' }.to_lowercase();
+        words.extend(small.filter(|c| *c != '\u{307}'));
         last = c;
     }
     // The number of links without a password is no password.
@@ -68,7 +79,8 @@ static FIELD: LazyLock<Regex> = LazyLock::new(|| secret_names(r"_key\d*(_|$)"));
 
 /// True when a name names a secret.
 pub fn names_a_secret(name: &str) -> bool {
-    FIELD.is_match(&words_of(name))
+    let words = words_of(name);
+    FIELD.is_match(&words) && !EVERYDAY.is_match(&words)
 }
 
 /// True when a field must not be shown. UniFi starts the names of its secrets with `x_`. That there
@@ -76,6 +88,14 @@ pub fn names_a_secret(name: &str) -> bool {
 pub fn field_is_secret(name: &str, value: &Value) -> bool {
     let has_none = value.is_null() || value.is_boolean() || value == "";
     !has_none && (name.starts_with("x_") || name.starts_with("X_") || names_a_secret(name))
+}
+
+/// In a call, and as the name of a helper, `code` alone opens a lock. So it counts as a PIN there.
+pub fn in_a_call(name: &str) -> &str {
+    match words_of(name).trim_matches('_') {
+        "code" => "pin",
+        _ => name,
+    }
 }
 
 /// Hides the password and the secret parameters of every URL in a text.
@@ -100,7 +120,8 @@ fn hide_in_urls(text: &str) -> String {
     });
     PARAMETER
         .replace_all(&text, |found: &Captures| {
-            if SECRET.is_match(&words_of(&found[2])) {
+            let words = words_of(&found[2]);
+            if SECRET.is_match(&words) && !EVERYDAY.is_match(&words) {
                 format!("{}{}={REDACTED}", &found[1], &found[2])
             } else {
                 found[0].to_string()
@@ -150,7 +171,7 @@ pub fn secret_values(value: &Value) -> Vec<&str> {
     let names_the_secret = |name: &str| {
         let words = words_of(name);
         let last = FIELD.find_iter(&words).last();
-        last.is_some_and(|found| found.end() == words.len())
+        last.is_some_and(|found| found.end() == words.len()) && !EVERYDAY.is_match(&words)
     };
     match value {
         Value::Object(map) => map
@@ -390,12 +411,15 @@ mod tests {
             x-api-key API_KEY apiKey public_key wgPrivateKey preSharedKey syslog_key ssh_key \
             authkey sshkey access_token guestToken X-Plex-Token client_secret SecretValue \
             credentials session_cookie sessionId webhook_id webhook_url pin wifi_pin pin_code \
-            PINCode pincode pwd mqtt_pass passcode otp totp unlock_code Authorization \
-            proxy-authorization";
+            PINCode pincode doorpin pwd mqtt_pass passcode otp totp unlock_code gate_code code_1 \
+            codes Zugangscode Haustür-Code Authorization proxy-authorization WLAN-Passwort \
+            Kennwort Geheimzahl Netzwerkschlüssel wlan_schlussel Kapı-şifresi KAPI-ŞİFRESİ \
+            wifi_sifre Parola alarm_kodu";
         let kept = "key key_id keys send_keys ssh_keys keyspace keyboard keypad_lockout monkey \
             hockey-tablet keyvalueservice.icloud.com total_tokens tokenized secretary spinning \
-            mapping bypass pass_count passwordless num_shares_link_no_password xPosition \
-            sessionEnergy status_code country_code authorizationMethod";
+            spin mapping bypass low_pass pass_count passwordless num_shares_link_no_password \
+            xPosition sessionEnergy status_code country_code errorCode2 zipcode barcode qr_codes \
+            code_format decode authorizationMethod";
         let is_hidden = |name: &str| {
             let field = json!({ name: "abc" });
             let log = AuditLogger::redact_value(&field);
@@ -470,7 +494,7 @@ mod tests {
         let link = json!({ "text": "https://example.com/t?trackingKey=1&projectKey=a&sort_key=b&turkey=c" });
         assert_eq!(shown(link.clone()).0, link);
         for plain in [
-            "https://192.0.2.9:8080/a?page=2&sort=name",
+            "https://192.0.2.9:8080/a?page=2&sort=name&country_code=a&code=b",
             "mail me@example.com? a=b",
             r#"{"url":"http://nas.example.com:5000","mail":"me@example.com"}"#,
             "cannot connect to http://192.0.2.9:8006",
@@ -479,6 +503,9 @@ mod tests {
             "http://[2001:db8::1]:8006",
             r#"password=[REDACTED], token: null, 'pin': None, "psk": "", otp=true, pwd=false, pass=''"#,
             "total_tokens: 5, key: a, required key 'password' not provided, secrets.yaml:5: bad",
+            "/[?&]code=[0-9]+/$important",
+            "zip_code=12345 barcode=4006381333931 status code: 404",
+            "mapping=old->new opinion: good spinning=true",
         ] {
             assert_eq!(hide_secrets_in_text(plain), plain);
         }
@@ -507,8 +534,8 @@ mod tests {
             ("ping: 5 ms, pin: 1234", "ping: 5 ms, pin: [REDACTED]"),
             ("X-Api-Key: abc", "X-Api-Key: [REDACTED]"),
             (
-                "GET /v1?access_token=abc&x=1 failed",
-                "GET /v1?access_token=[REDACTED]&x=1 failed",
+                "GET /v1?access_token=abc&gate_code=abc&x=1 failed",
+                "GET /v1?access_token=[REDACTED]&gate_code=[REDACTED]&x=1 failed",
             ),
             (
                 "-H 'Authorization: Token abc' /cgi?user=me&pass=abc&x=1",

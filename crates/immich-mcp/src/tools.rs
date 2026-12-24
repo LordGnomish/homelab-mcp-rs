@@ -521,29 +521,18 @@ impl ToolHandler for CreateAlbumTool {
         }
 
         let payload = Value::Object(body);
+        let change = json!({ "old": Value::Null, "new": payload });
+        let ticket = self
+            .0
+            .audit()
+            .intent("create_album", &name, "post_album", change)
+            .await?;
         let res = self
             .0
             .request(Method::POST, "/api/albums", &[], Some(&payload))
             .await;
-
-        match res {
-            Ok(data) => {
-                self.0
-                    .audit()
-                    .log("create_album", &name, "post_album", "ok", &payload);
-                Ok(data)
-            }
-            Err(e) => {
-                self.0.audit().log(
-                    "create_album",
-                    &name,
-                    "post_album",
-                    "error",
-                    &json!({ "error": e.to_string() }),
-                );
-                Err(e)
-            }
-        }
+        ticket.done(&res, Value::Null).await;
+        res
     }
 }
 
@@ -573,34 +562,52 @@ impl ToolHandler for AddAssetsToAlbumTool {
         let asset_ids = validate_uuid_array(&args, "asset_ids", 500)?;
         let payload = json!({ "ids": asset_ids });
         let path = format!("/api/albums/{album_id}/assets");
-        let res = self
+        // Only the answer says which of them were in the album before.
+        let change = json!({ "old": "unknown", "new": payload });
+        let ticket = self
+            .0
+            .audit()
+            .intent("add_assets_to_album", &album_id, "put_album_assets", change)
+            .await?;
+        let answer = self
             .0
             .request(Method::PUT, &path, &[], Some(&payload))
             .await;
-
-        match res {
-            Ok(data) => {
-                self.0.audit().log(
-                    "add_assets_to_album",
-                    &album_id,
-                    "put_album_assets",
-                    "ok",
-                    &json!({ "count": asset_ids.len() }),
-                );
-                Ok(data)
-            }
-            Err(e) => {
-                self.0.audit().log(
-                    "add_assets_to_album",
-                    &album_id,
-                    "put_album_assets",
-                    "error",
-                    &json!({ "error": e.to_string() }),
-                );
-                Err(e)
-            }
-        }
+        let there = answer.as_ref().ok().and_then(already_there);
+        let res = answer.and_then(all_added);
+        ticket.done(&res, there.unwrap_or_default()).await;
+        res
     }
+}
+
+/// Who takes the call back has to leave these assets in the album.
+fn already_there(answer: &Value) -> Option<Value> {
+    let entries = answer.as_array()?.iter();
+    let there = entries.filter(|e| e["error"] == "duplicate");
+    let there: Vec<&Value> = there.map(|e| &e["id"]).collect();
+    Some(json!({ "already_there": there }))
+}
+
+/// Immich answers 200 with one entry per asset. An asset that was in the album before is fine.
+fn all_added(answer: Value) -> Result<Value, McpError> {
+    let Some(entries) = answer.as_array() else {
+        let message = "Immich did not say which assets were added";
+        return Err(McpError::Internal(message.to_string()));
+    };
+    let refused = |e: &&Value| e["success"] == false && e["error"] != "duplicate";
+    let refused: Vec<&Value> = entries.iter().filter(refused).collect();
+    if refused.is_empty() {
+        return Ok(answer);
+    }
+    Err(McpError::Upstream {
+        status: 200,
+        message: format!(
+            "{} of {} assets were not added: {}",
+            refused.len(),
+            entries.len(),
+            json!(refused)
+        ),
+    })
 }
 
 pub fn register_all(registry: &mut ToolRegistry, client: Arc<ImmichClient>) {
@@ -614,4 +621,15 @@ pub fn register_all(registry: &mut ToolRegistry, client: Arc<ImmichClient>) {
     registry.register(GetTimelineBucketsTool(Arc::clone(&client)));
     registry.register(CreateAlbumTool(Arc::clone(&client)));
     registry.register(AddAssetsToAlbumTool(client));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_an_entry_per_asset_nobody_knows_what_was_added() {
+        assert!(!all_added(Value::Null).unwrap_err().is_final());
+        assert!(all_added(json!([{ "id": "a", "success": true }])).is_ok());
+    }
 }

@@ -240,7 +240,15 @@ async fn send_json(
     if !answer.success() {
         return Err(mcp_core::upstream::status_error(&answer));
     }
-    mcp_core::upstream::parse_json(&answer, kind, serde_json::json!({ "ok": true }))
+    let parsed = mcp_core::upstream::parse_json(&answer, kind, serde_json::json!({ "ok": true }))?;
+    // The older part of the API can say no inside a 200.
+    if parsed.pointer("/meta/rc").and_then(Value::as_str) == Some("error") {
+        return Err(McpError::Upstream {
+            status: answer.status,
+            message: format!("the gateway refused: {}", parsed["meta"]["msg"]),
+        });
+    }
+    Ok(parsed)
 }
 
 #[async_trait]

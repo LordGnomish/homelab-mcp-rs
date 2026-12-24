@@ -36,9 +36,40 @@ impl Answer {
     }
 }
 
+/// What to say when no answer came. Nothing was sent only if there was no connection.
+pub fn no_answer(upstream: &str, e: &reqwest::Error) -> McpError {
+    if e.is_connect() {
+        return McpError::NotSent(format!("{upstream} cannot be reached"));
+    }
+    let message = if e.is_timeout() {
+        "did not answer in time"
+    } else {
+        "ended the connection without an answer"
+    };
+    McpError::Upstream {
+        status: 504,
+        message: format!("{upstream} {message}"),
+    }
+}
+
+/// Whether the end of a write is certain: nothing was sent, or the upstream said no. After a
+/// server error, a broken answer or none at all the change may have been made.
+pub fn is_final(error: &McpError) -> bool {
+    match error {
+        McpError::Upstream { status, .. } => {
+            matches!(status, 200..=299 | 400..=407 | 409..=499)
+        }
+        McpError::Internal(_) => false,
+        _ => true,
+    }
+}
+
 /// Send the request and read the answer. A cut-off or too large body is an error.
 pub async fn send(req: reqwest::RequestBuilder, kind: CallKind) -> Result<Answer, McpError> {
-    let mut resp = req.send().await.map_err(|e| transport_error(e, kind))?;
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| no_answer("the upstream", &e))?;
     let status = resp.status();
     let set_cookie = resp
         .headers()
@@ -47,7 +78,7 @@ pub async fn send(req: reqwest::RequestBuilder, kind: CallKind) -> Result<Answer
         .map(str::to_string);
     let expected = resp.content_length();
     if expected.is_some_and(|len| len > MAX_ANSWER_BYTES as u64) {
-        return Err(too_large(kind, status.as_u16()));
+        return Err(too_large(kind));
     }
 
     let mut buf = Vec::new();
@@ -55,19 +86,19 @@ pub async fn send(req: reqwest::RequestBuilder, kind: CallKind) -> Result<Answer
         match read_chunk(&mut resp).await {
             Ok(Some(chunk)) => {
                 if buf.len().saturating_add(chunk.len()) > MAX_ANSWER_BYTES {
-                    return Err(too_large(kind, status.as_u16()));
+                    return Err(too_large(kind));
                 }
                 buf.extend_from_slice(&chunk);
             }
             Ok(None) => break,
-            Err(_) => return Err(cut_off(kind, status.as_u16())),
+            Err(_) => return Err(cut_off(kind)),
         }
     }
     if expected.is_some_and(|len| (buf.len() as u64) < len) {
-        return Err(cut_off(kind, status.as_u16()));
+        return Err(cut_off(kind));
     }
 
-    let text = String::from_utf8(buf).map_err(|_| wrong_format(kind, status.as_u16()))?;
+    let text = String::from_utf8(buf).map_err(|_| wrong_format(kind))?;
     Ok(Answer {
         status: status.as_u16(),
         ok: status.is_success(),
@@ -87,17 +118,22 @@ pub fn parse_json(answer: &Answer, kind: CallKind, empty: Value) -> Result<Value
     let trimmed = answer.text.trim();
     if trimmed.is_empty() {
         return match kind {
-            CallKind::Read => Err(empty_read(answer.status)),
+            CallKind::Read => Err(empty_read()),
             CallKind::Write | CallKind::Health => Ok(empty),
         };
     }
-    serde_json::from_str(trimmed).map_err(|_| wrong_format(kind, answer.status))
+    match serde_json::from_str(trimmed) {
+        Ok(value) => Ok(value),
+        // A write or a health check may answer with plain text, as it did before.
+        Err(_) if kind != CallKind::Read => Ok(empty),
+        Err(_) => Err(wrong_format(kind)),
+    }
 }
 
 /// Text of a successful answer. Empty is an error for a read.
 pub fn parse_text(answer: &Answer, kind: CallKind) -> Result<String, McpError> {
     if answer.text.trim().is_empty() && kind == CallKind::Read {
-        return Err(empty_read(answer.status));
+        return Err(empty_read());
     }
     Ok(answer.text.clone())
 }
@@ -128,42 +164,30 @@ pub fn short_text(text: &str, status: u16) -> String {
     }
 }
 
-fn transport_error(e: reqwest::Error, kind: CallKind) -> McpError {
-    let message = if e.is_timeout() {
-        maybe_write(kind, "the upstream did not answer in time")
-    } else {
-        maybe_write(kind, "no complete answer from the upstream")
-    };
+fn cut_off(kind: CallKind) -> McpError {
     McpError::Upstream {
-        status: if e.is_timeout() { 504 } else { 502 },
-        message,
-    }
-}
-
-fn cut_off(kind: CallKind, status: u16) -> McpError {
-    McpError::Upstream {
-        status: if status == 0 { 502 } else { status },
+        status: 502,
         message: maybe_write(kind, "the answer was cut off"),
     }
 }
 
-fn too_large(kind: CallKind, status: u16) -> McpError {
+fn too_large(kind: CallKind) -> McpError {
     McpError::Upstream {
-        status: if status == 0 { 502 } else { status },
+        status: 502,
         message: maybe_write(kind, "the answer is larger than the limit"),
     }
 }
 
-fn wrong_format(kind: CallKind, status: u16) -> McpError {
+fn wrong_format(kind: CallKind) -> McpError {
     McpError::Upstream {
-        status,
+        status: 502,
         message: maybe_write(kind, "the answer is not in the expected format"),
     }
 }
 
-fn empty_read(status: u16) -> McpError {
+fn empty_read() -> McpError {
     McpError::Upstream {
-        status,
+        status: 502,
         message: "the answer is empty".to_string(),
     }
 }
@@ -219,9 +243,12 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            err.to_string().contains("cut off") || err.to_string().contains("no complete answer"),
+            err.to_string().contains("cut off")
+                || err.to_string().contains("without an answer")
+                || err.to_string().contains("no complete answer"),
             "{err}"
         );
+        assert!(!is_final(&err), "{err}");
     }
 
     #[tokio::test]
@@ -259,13 +286,21 @@ mod tests {
         assert!(parse_json(&answer, CallKind::Read, Value::Null).is_err());
         assert!(parse_json(&answer, CallKind::Write, Value::Null).is_ok());
         assert!(parse_json(&answer, CallKind::Health, Value::Null).is_ok());
+        let plain = Answer {
+            status: 200,
+            ok: true,
+            text: "OK".to_string(),
+            set_cookie: None,
+        };
+        assert!(parse_json(&plain, CallKind::Read, Value::Null).is_err());
+        assert!(parse_json(&plain, CallKind::Write, Value::Null).is_ok());
     }
 
     #[test]
     fn a_write_error_says_the_change_may_have_been_made() {
-        let err = cut_off(CallKind::Write, 200);
+        let err = cut_off(CallKind::Write);
         assert!(err.to_string().contains("may have been made"), "{err}");
-        let err = cut_off(CallKind::Read, 200);
+        let err = cut_off(CallKind::Read);
         assert!(!err.to_string().contains("may have been made"), "{err}");
     }
 
@@ -275,5 +310,23 @@ mod tests {
         let short = short_text(&text, 500);
         assert!(!short.contains("super-secret"), "{short}");
         assert!(short.len() < 300, "{short}");
+    }
+
+    #[test]
+    fn is_final_is_the_only_rule_for_error_or_unknown() {
+        assert!(is_final(&McpError::NotSent("gone".into())));
+        assert!(is_final(&McpError::Upstream {
+            status: 404,
+            message: "no".into()
+        }));
+        assert!(!is_final(&McpError::Upstream {
+            status: 502,
+            message: "cut off".into()
+        }));
+        assert!(!is_final(&McpError::Upstream {
+            status: 504,
+            message: "late".into()
+        }));
+        assert!(!is_final(&McpError::Internal("broken".into())));
     }
 }

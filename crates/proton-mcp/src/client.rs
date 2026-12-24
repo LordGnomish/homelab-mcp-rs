@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mcp_core::audit::AuditLogger;
+use mcp_core::audit::{old_value, AuditLogger, AuditTicket};
 use mcp_core::error::McpError;
 use mcp_core::server::HealthProbe;
 use rustls::ClientConfig;
@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::config::{build_tls_client_config, ProtonConfig};
 use crate::imap::{
     DraftResult, FlagsResult, FullMessage, ImapSession, ListedMessages, MailboxInfo,
-    MoveManyResult, MoveResult, SearchCriteria,
+    MoveManyResult, SearchCriteria,
 };
 use crate::validate::build_rfc5322_draft;
 
@@ -119,129 +119,48 @@ impl ProtonClient {
         }
 
         let rfc5322 = build_rfc5322_draft(from, to, cc, subject, body, in_reply_to)?;
-        let audit_details = json!({
-            "mailbox": drafts_mailbox,
-            "from": from,
-            "to": to,
-            "cc": cc,
-            "subject_len": subject.len(),
-            "body_bytes": body.len(),
-            "has_in_reply_to": in_reply_to.is_some(),
+        let change = json!({
+            "old": Value::Null,
+            "new": {
+                "mailbox": drafts_mailbox,
+                "from": from,
+                "to": to,
+                "cc": cc,
+                "subject_len": subject.len(),
+                "body_bytes": body.len(),
+                "has_in_reply_to": in_reply_to.is_some(),
+            },
         });
+        let ticket = self
+            .audit
+            .intent(
+                "proton_create_draft",
+                drafts_mailbox,
+                "append_draft",
+                change,
+            )
+            .await?;
 
         let mut session = match self.connect().await {
             Ok(s) => s,
-            Err(e) => {
-                self.audit.log(
-                    "proton_create_draft",
-                    drafts_mailbox,
-                    "append_draft",
-                    "error",
-                    &json!({ "request": audit_details, "error": e.to_string() }),
-                );
-                return Err(e);
-            }
+            Err(e) => return not_sent(ticket, e).await,
         };
-
         let res = session.append_draft(drafts_mailbox, &rfc5322).await;
-        session.logout().await;
-
         match &res {
-            Ok(r) => self.audit.log(
-                "proton_create_draft",
-                drafts_mailbox,
-                "append_draft",
-                "success",
-                &json!({
-                    "request": audit_details,
-                    "uid": r.uid,
-                    "uid_validity": r.uid_validity,
-                }),
-            ),
-            Err(e) => self.audit.log(
-                "proton_create_draft",
-                drafts_mailbox,
-                "append_draft",
-                "error",
-                &json!({ "request": audit_details, "error": e.to_string() }),
-            ),
-        }
-
-        res
-    }
-
-    pub async fn move_message(
-        &self,
-        source_mailbox: &str,
-        uid: u32,
-        uid_validity: u32,
-        destination_mailbox: &str,
-    ) -> Result<MoveResult, McpError> {
-        if self.config.read_only {
-            return Err(McpError::Forbidden(
-                "Write tools are disabled while the server is read-only".to_string(),
-            ));
-        }
-
-        let target = format!("{source_mailbox}:{uid}");
-        let audit_details = json!({
-            "source_mailbox": source_mailbox,
-            "destination_mailbox": destination_mailbox,
-            "uid": uid,
-            "uid_validity": uid_validity,
-        });
-
-        let mut session = match self.connect().await {
-            Ok(s) => s,
-            Err(e) => {
-                self.audit.log(
-                    "proton_move_message",
-                    &target,
-                    "uid_move",
-                    "error",
-                    &json!({ "request": audit_details, "error": e.to_string() }),
-                );
-                return Err(e);
+            Ok(r) => {
+                let stored = json!({ "uid": r.uid, "uid_validity": r.uid_validity });
+                ticket.result("success", stored).await;
             }
-        };
-
-        let res = session
-            .move_message(source_mailbox, uid, uid_validity, destination_mailbox)
-            .await;
-        session.logout().await;
-
-        match &res {
-            Ok(r) if r.moved => self.audit.log(
-                "proton_move_message",
-                &target,
-                "uid_move",
-                "success",
-                &audit_details,
-            ),
-            Ok(r) => self.audit.log(
-                "proton_move_message",
-                &target,
-                "uid_move",
-                "error",
-                &json!({
-                    "request": audit_details,
-                    "error": r.error.as_deref().unwrap_or("the message is still in the source mailbox"),
-                }),
-            ),
-            Err(e) => self.audit.log(
-                "proton_move_message",
-                &target,
-                "uid_move",
-                "error",
-                &json!({ "request": audit_details, "error": e.to_string() }),
-            ),
+            Err(_) => ticket.done(&res, Value::Null).await,
         }
-
+        session.logout().await;
         res
     }
 
+    /// Moves one message or many. `tool` is the name for the log.
     pub async fn move_messages(
         &self,
+        tool: &str,
         source_mailbox: &str,
         uids: &[u32],
         uid_validity: u32,
@@ -253,74 +172,44 @@ impl ProtonClient {
             ));
         }
 
-        let target = format!("{source_mailbox}:{}uids", uids.len());
-        let audit_details = json!({
-            "source_mailbox": source_mailbox,
-            "destination_mailbox": destination_mailbox,
-            "count": uids.len(),
-            "uids": uids,
-            "uid_validity": uid_validity,
+        let target = match uids {
+            [uid] => format!("{source_mailbox}:{uid}"),
+            _ => format!("{source_mailbox}:{}uids", uids.len()),
+        };
+        let change = json!({
+            "old": { "mailbox": source_mailbox, "uids": uids, "uid_validity": uid_validity },
+            // The messages get new UIDs there.
+            "new": { "mailbox": destination_mailbox },
         });
+        let ticket = self.audit.intent(tool, &target, "uid_move", change).await?;
 
         let mut session = match self.connect().await {
             Ok(s) => s,
-            Err(e) => {
-                self.audit.log(
-                    "proton_move_messages",
-                    &target,
-                    "uid_move_batch",
-                    "error",
-                    &json!({ "request": audit_details, "error": e.to_string() }),
-                );
-                return Err(e);
-            }
+            Err(e) => return not_sent(ticket, e).await,
         };
-
         let res = session
             .move_messages(source_mailbox, uids, uid_validity, destination_mailbox)
             .await;
-        session.logout().await;
-
+        // An error comes only from the steps before the first move command.
+        let res = res.map_err(McpError::before_write);
         match &res {
-            Ok(r) if r.moved => self.audit.log(
-                "proton_move_messages",
-                &target,
-                "uid_move_batch",
-                "success",
-                &json!({
-                    "source_mailbox": source_mailbox,
-                    "destination_mailbox": destination_mailbox,
-                    "uid_validity": uid_validity,
-                    "count": r.moved_count,
-                    "moved_uids": r.moved_uids,
-                    "unmoved_uids": r.unmoved_uids,
-                }),
-            ),
-            Ok(r) => self.audit.log(
-                "proton_move_messages",
-                &target,
-                "uid_move_batch",
-                "error",
-                &json!({
-                    "source_mailbox": source_mailbox,
-                    "destination_mailbox": destination_mailbox,
-                    "uid_validity": uid_validity,
-                    "count": r.moved_count,
+            Ok(r) => {
+                let outcome = match r.unknown_uids.is_empty() {
+                    true if r.moved => "success",
+                    true => "error",
+                    false => "unknown",
+                };
+                let extra = json!({
                     "moved_uids": r.moved_uids,
                     "unmoved_uids": r.unmoved_uids,
                     "unknown_uids": r.unknown_uids,
                     "error": r.error,
-                }),
-            ),
-            Err(e) => self.audit.log(
-                "proton_move_messages",
-                &target,
-                "uid_move_batch",
-                "error",
-                &json!({ "request": audit_details, "error": e.to_string() }),
-            ),
+                });
+                ticket.result(outcome, extra).await;
+            }
+            Err(_) => ticket.done(&res, Value::Null).await,
         }
-
+        session.logout().await;
         res
     }
 
@@ -339,56 +228,50 @@ impl ProtonClient {
         }
 
         let target = format!("{mailbox}:{uid}");
-        let audit_details = json!({
+        let mut session = self.connect().await;
+        let old = old_value(async {
+            let session = session.as_mut().ok()?;
+            let flags = session.read_flags(mailbox, uid, uid_validity).await;
+            let (seen, flagged) = flags.ok()?;
+            Some(json!({ "seen": seen, "flagged": flagged }))
+        })
+        .await;
+        let change = json!({
             "mailbox": mailbox,
             "uid": uid,
             "uid_validity": uid_validity,
-            "seen": seen,
-            "flagged": flagged,
+            "old": old,
+            "new": { "seen": seen, "flagged": flagged },
         });
+        let ticket = self
+            .audit
+            .intent("proton_set_flags", &target, "uid_store", change)
+            .await?;
 
-        let mut session = match self.connect().await {
+        let mut session = match session {
             Ok(s) => s,
-            Err(e) => {
-                self.audit.log(
-                    "proton_set_flags",
-                    &target,
-                    "uid_store",
-                    "error",
-                    &json!({ "request": audit_details, "error": e.to_string() }),
-                );
-                return Err(e);
-            }
+            Err(e) => return not_sent(ticket, e).await,
         };
-
         let res = session
             .set_flags(mailbox, uid, uid_validity, seen, flagged)
             .await;
-        session.logout().await;
-
         match &res {
-            Ok(r) => self.audit.log(
-                "proton_set_flags",
-                &target,
-                "uid_store",
-                "success",
-                &json!({
-                    "request": audit_details,
-                    "resulting_seen": r.seen,
-                    "resulting_flagged": r.flagged,
-                }),
-            ),
-            Err(e) => self.audit.log(
-                "proton_set_flags",
-                &target,
-                "uid_store",
-                "error",
-                &json!({ "request": audit_details, "error": e.to_string() }),
-            ),
+            Ok(r) => {
+                let new = json!({ "new": { "seen": r.seen, "flagged": r.flagged } });
+                ticket.result("success", new).await;
+            }
+            Err(_) => ticket.done(&res, Value::Null).await,
         }
-
+        session.logout().await;
         res
     }
+}
+
+/// There is no session, so nothing has changed.
+async fn not_sent<T>(ticket: AuditTicket, e: McpError) -> Result<T, McpError> {
+    let res = Err(e.before_write());
+    ticket.done(&res, Value::Null).await;
+    res
 }
 
 #[async_trait]

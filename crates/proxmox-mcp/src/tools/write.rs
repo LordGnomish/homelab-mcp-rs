@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
 use mcp_core::args::{opt_bool_or, opt_i64, req_i64, req_str};
+use mcp_core::audit::{old_value, only_length};
 use mcp_core::error::McpError;
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
 use mcp_core::validate::{
     validate_no_control_chars, validate_node_name, validate_snapname, validate_vmid,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use urlencoding::encode;
 
 use super::{validate_guest_type, validate_power_action, validate_timeout};
@@ -45,14 +46,15 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                     }
                     form.push(("timeout".to_string(), t.to_string()));
                 }
-                let path = format!("/nodes/{}/qemu/{v}/status/{act}", encode(&n));
+                let guest = format!("/nodes/{}/qemu/{v}", encode(&n));
                 let target = format!("{n}/qemu/{v}");
                 c.audited_post(
                     "proxmox_vm_power",
                     &target,
                     act,
-                    &path,
+                    &format!("{guest}/status/{act}"),
                     if form.is_empty() { None } else { Some(&form) },
+                    c.guest_status(&guest).await,
                     json!({ "node": n, "vmid": v, "action": act, "timeout": to }),
                 )
                 .await
@@ -93,14 +95,15 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                     }
                     form.push(("timeout".to_string(), t.to_string()));
                 }
-                let path = format!("/nodes/{}/lxc/{v}/status/{act}", encode(&n));
+                let guest = format!("/nodes/{}/lxc/{v}", encode(&n));
                 let target = format!("{n}/lxc/{v}");
                 c.audited_post(
                     "proxmox_container_power",
                     &target,
                     act,
-                    &path,
+                    &format!("{guest}/status/{act}"),
                     if form.is_empty() { None } else { Some(&form) },
+                    c.guest_status(&guest).await,
                     json!({ "node": n, "vmid": v, "action": act, "timeout": to }),
                 )
                 .await
@@ -162,7 +165,8 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                     "create_snapshot",
                     &path,
                     Some(&form),
-                    json!({ "node": n, "guest_type": gt, "vmid": v, "snapname": snap, "vmstate": vms }),
+                    Value::Null,
+                    json!({ "node": n, "guest_type": gt, "vmid": v, "snapname": snap, "description": desc, "vmstate": vms }),
                 )
                 .await
             })
@@ -214,17 +218,14 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                 } else {
                     vec![]
                 };
-                let path = format!(
-                    "/nodes/{}/{gt}/{v}/snapshot/{}/rollback",
-                    encode(&n),
-                    encode(&snap)
-                );
+                let guest = format!("/nodes/{}/{gt}/{v}", encode(&n));
                 c.audited_post(
                     "proxmox_rollback_snapshot",
                     &target,
                     "rollback_snapshot",
-                    &path,
+                    &format!("{guest}/snapshot/{}/rollback", encode(&snap)),
                     if form.is_empty() { None } else { Some(&form) },
+                    c.guest_status(&guest).await,
                     json!({ "node": n, "guest_type": gt, "vmid": v, "snapname": snap, "confirm": true, "start": start }),
                 )
                 .await
@@ -278,13 +279,21 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                 } else {
                     vec![]
                 };
-                let path = format!("/nodes/{}/{gt}/{v}/snapshot/{}", encode(&n), encode(&snap));
+                let snapshots = format!("/nodes/{}/{gt}/{v}/snapshot", encode(&n));
+                let mut old = old_value(async {
+                    let list = c.get(&snapshots, None).await.ok()?;
+                    let same = |s: &&Value| s["name"] == snap;
+                    Some(json!(list.as_array()?.iter().find(same)))
+                })
+                .await;
+                only_length(&mut old, "description");
                 c.audited_delete(
                     "proxmox_delete_snapshot",
                     &target,
                     "delete_snapshot",
-                    &path,
+                    &format!("{snapshots}/{}", encode(&snap)),
                     if query.is_empty() { None } else { Some(&query) },
+                    old,
                     json!({ "node": n, "guest_type": gt, "vmid": v, "snapname": snap, "force": force, "confirm": true }),
                 )
                 .await

@@ -208,7 +208,7 @@ mod tests {
 
         // Second check: the client refuses the write even if it is called directly
         let path = "/nodes/pve01/qemu/100/status/start";
-        let direct = client.audited_post("t", "t", "t", path, None, json!({}));
+        let direct = client.audited_post("t", "t", "t", path, None, json!({}), json!({}));
         assert!(matches!(
             direct.await,
             Err(mcp_core::error::McpError::Forbidden(_))

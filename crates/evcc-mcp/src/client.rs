@@ -107,8 +107,11 @@ impl EvccClient {
 
         if let Some(ref token) = self.config.api_token {
             req = req.bearer_auth(token);
-        } else if let Some(cookie) = self.ensure_password_session().await? {
-            req = req.header(reqwest::header::COOKIE, cookie);
+        } else {
+            let login = self.ensure_password_session().await;
+            if let Some(cookie) = login.map_err(McpError::before_write)? {
+                req = req.header(reqwest::header::COOKIE, cookie);
+            }
         }
 
         let kind = mcp_core::upstream::kind_for_method(&method);

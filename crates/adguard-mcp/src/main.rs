@@ -268,6 +268,23 @@ mod tests {
             .is_err());
     }
 
+    /// Without any rule the list can be `null`.
+    #[tokio::test]
+    async fn the_first_custom_rule_can_be_added() {
+        let status = get(|| async { Json(json!({ "user_rules": null })) });
+        let app = Router::new()
+            .route("/control/filtering/status", status)
+            .route("/control/filtering/set_rules", post(|| async { "OK" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, Arc::new(AdGuardClient::new_for_test(base)));
+        let tool = reg.get("add_custom_rule").unwrap();
+        let added = tool.call(json!({ "rule": "||ads.example.com^" })).await;
+        assert_eq!(added.unwrap()["total_rules"], 1);
+    }
+
     #[tokio::test]
     async fn all_tools_reject_unknown_field_with_zero_upstream_calls() {
         let (base, _port, hits) = mcp_core::test_support::spawn_counting_tcp_upstream().await;

@@ -337,7 +337,7 @@ impl NextcloudClient {
         }
         if answer.text.trim().is_empty() {
             return Err(McpError::Upstream {
-                status: answer.status,
+                status: 502,
                 message: "the answer is empty".to_string(),
             });
         }

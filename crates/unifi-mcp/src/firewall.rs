@@ -8,6 +8,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use mcp_core::args::{opt_bool, opt_bool_or, opt_i64, opt_str, opt_str_list, req_str};
+use mcp_core::audit::only_length;
 use mcp_core::error::McpError;
 use mcp_core::validate::{validate_id, validate_no_control_chars, validate_port_spec};
 use reqwest::Method;
@@ -782,10 +783,31 @@ fn same_name<'a>(policies: &'a [Value], body: &Value) -> Option<(&'a str, &'a Va
     Some((twin.get("id")?.as_str()?, twin))
 }
 
+/// After a write this means that nobody knows what the gateway has made of it.
 fn upstream(message: String) -> McpError {
     McpError::Upstream {
         status: 502,
         message,
+    }
+}
+
+/// The policy was read back, so the message says what is there.
+fn known(message: String) -> McpError {
+    McpError::Upstream {
+        status: 200,
+        message,
+    }
+}
+
+/// The policy was read back and shows no effect. Whether that is final depends on the write.
+fn without_effect(write: &Result<Value, McpError>, message: String) -> McpError {
+    match write {
+        Ok(_) => upstream(message),
+        Err(McpError::Upstream { status, .. }) => McpError::Upstream {
+            status: *status,
+            message,
+        },
+        Err(_) => known(message),
     }
 }
 
@@ -804,10 +826,7 @@ fn answer_of(write: &Result<Value, McpError>) -> String {
 fn no_effect(write: &Result<Value, McpError>) -> String {
     let said = answer_of(write);
     match write {
-        Err(McpError::Upstream {
-            status: 400..=407 | 409..=499,
-            ..
-        }) => said,
+        Err(e) if e.is_final() => said,
         _ => format!("{said}. It can still arrive, so look again before you repeat the call"),
     }
 }
@@ -822,7 +841,7 @@ fn check_stored(sent: &Value, stored: &Value, id: &str) -> Result<(), McpError> 
     } else {
         "It is active."
     };
-    Err(upstream(format!(
+    Err(known(format!(
         "policy {id} is stored, but differs from the request: {}. {state} Do not repeat the call. Change this policy or delete it instead.",
         differs.join("; ")
     )))
@@ -854,20 +873,18 @@ pub async fn create(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
         )));
     }
     let mut id = None;
+    let change = json!({
+        "site_id": site,
+        "old": Value::Null,
+        "new": wanted,
+        "reason": reason,
+    });
+    let ticket = client
+        .audit()
+        .intent("create_firewall_policy", &request.name, "create", change)
+        .await?;
     let res = store_then_enable(&client, &site, &wanted, &mut id).await;
-    client.audit().log(
-        "create_firewall_policy",
-        &request.name,
-        "create",
-        if res.is_ok() { "ok" } else { "error" },
-        &json!({
-            "site_id": site,
-            "policy_id": id,
-            "sent": wanted,
-            "error": res.as_ref().err().map(McpError::to_string),
-            "reason": reason,
-        }),
-    );
+    ticket.done(&res, json!({ "policy_id": id })).await;
     res.map(|stored| {
         let notes = notes(&stored, &same_zones);
         with_notes(stored, notes)
@@ -900,7 +917,8 @@ async fn store_then_enable(
             same_name(&found, wanted)
                 .map(|(id, _)| id.to_string())
                 .ok_or_else(|| {
-                    upstream(format!("nothing was stored so far: {}", no_effect(&write)))
+                    let so_far = format!("nothing was stored so far: {}", no_effect(&write));
+                    without_effect(&write, so_far)
                 })?
         }
     };
@@ -929,10 +947,11 @@ async fn store_then_enable(
         .await
         .map_err(|e| unread("It may be active already.", e))?;
     if differences(&off, &stored).is_empty() {
-        return Err(upstream(format!(
+        let so_far = format!(
             "policy {id} is stored as asked, but still switched off: {}. If it stays off, switch it on with update_firewall_policy.",
             no_effect(&write)
-        )));
+        );
+        return Err(without_effect(&write, so_far));
     }
     let differs = differences(wanted, &stored);
     if differs.is_empty() {
@@ -942,14 +961,18 @@ async fn store_then_enable(
     let _ = client
         .local_request(Method::PUT, &policy_path(site, Some(&id)), None, Some(&off))
         .await;
-    let state = match read_policy(client, site, &id).await {
-        Ok(now) if now["enabled"] == json!(false) => "It was switched off again.",
-        _ => "It could not be switched off again and may be active.",
+    let said = |state: &str| {
+        format!(
+            "policy {id} differed from the request as soon as it was switched on: {}. {state} Do not repeat the call. Change this policy or delete it instead.",
+            differs.join("; ")
+        )
     };
-    Err(upstream(format!(
-        "policy {id} differed from the request as soon as it was switched on: {}. {state} Do not repeat the call. Change this policy or delete it instead.",
-        differs.join("; ")
-    )))
+    Err(match read_policy(client, site, &id).await {
+        Ok(now) if now["enabled"] == json!(false) => known(said("It was switched off again.")),
+        _ => upstream(said(
+            "It could not be switched off again and may be active.",
+        )),
+    })
 }
 
 /// Reads the policy that is about to change, and refuses what this tool must not touch.
@@ -1000,30 +1023,23 @@ pub async fn update(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
             "nothing to change: policy {id} already is as asked"
         )));
     }
+    // Only what changes, so the note of the policy stays out of the log.
+    let mut new = wanted.as_object().cloned().unwrap_or_default();
+    new.retain(|key, value| before.get(key.as_str()) != Some(value));
+    let old = new.keys().map(|key| (key.clone(), json!(before.get(key))));
+    let change = json!({
+        "site_id": site,
+        "policy_name": before["name"],
+        "old": old.collect::<Map<String, Value>>(),
+        "new": new,
+        "reason": reason,
+    });
+    let ticket = client
+        .audit()
+        .intent("update_firewall_policy", &id, "update", change)
+        .await?;
     let res = replace(&client, &site, &id, &before, &wanted).await;
-    let changed: Map<String, Value> = wanted
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(key, value)| before.get(key.as_str()) != Some(*value))
-        .map(|(key, value)| {
-            let change = json!({ "from": before.get(key.as_str()), "to": value });
-            (key.clone(), change)
-        })
-        .collect();
-    client.audit().log(
-        "update_firewall_policy",
-        &id,
-        "update",
-        if res.is_ok() { "ok" } else { "error" },
-        &json!({
-            "site_id": site,
-            "policy_name": before["name"],
-            "changed": changed,
-            "error": res.as_ref().err().map(McpError::to_string),
-            "reason": reason,
-        }),
-    );
+    ticket.done(&res, Value::Null).await;
     res.map(|stored| {
         let notes = notes(&stored, &[]);
         with_notes(stored, notes)
@@ -1052,10 +1068,8 @@ async fn replace(
         ))
     })?;
     if differences(before, &stored).is_empty() {
-        return Err(upstream(format!(
-            "policy {id} was not changed so far: {}",
-            no_effect(&write)
-        )));
+        let so_far = format!("policy {id} was not changed so far: {}", no_effect(&write));
+        return Err(without_effect(&write, so_far));
     }
     check_stored(wanted, &stored, id)?;
     Ok(stored)
@@ -1066,7 +1080,18 @@ pub async fn delete(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
     let reason = reason(&args)?;
     require_supported_network_version(&client).await?;
     let site = client.resolve_site_id(opt_str(&args, "site_id")?).await?;
-    let before = guarded(&client, &args, &site, &id, "delete").await?;
+    let mut before = guarded(&client, &args, &site, &id, "delete").await?;
+    only_length(&mut before, "description");
+    let change = json!({
+        "site_id": site,
+        "old": before,
+        "new": Value::Null,
+        "reason": reason,
+    });
+    let ticket = client
+        .audit()
+        .intent("delete_firewall_policy", &id, "delete", change)
+        .await?;
     let write = client
         .local_request(Method::DELETE, &policy_path(&site, Some(&id)), None, None)
         .await;
@@ -1086,33 +1111,30 @@ pub async fn delete(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
     }
     let res = match left {
         Err(McpError::Upstream { status: 404, .. }) => Ok(json!({ "deleted": true, "id": id })),
-        Ok(_) => Err(upstream(format!(
-            "policy {id} is still there: {}",
-            no_effect(&write)
-        ))),
+        Ok(_) => {
+            let so_far = format!("policy {id} is still there: {}", no_effect(&write));
+            Err(without_effect(&write, so_far))
+        }
         Err(e) => Err(upstream(format!(
             "not certain whether policy {id} was deleted ({}), it could not be read back ({e})",
             answer_of(&write)
         ))),
     };
-    client.audit().log(
-        "delete_firewall_policy",
-        &id,
-        "delete",
-        if res.is_ok() { "ok" } else { "error" },
-        &json!({
-            "site_id": site,
-            "deleted": before,
-            "error": res.as_ref().err().map(McpError::to_string),
-            "reason": reason,
-        }),
-    );
+    ticket.done(&res, Value::Null).await;
     res
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The policy is stored, only the request that switches it on did not go out.
+    #[test]
+    fn a_step_that_was_not_sent_does_not_say_that_nothing_was() {
+        let write = Err(McpError::NotSent("example".into()));
+        let error = without_effect(&write, "policy a is stored".into());
+        assert!(error.is_final() && !error.to_string().contains("nothing was sent"));
+    }
 
     #[test]
     fn version_gate_accepts_10_2_and_later() {
