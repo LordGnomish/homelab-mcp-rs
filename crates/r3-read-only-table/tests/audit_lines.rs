@@ -16,7 +16,7 @@ use axum::{Json, Router};
 use mcp_core::audit::AuditLogger;
 use mcp_core::protocol::{JsonRpcRequest, ToolRegistry};
 use mcp_core::server::{build_router, HealthProbe, ServerConfig};
-use mcp_core::test_support::{plant_markers, R5_SECRET_MARKER};
+use mcp_core::test_support::{checked, plant_markers, serve, try_arguments, R5_SECRET_MARKER};
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -173,6 +173,7 @@ const TABLE: &str = r#"[
 
 ["proxmox-mcp", "proxmox_vm_power", {"node": "pve01", "vmid": 100, "action": "reboot"}, {"status": "running"}, "args"],
 ["proxmox-mcp", "proxmox_container_power", {"node": "pve01", "vmid": 101, "action": "start"}, {"status": "stopped"}, "args"],
+["proxmox-mcp", "proxmox_container_power", {"node": "pve01", "vmid": 101, "action": "shutdown", "timeout": 60}, {"status": "stopped"}, "args"],
 ["proxmox-mcp", "proxmox_create_snapshot",
     {"node": "pve01", "guest_type": "qemu", "vmid": 100, "snapname": "next", "description": "lab"}, null, "args"],
 ["proxmox-mcp", "proxmox_rollback_snapshot",
@@ -184,7 +185,12 @@ const TABLE: &str = r#"[
 ["unifi-mcp", "create_firewall_policy",
     {"name": "Allow lab", "action_type": "ALLOW", "source_zone_id": "aaaaaaaa-0000-4000-8000-000000000001", "destination_zone_id": "bbbbbbbb-0000-4000-8000-000000000002"},
     null, {"name": "Allow lab", "enabled": true}],
+["unifi-mcp", "create_firewall_policy",
+    {"name": "Allow ports", "action_type": "ALLOW", "ip_protocol": "TCP", "source_zone_id": "aaaaaaaa-0000-4000-8000-000000000001", "destination_zone_id": "bbbbbbbb-0000-4000-8000-000000000002"},
+    null, {"name": "Allow ports"}],
 ["unifi-mcp", "update_firewall_policy", {"policy_id": "user-1", "enabled": false}, {"enabled": true}, {"enabled": false}],
+["unifi-mcp", "update_firewall_policy", {"policy_id": "user-1", "action_type": "ALLOW", "allow_return_traffic": false},
+    {"action": {"type": "BLOCK"}}, {"action": {"type": "ALLOW", "allowReturnTraffic": false}}],
 ["unifi-mcp", "delete_firewall_policy", {"policy_id": "user-1"},
     {"id": "user-1", "index": 1, "metadata": {"origin": "USER_DEFINED"}, "name": "Printer", "enabled": true, "description": {"bytes": 14},
      "loggingEnabled": true, "action": {"type": "BLOCK"}, "source": {"zoneId": "aaaaaaaa-0000-4000-8000-000000000001"},
@@ -202,6 +208,15 @@ const TABLE: &str = r#"[
      "local_dns_record": "lab.example.com", "local_dns_record_enabled": true},
     {"use_fixedip": true, "fixed_ip": "192.0.2.50"}]
 ]"#;
+
+/// A value for each argument that stands in no row, if the schema of its tool does not name one.
+const MORE: &str = r##"{
+"asset_ids": ["11111111-1111-4111-8111-111111111111"], "color": "#2b6cb0", "description": "lab", "name": "lab", "reason": "lab",
+"source_ips": ["192.0.2.7"], "source_network_ids": ["cccccccc-0000-4000-8000-000000000003"], "source_ports": [443],
+"destination_ips": ["192.0.2.0/24"], "destination_network_ids": ["cccccccc-0000-4000-8000-000000000003"], "destination_ports": ["80-81"],
+"site_id": "site-1", "site_ref": "default", "network_id": "net-new", "local_dns_record": "lab.example.com",
+"port_name": "lab", "port_profile_id": "profile-1", "share_with": "family"
+}"##;
 
 /// What the upstreams have stored, by path.
 const STORED: &str = r#"{
@@ -259,6 +274,7 @@ const STORED: &str = r#"{
 "/proxy/network/api/s/default/rest/networkconf": {"data": [
     {"_id": "net-old", "name": "Lab", "purpose": "corporate", "vlan": 10, "vlan_enabled": true},
     {"_id": "net-new", "name": "IoT", "purpose": "corporate", "vlan": 20, "vlan_enabled": true}]},
+"/proxy/network/api/s/default/rest/portconf": {"data": [{"_id": "profile-1", "name": "Lab"}]},
 "/proxy/network/api/s/default/rest/user": {"data": [{"_id": "usr-1", "mac": "aa:bb:cc:dd:ee:ff", "name": "lab-host",
     "use_fixedip": true, "fixed_ip": "192.0.2.10", "network_id": "net-old",
     "local_dns_record": "lab.example.com", "local_dns_record_enabled": true}]}
@@ -346,7 +362,8 @@ struct Upstream {
 }
 
 impl Upstream {
-    async fn start(mood: Mood, audit_file: &Path) -> (Self, String) {
+    /// A write has to fit what the vendor publishes. Home Assistant has no API file.
+    async fn start(mood: Mood, server: &str, audit_file: &Path) -> (Self, String) {
         let rows = table().into_iter();
         let mut policies = rows.filter(|row| row.tool == "delete_firewall_policy");
         let mut policy = policies.next().unwrap().old;
@@ -361,11 +378,12 @@ impl Upstream {
             policies: Arc::new(Mutex::new([("user-1".to_string(), policy)].into())),
             device: Arc::new(Mutex::new(device)),
         };
-        let app = Router::new().fallback(answer).with_state(upstream.clone());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (upstream, base)
+        let mut app = Router::new().fallback(answer).with_state(upstream.clone());
+        if server != "home-assistant-mcp" {
+            let crates = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+            app = checked(&format!("{crates}/{server}/openapi"), app);
+        }
+        (upstream, serve(app).await)
     }
 
     fn writes(&self) -> Vec<Vec<Value>> {
@@ -608,7 +626,7 @@ async fn call(row: &Row, base: &str, audit_file: &Path) -> Result<String, String
 /// Returns the answer, the upstream, and the audit lines at the end.
 async fn run(row: &Row, mood: Mood) -> (Result<String, String>, Upstream, Vec<Value>) {
     let file = new_audit_file();
-    let (up, base) = Upstream::start(mood, &file).await;
+    let (up, base) = Upstream::start(mood, &row.server, &file).await;
     let answer = call(row, &base, &file).await;
     let events = lines(&file);
     let _ = std::fs::remove_file(&file);
@@ -654,12 +672,34 @@ fn the_table_has_every_write_tool() {
     }
 }
 
+/// What a write tool takes is what the vendor publishes, argument by argument.
+#[tokio::test]
+async fn every_argument_fits_what_the_vendor_publishes() {
+    let (more, mut passed) = (serde_json::from_str(MORE).unwrap(), BTreeMap::new());
+    for row in table() {
+        let tools = registry(&row.server, "http://192.0.2.1", &new_audit_file()).list();
+        let tool = tools.iter().find(|tool| tool.name == row.tool).unwrap();
+        let call = |args| {
+            let row = Row {
+                args,
+                ..row.clone()
+            };
+            async move { run(&row, Mood::Normal).await.0.map(Value::from) }
+        };
+        try_arguments(tool, &row.args, &more, &mut passed, call).await;
+    }
+    passed.retain(|_, passed| !*passed);
+    // A public link has no receiver, so this one is always refused.
+    let never = Vec::from_iter(passed.into_keys());
+    assert_eq!(never, ["create_share: share_with"]);
+}
+
 #[tokio::test]
 async fn every_write_logs_old_and_new_before_the_upstream_gets_it() {
     let mut ids = HashSet::new();
     for row in table() {
         let (tool, (answer, up, events)) = (&row.tool, run(&row, Mood::Normal).await);
-        assert!(answer.is_ok(), "{tool}");
+        assert!(answer.is_ok(), "{tool}: {answer:?}");
         assert!(!up.writes().is_empty(), "{tool}: nothing was sent");
         for lines in &up.writes() {
             assert_eq!(lines[..], events[..1], "{tool}: before the write");
@@ -710,7 +750,7 @@ async fn nothing_is_sent_if_the_intent_line_cannot_be_stored() {
     let folder = new_audit_file();
     std::fs::create_dir_all(&folder).unwrap();
     for row in table() {
-        let (up, base) = Upstream::start(Mood::Normal, &folder.join("none")).await;
+        let (up, base) = Upstream::start(Mood::Normal, &row.server, &folder.join("none")).await;
         let error = call(&row, &base, &folder).await.unwrap_err();
         assert!(error.contains("nothing was sent"), "{}", row.tool);
         assert!(up.writes().is_empty(), "{}: it was sent", row.tool);
@@ -830,7 +870,7 @@ async fn only_a_write_that_replaces_a_list_waits_for_the_one_before() {
         let (tool, file) = (&row.tool, new_audit_file());
         let waits = lists.contains(&tool.as_str());
         let slow = Mood::Slow(if waits { 50 } else { 60_000 });
-        let (up, base) = Upstream::start(slow, &file).await;
+        let (up, base) = Upstream::start(slow, &row.server, &file).await;
         tokio::select! {
             _ = async { tokio::join!(call(row, &base, &file), call(row, &base, &file)) } => {}
             () = wait_for(tool, || up.writes().len() == 2) => {}
@@ -897,7 +937,7 @@ async fn a_cut_connection_leaves_the_intent_line_and_an_unknown_result() {
         let (tool, file) = (&row.tool, new_audit_file());
         let goes_on = row.runs_to_the_end();
         let slow = Mood::Slow(if goes_on { 300 } else { 60_000 });
-        let (up, base) = Upstream::start(slow, &file).await;
+        let (up, base) = Upstream::start(slow, &row.server, &file).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let mut config =

@@ -12,6 +12,8 @@ pub mod upstream;
 pub mod validate;
 
 #[doc(hidden)]
+pub mod openapi_check;
+#[doc(hidden)]
 pub mod test_support;
 
 #[cfg(test)]

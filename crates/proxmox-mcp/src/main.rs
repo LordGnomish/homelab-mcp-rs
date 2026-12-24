@@ -38,13 +38,15 @@ mod tests {
     use mcp_core::server::HealthProbe;
     use mcp_core::test_support::{
         assert_answers, assert_broken_answers, assert_every_part_is_checked, assert_health,
-        BrokenUpstream, MarkedUpstream, R5_SECRET_MARKER as MARKER,
+        checked, serve, BrokenUpstream, MarkedUpstream, R5_SECRET_MARKER as MARKER,
     };
     use serde_json::{json, Value};
 
     use crate::SERVICE_NAME;
     use proxmox_mcp::client::ProxmoxClient;
     use proxmox_mcp::tools;
+
+    const OPENAPI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/openapi");
 
     fn test_audit_path(label: &str) -> PathBuf {
         let audit_dir =
@@ -159,13 +161,7 @@ mod tests {
                 "/api2/json/nodes/errnode/qemu",
                 get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "errors": "pve error" }))) }),
             );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        format!("http://{addr}")
+        serve(checked(OPENAPI, app)).await
     }
 
     #[tokio::test]
@@ -632,7 +628,8 @@ mod tests {
 
     #[tokio::test]
     async fn read_tools_show_their_fields_and_no_secret() {
-        let upstream = MarkedUpstream::spawn(marked_answer, &["children"]).await;
+        const FREE: &[&str] = &["children"];
+        let upstream = MarkedUpstream::spawn_checked(marked_answer, FREE, OPENAPI, json!({})).await;
         let client = Arc::new(ProxmoxClient::new_for_test(
             upstream.base.clone(),
             "mcp@pve!test",

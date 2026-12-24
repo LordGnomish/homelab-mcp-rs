@@ -38,92 +38,53 @@ async fn main() {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use axum::extract::Query;
-    use axum::http::{Method, StatusCode, Uri};
-    use axum::response::IntoResponse;
+    use axum::http::{Method, Uri};
     use axum::{Json, Router};
     use mcp_core::protocol::{validate_tool_arguments, ToolRegistry};
     use mcp_core::test_support::{
-        assert_answers, assert_broken_answers, assert_health, BrokenUpstream, MarkedUpstream,
+        assert_answers, assert_broken_answers, assert_health, checked, serve, BrokenUpstream,
+        MarkedUpstream,
     };
     use serde_json::{json, Value};
 
     use immich_mcp::client::ImmichClient;
     use immich_mcp::tools::{self, validate_uuid};
 
-    const SAMPLE_ALBUM_ID: &str = "11111111-2222-3333-4444-555555555555";
-    const SAMPLE_ASSET_ID: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const OPENAPI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/openapi");
+    const SAMPLE_ALBUM_ID: &str = "11111111-2222-4333-8444-555555555555";
+    const SAMPLE_ASSET_ID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
     /// Tool, arguments, and the request that Immich gets for them.
     const CALLS: &str = r#"[
 ["list_albums", {"is_shared": true, "is_owned": false}, "GET /api/albums?isShared=true&isOwned=false", null],
-["get_album", {"album_id": "11111111-2222-3333-4444-555555555555"},
-    "GET /api/albums/11111111-2222-3333-4444-555555555555", null],
+["get_album", {"album_id": "11111111-2222-4333-8444-555555555555"},
+    "GET /api/albums/11111111-2222-4333-8444-555555555555", null],
 ["search_assets",
-    {"album_id": "11111111-2222-3333-4444-555555555555", "city": "Zermatt", "country": "Switzerland", "asset_type": "VIDEO",
+    {"album_id": "11111111-2222-4333-8444-555555555555", "city": "Zermatt", "country": "Switzerland", "asset_type": "VIDEO",
      "taken_after": "2026-07-01T00:00:00Z", "taken_before": "2026-08-01T00:00:00Z", "page": 2, "size": 100},
     "POST /api/search/metadata",
-    {"albumIds": ["11111111-2222-3333-4444-555555555555"], "city": "Zermatt", "country": "Switzerland", "type": "VIDEO",
+    {"albumIds": ["11111111-2222-4333-8444-555555555555"], "city": "Zermatt", "country": "Switzerland", "type": "VIDEO",
      "takenAfter": "2026-07-01T00:00:00Z", "takenBefore": "2026-08-01T00:00:00Z", "page": 2, "size": 100,
      "withExif": true, "withPeople": true}],
-["search_assets", {"query": "lake", "album_id": "11111111-2222-3333-4444-555555555555"}, "POST /api/search/smart",
-    {"query": "lake", "albumIds": ["11111111-2222-3333-4444-555555555555"], "page": 1, "size": 25, "withExif": true}],
+["search_assets", {"query": "lake", "album_id": "11111111-2222-4333-8444-555555555555"}, "POST /api/search/smart",
+    {"query": "lake", "albumIds": ["11111111-2222-4333-8444-555555555555"], "page": 1, "size": 25, "withExif": true}],
 ["get_timeline_buckets", {"visibility": "archive"}, "GET /api/timeline/buckets?visibility=archive", null],
 ["get_timeline_buckets", {"visibility": "timeline"}, "GET /api/timeline/buckets?visibility=timeline", null],
 ["get_timeline_buckets", {"visibility": "hidden"}, "GET /api/timeline/buckets?visibility=hidden", null],
 ["get_timeline_buckets", {"visibility": "locked"}, "GET /api/timeline/buckets?visibility=locked", null]
 ]"#;
 
-    /// Names and values that Immich knows, as far as these tests need them: from the package
-    /// @immich/sdk 3.0.0, read on 24 December 2026. Version 4.0.1 still has all of them.
-    fn immich_knows(path: &str, name: &str, value: &Value) -> bool {
-        let one_of = |values: &[&str]| values.iter().any(|known| value == known);
-        match (path.trim_start_matches("/api/"), name) {
-            ("albums", "isShared" | "isOwned") => one_of(&["true", "false"]),
-            ("timeline/buckets", "visibility") => {
-                one_of(&["archive", "timeline", "hidden", "locked"])
-            }
-            ("search/smart", "query") => value.is_string(),
-            ("search/metadata", "withPeople") => value.is_boolean(),
-            ("search/smart" | "search/metadata", name) => match name {
-                "albumIds" => value.is_array(),
-                "city" | "country" | "takenAfter" | "takenBefore" => value.is_string(),
-                "type" => one_of(&["IMAGE", "VIDEO", "AUDIO", "OTHER"]),
-                "page" | "size" => value.is_number(),
-                "withExif" => value.is_boolean(),
-                _ => false,
-            },
-            (path, "ids") => path.ends_with("/assets") && value.is_array(),
-            _ => false,
-        }
-    }
-
-    /// An Immich that refuses what it does not know, and the requests that it got.
+    /// The address of the fake, and the requests that it got.
     async fn spawn_mock_immich() -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&requests);
-        let app = Router::new().fallback(
-            move |method: Method, uri: Uri, Query(query): Query<Value>, body: String| async move {
+        let app =
+            Router::new().fallback(move |method: Method, uri: Uri, body: String| async move {
                 let body: Value = serde_json::from_str(&body).unwrap_or_default();
-                let request = (format!("{method} {uri}"), body.clone());
-                log.lock().unwrap().push(request);
-                for sent in [&query, &body].into_iter().filter_map(Value::as_object) {
-                    for (name, value) in sent {
-                        if !immich_knows(uri.path(), name, value) {
-                            let error = format!("Immich does not know {name}={value}");
-                            return (StatusCode::BAD_REQUEST, error).into_response();
-                        }
-                    }
-                }
-                Json(marked_answer(uri.path())).into_response()
-            },
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        (format!("http://{addr}"), requests)
+                log.lock().unwrap().push((format!("{method} {uri}"), body));
+                Json(marked_answer(uri.path()))
+            });
+        (serve(checked(OPENAPI, app)).await, requests)
     }
 
     #[test]
@@ -240,7 +201,11 @@ mod tests {
 
     #[tokio::test]
     async fn read_tools_show_their_fields_and_no_secret() {
-        let upstream = MarkedUpstream::spawn(marked_answer, &[]).await;
+        let more = json!({
+            "query": "lake", "album_id": SAMPLE_ALBUM_ID, "city": "Zermatt", "country": "Switzerland",
+            "taken_after": "2026-07-01T00:00:00Z", "taken_before": "2026-08-01T00:00:00Z"
+        });
+        let upstream = MarkedUpstream::spawn_checked(marked_answer, &[], OPENAPI, more).await;
         let client = Arc::new(ImmichClient::new_for_test(
             upstream.base.clone(),
             "example-api-key",

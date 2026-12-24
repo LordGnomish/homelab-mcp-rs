@@ -18,8 +18,8 @@ mod tests {
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::server::{build_router, ServerConfig};
     use mcp_core::test_support::{
-        assert_answers, assert_broken_answers, assert_health, BrokenUpstream, MarkedUpstream,
-        R5_SECRET_MARKER as MARKER,
+        assert_answers, assert_broken_answers, assert_health, checked, serve, BrokenUpstream,
+        MarkedUpstream, R5_SECRET_MARKER as MARKER,
     };
     use serde_json::{json, Value};
     use tower::ServiceExt;
@@ -32,6 +32,8 @@ mod tests {
         validate_loadpoint_id, validate_mode, validate_phases, validate_repeating_plans,
         validate_soc, validate_time_hhmm, validate_timezone, validate_vehicle_name,
     };
+
+    const OPENAPI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/openapi");
 
     #[derive(Default, Clone)]
     struct MockState {
@@ -459,13 +461,7 @@ mod tests {
                 ),
             )
             .with_state(state.clone());
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        (format!("http://{addr}"), state)
+        (serve(checked(OPENAPI, app)).await, state)
     }
 
     fn build_test_registry(
@@ -784,16 +780,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_login_without_an_answer_means_that_nothing_was_sent() {
-        let (base_url, ..) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
-        let client = EvccClient::new(EvccConfig {
-            base_url,
-            api_token: None,
-            password: Some("example-password".to_string()),
-            tls_fingerprint: None,
-            timeout_secs: 5,
-            read_only: false,
+        let (nobody, ..) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
+        let evcc = MarkedUpstream::spawn_checked(marked_answer, &[], OPENAPI, json!({})).await;
+        let [good, sent] = [evcc.base, nobody].map(|base_url| {
+            let config = EvccConfig {
+                base_url,
+                api_token: None,
+                password: Some("example-password".to_string()),
+                tls_fingerprint: None,
+                timeout_secs: 5,
+                read_only: false,
+            };
+            EvccClient::new(config).unwrap()
         });
-        let sent = client.unwrap();
+        assert!(good.state().await.is_ok());
         let sent = sent.request(reqwest::Method::POST, "/api/prioritysoc/50", &[], false);
         let error = sent.await.unwrap_err();
         assert!(matches!(error, mcp_core::error::McpError::NotSent(_)));
@@ -1204,7 +1204,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_tools_show_their_fields_and_no_secret() {
-        let upstream = MarkedUpstream::spawn(marked_answer, &[]).await;
+        let upstream = MarkedUpstream::spawn_checked(marked_answer, &[], OPENAPI, json!({})).await;
         let (reg, _) =
             build_test_registry(upstream.base.clone(), None, AuditLogger::new(SERVICE_NAME));
         assert_answers(
@@ -1220,6 +1220,7 @@ mod tests {
                     Some("/result/vehicles/vehicle_1"),
                 ),
                 ("list_sessions", json!({}), Some("/result")),
+                ("list_sessions", json!({ "year": 2026 }), Some("/result")),
                 (
                     "get_tariffs",
                     json!({ "tariff_type": "all" }),

@@ -1,0 +1,4 @@
+{
+ "GET /proxy/network/api/s/**": {"why": "The older API of the gateway. Ubiquiti publishes nothing about it."},
+ "PUT /proxy/network/api/s/**": {"unchecked": "The same API. The fake gateway checks the settings of a port itself, see is_port_setting."}
+}

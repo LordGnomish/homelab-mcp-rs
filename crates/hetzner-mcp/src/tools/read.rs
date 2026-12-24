@@ -215,11 +215,11 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
             "properties": {
                 "server_id": { "type": "integer", "minimum": 1 },
                 "metric_type": { "type": "string", "enum": ["cpu", "disk", "network", "cpu,disk,network"], "default": "cpu,disk,network" },
-                "start": { "type": "string" },
-                "end": { "type": "string" },
+                "start": { "type": "string", "description": "ISO-8601, e.g. 2026-12-24T00:00:00Z" },
+                "end": { "type": "string", "description": "ISO-8601, e.g. 2026-12-24T01:00:00Z" },
                 "step": { "type": "integer", "minimum": 1 }
             },
-            "required": ["server_id"]
+            "required": ["server_id", "start", "end"]
         }),
         |c, args| {
             Box::pin(async move {
@@ -529,7 +529,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
         reg,
         client,
         "list_actions",
-        "List recent Hetzner Cloud actions (operations log).",
+        "List recent actions of Hetzner Cloud servers (operations log). Actions of volumes, networks and other resources are not in it.",
         json!({
             "type": "object",
             "properties": {
@@ -558,7 +558,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     ));
                 }
                 params.push(("sort".to_string(), sort));
-                let raw = c.get("/actions", Some(&params)).await?;
+                let raw = c.get("/servers/actions", Some(&params)).await?;
                 Ok(project_named_list(
                     raw,
                     "actions",

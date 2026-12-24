@@ -120,7 +120,7 @@ impl UniFiClient {
     #[allow(dead_code)]
     pub fn new_for_test_with_cloud(base_url: String) -> Self {
         let mut client = Self::new_for_test(base_url.clone(), "example-unifi-key");
-        client.cloud_base_url = base_url;
+        client.cloud_base_url = format!("{base_url}/v1");
         client.cloud_api_key = Some("example-cloud-key".to_string());
         client
     }
