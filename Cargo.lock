@@ -1261,6 +1261,8 @@ name = "r3-read-only-table"
 version = "0.1.0"
 dependencies = [
  "adguard-mcp",
+ "async-trait",
+ "axum",
  "evcc-mcp",
  "hetzner-mcp",
  "home-assistant-mcp",

@@ -36,7 +36,7 @@ const SECRET_NAMES: &[&str] = &[
 
 /// Plants the marker in every object: under names of secrets, and under a name that no list has.
 /// Not that one inside the maps of `free`, because there any name may pass.
-fn plant_markers(value: &mut Value, any_name: bool, free: &[&str]) {
+pub fn plant_markers(value: &mut Value, any_name: bool, free: &[&str]) {
     match value {
         Value::Object(map) => {
             for (name, child) in map.iter_mut() {
@@ -549,7 +549,8 @@ pub async fn assert_program_obeys_write_switch(
     for (name, value, mode) in cases {
         let mut env = settings.to_vec();
         env.extend(value.map(|v| (name, v)));
-        let run = run_program(program, &env, write_tool.unwrap_or("no_such_tool"));
+        let tool = write_tool.unwrap_or("no_such_tool");
+        let run = run_program(program, &env, tool, json!({ "not_a_field": true }));
         let (answers, exit_code, log) = tokio::time::timeout(Duration::from_secs(30), run)
             .await
             .unwrap_or_else(|_| panic!("{service} with {name}={value:?} hangs"));
@@ -596,12 +597,39 @@ pub async fn assert_program_obeys_write_switch(
     }
 }
 
+/// Start the real program of a server with an audit file that cannot be written (R4).
+/// It says so and starts, because reading needs no audit line. A write is refused, and the
+/// log does not announce it. `settings` need an upstream that is not there.
+pub async fn assert_program_reports_a_bad_audit_file(
+    program: &str,
+    settings: &[(&str, &str)],
+    write_tool: &str,
+    arguments: Value,
+) {
+    let mut env = settings.to_vec();
+    env.push((ENV_NAME, "false"));
+    env.push(("MCP_AUDIT_LOG_FILE", "/no-such-folder/audit.jsonl"));
+    let run = run_program(program, &env, write_tool, arguments);
+    let (answers, _, log) = tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .unwrap_or_else(|_| panic!("{program} hangs"));
+    let (_, call) = answers.unwrap_or_else(|| panic!("must start, log:\n{log}"));
+    assert!(call.to_string().contains("nothing was sent"));
+    assert!(
+        log.contains("MCP_AUDIT_LOG_FILE cannot be written"),
+        "{log}"
+    );
+    assert!(log.contains("write refused"), "{log}");
+    assert!(!log.contains("\"phase\""), "{log}");
+}
+
 /// Start `program` with exactly `env`, ask for `tools/list`, call `tool`, stop it.
 /// Returns both answers (none if it did not start), the exit code and the whole log.
 async fn run_program(
     program: &str,
     env: &[(&str, &str)],
     tool: &str,
+    arguments: Value,
 ) -> (Option<(Value, Value)>, Option<i32>, String) {
     let mut child = tokio::process::Command::new(program)
         .env_clear()
@@ -622,7 +650,7 @@ async fn run_program(
         if event["fields"]["message"] == "starting MCP Streamable HTTP server" {
             // Port 0 above: the program takes a free port and names it here.
             let address = event["fields"]["bind"].as_str().expect("address");
-            let call = json!({ "name": tool, "arguments": { "not_a_field": true } });
+            let call = json!({ "name": tool, "arguments": arguments });
             answers = Some((
                 ask(address, "tools/list", json!({})).await,
                 ask(address, "tools/call", call).await,

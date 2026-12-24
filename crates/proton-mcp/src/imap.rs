@@ -22,6 +22,22 @@ fn upstream_err(message: impl Into<String>) -> McpError {
     }
 }
 
+/// No answer came, so nobody knows whether the command was carried out.
+fn no_answer(message: String) -> McpError {
+    McpError::Upstream {
+        status: 504,
+        message,
+    }
+}
+
+/// Bridge answered NO or BAD, so nothing has changed. Only for a move that is not certain.
+fn refused(line: &str) -> McpError {
+    McpError::Upstream {
+        status: 400,
+        message: format!("IMAP command failed: {line}"),
+    }
+}
+
 const MAX_LINE_BYTES: usize = 64 * 1024;
 /// SEARCH responses list matching UIDs on one line. A large mailbox can exceed
 /// `MAX_LINE_BYTES`; keep a higher bounded cap so listing/search stay usable
@@ -133,7 +149,7 @@ pub struct MoveResult {
     pub uid_validity: u32,
     /// True only if the message is no longer in the source mailbox.
     pub moved: bool,
-    /// What the server answered if it refused the move.
+    /// What the server answered if the move failed, or why the message is still there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -144,7 +160,7 @@ pub struct MoveManyResult {
     pub destination_mailbox: String,
     pub uid_validity: u32,
     pub requested_uids: Vec<u32>,
-    /// No longer in the source mailbox.
+    /// No longer in the source mailbox, because of this call.
     pub moved_uids: Vec<u32>,
     /// Still in the source mailbox, or never sent because an earlier part failed.
     pub unmoved_uids: Vec<u32>,
@@ -240,10 +256,10 @@ async fn read_buffered_line<R: AsyncRead + Unpin>(
             let available = reader
                 .fill_buf()
                 .await
-                .map_err(|e| upstream_err(format!("IMAP read error: {e}")))?;
+                .map_err(|e| no_answer(format!("IMAP read error: {e}")))?;
             if available.is_empty() {
                 if buf.is_empty() {
-                    return Err(upstream_err(
+                    return Err(no_answer(
                         "IMAP server closed connection unexpectedly".to_string(),
                     ));
                 }
@@ -273,7 +289,7 @@ async fn read_buffered_line<R: AsyncRead + Unpin>(
             .to_string())
     })
     .await
-    .map_err(|_| upstream_err("Timed out reading IMAP response".to_string()))?
+    .map_err(|_| no_answer("Timed out reading IMAP response".to_string()))?
 }
 
 /// One page of UIDs by arrival date, newest first.
@@ -734,7 +750,7 @@ impl ImapSession {
                 });
             }
             if line.starts_with(&no_prefix) || line.starts_with(&bad_prefix) {
-                return Err(upstream_err(format!("IMAP command failed: {line}")));
+                return Err(refused(&line));
             }
 
             if line.starts_with('*') {
@@ -788,9 +804,7 @@ impl ImapSession {
                     break;
                 }
                 if line.starts_with(&format!("{tag} ")) {
-                    return Err(upstream_err(format!(
-                        "IMAP server rejected literal continuation: {line}"
-                    )));
+                    return Err(refused(&line));
                 }
             }
             self.write_all_timeout(literals[i]).await?;
@@ -1130,27 +1144,6 @@ impl ImapSession {
         })
     }
 
-    /// Moves one message with the same check afterwards as the batch move.
-    pub async fn move_message(
-        &mut self,
-        source_mailbox: &str,
-        uid: u32,
-        uid_validity: u32,
-        destination_mailbox: &str,
-    ) -> Result<MoveResult, McpError> {
-        let result = self
-            .move_messages(source_mailbox, &[uid], uid_validity, destination_mailbox)
-            .await?;
-        Ok(MoveResult {
-            source_mailbox: result.source_mailbox,
-            destination_mailbox: result.destination_mailbox,
-            uid,
-            uid_validity,
-            moved: result.moved,
-            error: result.error,
-        })
-    }
-
     pub async fn move_messages(
         &mut self,
         source_mailbox: &str,
@@ -1223,6 +1216,13 @@ impl ImapSession {
                 }
             }
         }
+        if error.is_none() && !unmoved_uids.is_empty() {
+            error = Some(format!(
+                "Bridge said OK, but {} is still in '{source_mailbox}'. \
+                 A target under Labels/ only adds the label",
+                format_uid_set(&unmoved_uids)
+            ));
+        }
 
         Ok(MoveManyResult {
             source_mailbox: source_mailbox.to_string(),
@@ -1247,10 +1247,42 @@ impl ImapSession {
     ) -> Result<Vec<u32>, McpError> {
         let uid_set = format_uid_set(chunk);
         let dest_quoted = Self::encode_mailbox_arg(destination_mailbox)?;
-        self.command(&format!("UID MOVE {uid_set} {dest_quoted}"))
+        let answer = self
+            .command(&format!("UID MOVE {uid_set} {dest_quoted}"))
             .await?;
+        let (copied, all) = (copied_count(&answer), chunk.len());
+        if copied < all {
+            return Err(upstream_err(format!(
+                "only {copied} of {all} messages were still there"
+            )));
+        }
         let after = self.command(&format!("UID FETCH {uid_set} (UID)")).await?;
         Ok(fetched_uids(&after, chunk))
+    }
+
+    /// The flags of a message as the selected mailbox shows them now.
+    /// A server may add lines about other messages at any time, they do not count.
+    async fn flags_of(&mut self, uid: u32) -> Result<Vec<String>, McpError> {
+        let cmd = format!("UID FETCH {uid} (UID FLAGS)");
+        let resp = self.command(&cmd).await?;
+        let lines = resp.untagged.iter().map(|item| item.lines.join(" "));
+        lines
+            .filter(|line| parse_fetch_uid(line) == Some(uid))
+            .find_map(|line| parse_fetch_flags(&line))
+            .ok_or_else(|| no_answer(format!("no flags were reported for message UID {uid}")))
+    }
+
+    /// Whether a message is seen and flagged, before a change.
+    pub async fn read_flags(
+        &mut self,
+        mailbox: &str,
+        uid: u32,
+        uid_validity: u32,
+    ) -> Result<(bool, bool), McpError> {
+        let examined = self.mailbox_command("EXAMINE", mailbox).await?;
+        require_matching_uid_validity(&examined, uid_validity)?;
+        let flags = self.flags_of(uid).await?;
+        Ok((has_flag(&flags, "\\Seen"), has_flag(&flags, "\\Flagged")))
     }
 
     pub async fn set_flags(
@@ -1267,9 +1299,11 @@ impl ImapSession {
             ));
         }
 
-        let selected = self.mailbox_command("SELECT", mailbox).await?;
-        require_matching_uid_validity(&selected, uid_validity)?;
-        let exists = self.command(&format!("UID FETCH {uid} (UID)")).await?;
+        let selected = self.mailbox_command("SELECT", mailbox).await;
+        let selected = selected.map_err(McpError::before_write)?;
+        require_matching_uid_validity(&selected, uid_validity).map_err(McpError::before_write)?;
+        let exists = self.command(&format!("UID FETCH {uid} (UID)")).await;
+        let exists = exists.map_err(McpError::before_write)?;
         let found = exists
             .untagged
             .iter()
@@ -1287,30 +1321,37 @@ impl ImapSession {
         }
         if let Some(f) = flagged {
             let op = if f { "+FLAGS.SILENT" } else { "-FLAGS.SILENT" };
-            self.command(&format!("UID STORE {uid} {op} (\\Flagged)"))
-                .await?;
+            let stored = self
+                .command(&format!("UID STORE {uid} {op} (\\Flagged)"))
+                .await;
+            if let (Err(McpError::Upstream { status, message }), Some(s)) = (&stored, seen) {
+                return Err(McpError::Upstream {
+                    status: *status,
+                    message: format!("seen is {s} now, but flagged failed: {message}"),
+                });
+            }
+            stored?;
         }
 
-        let after = self
-            .command(&format!("UID FETCH {uid} (UID FLAGS)"))
-            .await?;
-        let flags = after
-            .untagged
-            .iter()
-            .find_map(|item| parse_fetch_flags(&item.lines.join(" ")))
-            .unwrap_or_default();
-        let is_seen = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"));
-        let is_flagged = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Flagged"));
-
+        let unread = |e| {
+            no_answer(format!(
+                "the flags were set, but could not be read back: {e}"
+            ))
+        };
+        let flags = self.flags_of(uid).await.map_err(unread)?;
         Ok(FlagsResult {
             mailbox: mailbox.to_string(),
             uid,
             uid_validity,
+            seen: has_flag(&flags, "\\Seen"),
+            flagged: has_flag(&flags, "\\Flagged"),
             flags,
-            seen: is_seen,
-            flagged: is_flagged,
         })
     }
+}
+
+fn has_flag(flags: &[String], flag: &str) -> bool {
+    flags.iter().any(|f| f.eq_ignore_ascii_case(flag))
 }
 
 fn parse_list_item(item: &UntaggedItem) -> Option<MailboxInfo> {
@@ -1424,6 +1465,21 @@ fn fetched_uids(resp: &CommandResponse, requested: &[u32]) -> Vec<u32> {
     uids.sort_unstable();
     uids.dedup();
     uids
+}
+
+/// How many messages a `UID MOVE` has put into the target, from `* OK [COPYUID 1 101:103 7:9]`.
+/// Bridge answers OK also if somebody else has moved them before, and then they are missing there.
+fn copied_count(resp: &CommandResponse) -> usize {
+    let lines = resp.untagged.iter().flat_map(|item| &item.lines);
+    let codes = lines.filter_map(|line| Some(line.split_once("[COPYUID ")?.1));
+    let targets = codes.filter_map(|code| code.split([' ', ']']).nth(2));
+    let ranges = targets.flat_map(|set| set.split(','));
+    let count = |range: &str| {
+        let (first, last) = range.split_once(':').unwrap_or((range, range));
+        let ends = first.parse::<usize>().ok().zip(last.parse::<usize>().ok());
+        ends.map_or(0, |(first, last)| last.abs_diff(first) + 1)
+    };
+    ranges.map(count).sum()
 }
 
 /// Reads the response code of `* OK [UIDVALIDITY n]` or `<tag> OK [UIDVALIDITY n]`.

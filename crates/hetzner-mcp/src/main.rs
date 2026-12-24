@@ -154,11 +154,13 @@ mod tests {
         path
     }
 
+    /// Without the `intent` lines, one table looks at them for all servers.
     fn read_audit_events(path: &PathBuf) -> Vec<Value> {
         let raw = std::fs::read_to_string(path).unwrap_or_default();
         raw.lines()
             .filter(|l| !l.trim().is_empty())
             .map(|l| serde_json::from_str::<Value>(l).expect("valid audit json"))
+            .filter(|event| event["phase"] != "intent")
             .collect()
     }
 
@@ -355,8 +357,8 @@ mod tests {
         assert_eq!(events[3]["tool"], "delete_server");
         assert_eq!(events[3]["action"], "delete_server");
         assert_eq!(events[3]["outcome"], "ok");
-        assert_eq!(events[3]["details"]["server_id"], 101);
-        assert_eq!(events[3]["details"]["server_name"], "edge-01");
+        assert_eq!(events[3]["details"]["old"]["id"], 101);
+        assert_eq!(events[3]["details"]["old"]["name"], "edge-01");
         assert!(events[3]["timestamp"].as_str().unwrap().ends_with('Z'));
 
         let _ = std::fs::remove_file(&audit_path);
@@ -483,7 +485,7 @@ mod tests {
         assert_eq!(events[0]["outcome"], "blocked");
         assert_eq!(events[1]["tool"], "change_server_type");
         assert_eq!(events[1]["outcome"], "ok");
-        assert_eq!(events[1]["details"]["server_type"], "cx22");
+        assert_eq!(events[1]["details"]["new"]["server_type"], "cx22");
 
         let _ = std::fs::remove_file(&audit_path);
     }
@@ -542,7 +544,7 @@ mod tests {
         assert_eq!(events[0]["tool"], "create_server_snapshot");
         assert_eq!(events[0]["outcome"], "ok");
         assert_eq!(
-            events[0]["details"]["description"],
+            events[0]["details"]["new"]["description"],
             "pre-upgrade-2026-12-22"
         );
 
@@ -633,9 +635,9 @@ mod tests {
         assert_eq!(events[0]["outcome"], "blocked");
         assert_eq!(events[1]["outcome"], "ok");
         assert_eq!(events[1]["details"]["server_name"], "hel1");
-        assert_eq!(events[1]["details"]["delete"], true);
+        assert_eq!(events[1]["details"]["new"]["delete"], true);
         assert_eq!(events[2]["outcome"], "ok");
-        assert_eq!(events[2]["details"]["rebuild"], false);
+        assert_eq!(events[2]["details"]["new"]["rebuild"], false);
 
         let _ = std::fs::remove_file(&audit_path);
     }

@@ -1,1 +1,1 @@
-//! Workspace crate that hosts the R3 read-only switch table test.
+//! Workspace crate that hosts the table tests over all servers: the write switch (R3) and the audit lines (R4).

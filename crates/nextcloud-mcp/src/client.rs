@@ -276,10 +276,7 @@ impl NextcloudClient {
             .header("Accept", "application/json")
             .send()
             .await
-            .map_err(|e| McpError::Upstream {
-                status: 502,
-                message: format!("Nextcloud status request failed: {e}"),
-            })?;
+            .map_err(|e| McpError::no_answer("Nextcloud", &e))?;
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -315,10 +312,8 @@ impl NextcloudClient {
             req = req.form(fields);
         }
 
-        let resp = req.send().await.map_err(|e| McpError::Upstream {
-            status: 502,
-            message: format!("Nextcloud OCS request failed: {e}"),
-        })?;
+        let sent = req.send().await;
+        let resp = sent.map_err(|e| McpError::no_answer("Nextcloud", &e))?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -355,10 +350,7 @@ impl NextcloudClient {
             .body(body)
             .send()
             .await
-            .map_err(|e| McpError::Upstream {
-                status: 502,
-                message: format!("Nextcloud WebDAV PROPFIND failed: {e}"),
-            })?;
+            .map_err(|e| McpError::no_answer("Nextcloud", &e))?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() && status.as_u16() != 207 {
@@ -385,10 +377,7 @@ impl NextcloudClient {
             .header("Authorization", &self.auth_header)
             .send()
             .await
-            .map_err(|e| McpError::Upstream {
-                status: 502,
-                message: format!("Nextcloud WebDAV MKCOL failed: {e}"),
-            })?;
+            .map_err(|e| McpError::no_answer("Nextcloud", &e))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -428,10 +417,7 @@ impl NextcloudClient {
             .header("Overwrite", if overwrite { "T" } else { "F" })
             .send()
             .await
-            .map_err(|e| McpError::Upstream {
-                status: 502,
-                message: format!("Nextcloud WebDAV MOVE failed: {e}"),
-            })?;
+            .map_err(|e| McpError::no_answer("Nextcloud", &e))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();

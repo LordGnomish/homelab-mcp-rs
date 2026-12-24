@@ -147,6 +147,24 @@ mod tests {
         assert!(normalize_sha256_fingerprint(&"zz".repeat(32)).is_err());
     }
 
+    /// The queue of this listener is full, so it does not react, like a device that is switched off.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn nothing_was_sent_to_a_device_that_is_switched_off() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(0).unwrap();
+        let address = listener.local_addr().unwrap();
+        for _ in 0..4 {
+            tokio::spawn(tokio::net::TcpStream::connect(address));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let client = crate::tls::build_http_client(None, 2).unwrap();
+        let sent = client.get(format!("http://{address}/")).send().await;
+        let error = McpError::no_answer("Lab", &sent.unwrap_err());
+        assert!(matches!(error, McpError::NotSent(_)));
+    }
+
     #[test]
     fn validators_enforce_strict_rules() {
         assert_eq!(validate_id("abc-123_4", "id").unwrap(), "abc-123_4");

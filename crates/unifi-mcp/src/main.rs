@@ -33,6 +33,7 @@ async fn main() {
 mod tests {
     use std::collections::{HashMap, VecDeque};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -66,12 +67,14 @@ mod tests {
         path
     }
 
+    /// Without the `intent` lines, one table looks at them for all servers.
     fn read_audit_events(path: &PathBuf) -> Vec<Value> {
         let content = std::fs::read_to_string(path).unwrap_or_default();
         content
             .lines()
             .filter(|l| !l.trim().is_empty())
             .map(|l| serde_json::from_str(l).unwrap())
+            .filter(|event: &Value| event["phase"] != "intent")
             .collect()
     }
 
@@ -1331,6 +1334,24 @@ mod tests {
         answer.map_err(|e| e.to_string())
     }
 
+    /// The error of a call and its outcome in the audit log.
+    async fn failed(handle: &MockHandle, tool: &str, args: Value) -> (String, Value) {
+        static RUNS: AtomicU64 = AtomicU64::new(0);
+        let run = RUNS.fetch_add(1, Ordering::Relaxed);
+        let path = test_audit_path(&format!("firewall-failed-{run}"));
+        let (base, _) = spawn_mock_with_handle(handle.clone()).await;
+        let audit = AuditLogger::with_file(SERVICE_NAME, path.clone());
+        let client = UniFiClient::new_for_test_with_audit(base, "example-unifi-key", audit);
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, Arc::new(client));
+        let answer = reg.get(tool).unwrap().call(args).await;
+        let events = read_audit_events(&path);
+        let _ = std::fs::remove_file(&path);
+        let error = answer.unwrap_err().to_string();
+        assert!(events[0]["details"]["error"] == error, "{tool}");
+        (error, events[0]["outcome"].clone())
+    }
+
     fn create_with(more: Value) -> Value {
         let mut args = base_create();
         for (key, value) in more.as_object().unwrap() {
@@ -1865,7 +1886,7 @@ mod tests {
     #[tokio::test]
     async fn every_write_leaves_an_audit_line_with_the_id_also_when_the_call_is_cut_off() {
         let handle = v11()
-            .faults("POST", &[Some(Fault::Slow(200)), None])
+            .faults("POST", &[Some(Fault::Slow(1000)), None])
             .on_store(|p| {
                 if p["name"] == "Differs" {
                     p["connectionStateFilter"] = json!(["NEW"]);
@@ -1878,9 +1899,16 @@ mod tests {
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, Arc::new(client));
         let create = reg.get("create_firewall_policy").unwrap();
-        // the server gives up on the call, the work goes on
-        let cut = tokio::time::timeout(Duration::from_millis(50), create.call(base_create()));
-        assert!(cut.await.is_err());
+        // the caller leaves as soon as the gateway has the policy, the work goes on
+        let sent = async {
+            while handle.writes().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            _ = create.call(base_create()) => panic!("not cut off"),
+            () = sent => {}
+        }
         // the next write waits for the first one
         let result = create.call(create_with(json!({ "name": "Differs" }))).await;
         assert!(result.is_err());
@@ -1905,10 +1933,8 @@ mod tests {
         assert_eq!(events[0]["details"]["policy_id"], "pol-created-1");
         assert_eq!(events[1]["details"]["policy_id"], "pol-created-2");
         assert_eq!(events[2]["target"], "user-1");
-        assert_eq!(
-            events[2]["details"]["changed"],
-            json!({ "enabled": { "from": true, "to": false } })
-        );
+        assert_eq!(events[2]["details"]["old"], json!({ "enabled": true }));
+        assert_eq!(events[2]["details"]["new"], json!({ "enabled": false }));
         assert_eq!(handle.policy("pol-created-1")["enabled"], true);
         let _ = std::fs::remove_file(&path);
     }
@@ -1960,11 +1986,12 @@ mod tests {
         for (tool, args, words) in cases {
             // the read-back is an empty 200
             let handle = v11().faults("GET", &[None, Some(Fault::NotDone(200))]);
-            let error = call(&handle, tool, args).await.unwrap_err();
+            let (error, outcome) = failed(&handle, tool, args).await;
             assert!(
                 error.contains(words) && !error.contains("It is active"),
                 "{tool}: {error}"
             );
+            assert_eq!(outcome, "unknown", "{tool}");
         }
     }
 
@@ -2010,12 +2037,14 @@ mod tests {
                 ("DELETE", "delete_firewall_policy", id.clone()),
             ] {
                 let handle = v11().faults(method, &[Some(NotDone(code))]);
-                let error = call(&handle, tool, args).await.unwrap_err();
+                let (error, outcome) = failed(&handle, tool, args).await;
                 assert_eq!(
                     error.contains("can still arrive"),
                     !refused,
                     "{tool} {code}: {error}"
                 );
+                let expected = if refused { "error" } else { "unknown" };
+                assert_eq!(outcome, expected, "{tool} {code}");
             }
         }
     }
@@ -2083,15 +2112,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_policy_that_differs_once_it_is_on_is_switched_off_again() {
+        let create = "create_firewall_policy";
         let handle = v11().on_store(|p| {
             if p["enabled"] == true {
                 p["connectionStateFilter"] = json!(["NEW"]);
             }
         });
-        call(&handle, "create_firewall_policy", base_create())
-            .await
-            .unwrap_err();
+        let (_, outcome) = failed(&handle, create, base_create()).await;
         assert_eq!(handle.policy("pol-created-1")["enabled"], false);
+        assert_eq!(outcome, "error");
+
+        let another = create_with(json!({ "name": "Another policy" }));
+        let handle = handle.faults("PUT", &[None, Some(Fault::NotDone(500))]);
+        let (error, outcome) = failed(&handle, create, another).await;
+        assert!(error.contains("may be active"));
+        assert_eq!(outcome, "unknown");
     }
 
     #[test]
@@ -2135,11 +2170,8 @@ mod tests {
         }
         let events = read_audit_events(&path);
         assert_eq!(events.len(), 3);
-        assert_eq!(events[0]["details"]["sent"]["name"], "Allow lab to gateway");
-        assert_eq!(
-            events[1]["details"]["deleted"]["name"],
-            "Allow IoT to Printer"
-        );
+        assert_eq!(events[0]["details"]["new"]["name"], "Allow lab to gateway");
+        assert_eq!(events[1]["details"]["old"]["name"], "Allow IoT to Printer");
         let error = events[1]["details"]["error"].as_str().unwrap_or("");
         assert!(error.contains("still there"), "{error}");
         assert_eq!(events[2]["outcome"], "blocked");

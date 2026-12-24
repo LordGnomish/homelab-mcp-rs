@@ -115,6 +115,8 @@ pub fn build_http_client(
 ) -> Result<reqwest::Client, McpError> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
+        // Shorter, so for a device that is switched off it is certain that nothing was sent.
+        .connect_timeout(Duration::from_secs(timeout_secs) / 2)
         .redirect(reqwest::redirect::Policy::none());
 
     if let Some(fp_raw) = tls_fingerprint.map(str::trim).filter(|s| !s.is_empty()) {

@@ -7,6 +7,7 @@ use serde_json::json;
 use serde_json::Value;
 
 use crate::client::{to_json_value, DraftRequest, ProtonClient};
+use crate::imap::MoveResult;
 use crate::validate::{
     validate_email_address, validate_email_list, validate_header_value, validate_mailbox,
     validate_message_id, validate_uid, validate_uid_batch, validate_uid_validity, MAX_MOVE_UIDS,
@@ -144,8 +145,17 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
                 let uid = validate_uid(req_i64(&args, "uid")?)?;
                 let uid_validity = validate_uid_validity(req_i64(&args, "uid_validity")?)?;
                 let dest = validate_mailbox(req_str(&args, "destination_mailbox")?)?;
-                let result = c.move_message(&source, uid, uid_validity, &dest).await?;
-                to_json_value(result)
+                let result = c
+                    .move_messages("proton_move_message", &source, &[uid], uid_validity, &dest)
+                    .await?;
+                to_json_value(MoveResult {
+                    source_mailbox: result.source_mailbox,
+                    destination_mailbox: result.destination_mailbox,
+                    uid,
+                    uid_validity,
+                    moved: result.moved,
+                    error: result.error,
+                })
             })
         },
     );
@@ -190,7 +200,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
                 let uid_validity = validate_uid_validity(req_i64(&args, "uid_validity")?)?;
                 let dest = validate_mailbox(req_str(&args, "destination_mailbox")?)?;
                 let result = c
-                    .move_messages(&source, &uids, uid_validity, &dest)
+                    .move_messages("proton_move_messages", &source, &uids, uid_validity, &dest)
                     .await?;
                 to_json_value(result)
             })
