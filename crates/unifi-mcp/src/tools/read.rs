@@ -9,7 +9,7 @@ use reqwest::Method;
 use serde_json::{json, Value};
 use urlencoding::encode;
 
-use super::{find_device, page_params, paged_site_schema, site_ref_param};
+use super::{page_params, paged_site_schema, read_device, site_ref_param};
 use crate::client::UniFiClient;
 use crate::firewall::all_policies;
 
@@ -168,7 +168,7 @@ const PORT_FIELDS: &[&str] = &[
     "port_security_mac_address",
     "last_connection.{mac,ip,connected,last_seen}",
 ];
-const PORT_OVERRIDE_FIELDS: &[&str] = &[
+pub(crate) const PORT_OVERRIDE_FIELDS: &[&str] = &[
     "port_idx",
     "name",
     "portconf_id",
@@ -772,24 +772,8 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
         ToolAnnotations::read_only(),
         |c, args| {
             Box::pin(async move {
-                let target = validate_no_control_chars(
-                    req_str(&args, "device_name_or_mac")?,
-                    "device_name_or_mac",
-                    128,
-                )?;
                 let sref = site_ref_param(&c, &args)?;
-                let devices_res = c
-                    .local_request(
-                        Method::GET,
-                        &format!("/proxy/network/api/s/{}/stat/device", encode(&sref)),
-                        None,
-                        None,
-                    )
-                    .await?;
-                let devices = take_list(devices_res, "/data", "devices")?;
-                let Some(dev) = find_device(&devices, &target) else {
-                    return Err(McpError::NotFound(format!("Switch not found: {target}")));
-                };
+                let dev = read_device(&c, &sref, req_str(&args, "device_name_or_mac")?).await?;
                 let ports = dev.get("port_table").cloned().unwrap_or(json!([]));
                 let overrides = dev.get("port_overrides").cloned().unwrap_or(json!([]));
                 Ok(json!({

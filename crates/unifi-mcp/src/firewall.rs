@@ -784,23 +784,23 @@ fn same_name<'a>(policies: &'a [Value], body: &Value) -> Option<(&'a str, &'a Va
 }
 
 /// After a write this means that nobody knows what the gateway has made of it.
-fn upstream(message: String) -> McpError {
+pub(crate) fn upstream(message: String) -> McpError {
     McpError::Upstream {
         status: 502,
         message,
     }
 }
 
-/// The policy was read back, so the message says what is there.
-fn known(message: String) -> McpError {
+/// What is stored was read back, so the message says what is there.
+pub(crate) fn known(message: String) -> McpError {
     McpError::Upstream {
         status: 200,
         message,
     }
 }
 
-/// The policy was read back and shows no effect. Whether that is final depends on the write.
-fn without_effect(write: &Result<Value, McpError>, message: String) -> McpError {
+/// What is stored was read back and shows no effect. Whether that is final depends on the write.
+pub(crate) fn without_effect(write: &Result<Value, McpError>, message: String) -> McpError {
     match write {
         Ok(_) => upstream(message),
         Err(McpError::Upstream { status, .. }) => McpError::Upstream {
@@ -812,7 +812,7 @@ fn without_effect(write: &Result<Value, McpError>, message: String) -> McpError 
 }
 
 /// The error of a write, or what to say if the gateway called it a success.
-fn answer_of(write: &Result<Value, McpError>) -> String {
+pub(crate) fn answer_of(write: &Result<Value, McpError>) -> String {
     match write {
         Ok(answer) => match answer.get("message").and_then(Value::as_str) {
             Some(error) => format!("the gateway answered with an error: {error}"),
@@ -823,7 +823,7 @@ fn answer_of(write: &Result<Value, McpError>) -> String {
 }
 
 /// Why a write shows no effect. Only a clear refusal is final, after anything else it can still come.
-fn no_effect(write: &Result<Value, McpError>) -> String {
+pub(crate) fn no_effect(write: &Result<Value, McpError>) -> String {
     let said = answer_of(write);
     match write {
         Err(e) if e.is_final() => said,
@@ -847,7 +847,7 @@ fn check_stored(sent: &Value, stored: &Value, id: &str) -> Result<(), McpError> 
     )))
 }
 
-fn reason(args: &Value) -> Result<String, McpError> {
+pub(crate) fn reason(args: &Value) -> Result<String, McpError> {
     validate_no_control_chars(opt_str(args, "reason")?.unwrap_or(""), "reason", 256)
 }
 
