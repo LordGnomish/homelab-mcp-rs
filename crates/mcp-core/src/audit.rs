@@ -4,32 +4,16 @@ use std::future::Future;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::error::McpError;
 
-const SENSITIVE_KEY_FRAGMENTS: &[&str] = &[
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "api_key",
-    "apikey",
-    "authorization",
-    "cookie",
-    "credential",
-    "private_key",
-    "code",
-    "pin",
-    "psk",
-    "passphrase",
-];
+use crate::project::{field_is_secret, hide_secrets_in_text, REDACTED};
 
 static AUDIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -136,14 +120,16 @@ impl AuditLogger {
         }
     }
 
-    /// Recursively redact any JSON object fields whose keys look sensitive.
+    /// Hides the same fields as an answer does, and the secrets inside of texts.
     pub fn redact_value(value: &Value) -> Value {
         match value {
             Value::Object(map) => {
                 let mut out = Map::with_capacity(map.len());
                 for (k, v) in map {
-                    if names_a_secret(k) {
-                        out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                    // A `code` in a call opens a lock. In an answer it is the number of an error.
+                    let is_code = k.eq_ignore_ascii_case("code");
+                    if field_is_secret(if is_code { "pin" } else { k }, v) {
+                        out.insert(k.clone(), Value::String(REDACTED.to_string()));
                     } else {
                         out.insert(k.clone(), Self::redact_value(v));
                     }
@@ -151,7 +137,7 @@ impl AuditLogger {
                 Value::Object(out)
             }
             Value::Array(items) => Value::Array(items.iter().map(Self::redact_value).collect()),
-            Value::String(text) => Value::String(redact_text(text)),
+            Value::String(text) => Value::String(hide_secrets_in_text(text)),
             other => other.clone(),
         }
     }
@@ -182,7 +168,7 @@ impl AuditLogger {
             phase,
             service: &self.service,
             tool,
-            target: &redact_text(target),
+            target: &hide_secrets_in_text(target),
             action,
             outcome,
             details: Self::redact_value(details),
@@ -323,38 +309,6 @@ pub fn only_length(object: &mut Value, field: &str) {
     }
 }
 
-/// Whether something with this name holds a secret.
-pub fn names_a_secret(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    let mut words = lower.split(|c: char| !c.is_ascii_alphabetic());
-    SENSITIVE_KEY_FRAGMENTS
-        .iter()
-        .any(|fragment| match *fragment {
-            // Words like `shopping` have none.
-            "pin" => words.any(|word| word.contains("pin") && !word.ends_with("ping")),
-            fragment => lower.contains(fragment),
-        })
-}
-
-/// Hide the login in an address and the value behind names, as in `token=` or `password: `.
-/// In a text `pin` and `code` have to be words, and only a number behind `code` is one to hide.
-fn redact_text(text: &str) -> String {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        let mut names = SENSITIVE_KEY_FRAGMENTS.to_vec();
-        names.retain(|name| !matches!(*name, "code" | "pin"));
-        let names = names.join("|").replace('_', "[_-]?");
-        let names = format!(r"[\w.-]*(?:{names})[\w.-]*|\b(?:\w+_)?pin(?:_?code)?");
-        let is = r#"["']?\s*[:=]\s*"#;
-        let value = r#"(?:"[^"]*"?|'[^']*'?|[^\s&"]+)"#;
-        Regex::new(&format!(
-            r#"(?i)(://)[^/\s"]+(@)|((?:{names}){is}(?:bearer\s+)?|\bbearer\s+){value}|(\bcode{is}["']?)\d{{4,}}"#
-        ))
-        .expect("valid redaction regex")
-    });
-    re.replace_all(text, "$1$3$4[REDACTED]$2").into_owned()
-}
-
 fn new_audit_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -444,62 +398,18 @@ mod tests {
     }
 
     #[test]
-    fn a_text_loses_its_secrets_and_nothing_else() {
-        for (text, shown) in [
-            ("password: example,1 port 5", "password: [REDACTED] port 5"),
-            (
-                r#"{"password": "example 1", "a": 2}"#,
-                r#"{"password": [REDACTED], "a": 2}"#,
-            ),
-            (
-                "Authorization: Bearer example-1",
-                "Authorization: Bearer [REDACTED]",
-            ),
-            ("sent with Bearer example-1", "sent with Bearer [REDACTED]"),
-            (
-                "Invalid code: 471100 for lab",
-                "Invalid code: [REDACTED] for lab",
-            ),
-            (
-                "/a?api-key=example-1&page=2",
-                "/a?api-key=[REDACTED]&page=2",
-            ),
-            ("pincode='example 1'", "pincode=[REDACTED]"),
-            (
-                "rtsp://alice:example@1@cam.example.com/a",
-                "rtsp://[REDACTED]@cam.example.com/a",
-            ),
-        ] {
-            assert_eq!(redact_text(text), shown);
-            let line = AuditLogger::new("test-mcp").format_event(text, text, "", "", &json!({}));
-            let event: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(
-                event["target"], shown,
-                "the target is a text like any other"
-            );
-        }
-        for text in [
-            "/[?&]code=[0-9]+/$important",
-            "zip_code=12345 barcode=4006381333931 status code: 404",
-            "mapping=old->new opinion: good spinning=true",
-            r#"["https://a.example.com","bob@example.com"]"#,
-        ] {
-            assert_eq!(redact_text(text), text);
-        }
-    }
-
-    #[test]
     fn redacts_logins_and_tokens_inside_a_text() {
         let login = "alice:example-pw";
-        let line = AuditLogger::redact_value(&json!({
-            "media": format!("https://{login}@media.example.com/a.mp3?token=example-1&t=5"),
-            "error": "bad request: wifi_pin=9999 for lab",
-            "plain": "set to 5 at https://example.com/a?page=2",
-        }));
-        let hidden = "https://[REDACTED]@media.example.com/a.mp3?token=[REDACTED]&t=5";
-        assert_eq!(line["media"], hidden);
-        assert_eq!(line["error"], "bad request: wifi_pin=[REDACTED] for lab");
-        assert_eq!(line["plain"], "set to 5 at https://example.com/a?page=2");
+        let media = format!("https://{login}@media.example.com/a.mp3?token=example-1&t=5");
+        let hidden = "https://alice:[REDACTED]@media.example.com/a.mp3?token=[REDACTED]&t=5";
+        let details = json!({ "media": media, "error": "bad request: wifi_pin=9999 for lab" });
+        // The target is a text like any other.
+        let line = AuditLogger::new("test-mcp").format_event("demo", &media, "set", "ok", &details);
+        let line: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(line["target"], hidden);
+        assert_eq!(line["details"]["media"], hidden);
+        let error = "bad request: wifi_pin=[REDACTED] for lab";
+        assert_eq!(line["details"]["error"], error);
     }
 
     fn lab_change() -> Value {

@@ -17,6 +17,7 @@ mod tests {
     use mcp_core::audit::AuditLogger;
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::server::{build_router, ServerConfig};
+    use mcp_core::test_support::{assert_answers, MarkedUpstream, R5_SECRET_MARKER as MARKER};
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
@@ -1176,5 +1177,75 @@ mod tests {
         let (base, _port, hits) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
         let (reg, _client) = build_test_registry(base, None, AuditLogger::new(SERVICE_NAME));
         mcp_core::test_support::assert_all_tools_enforce_schema(SERVICE_NAME, &reg, &hits).await;
+    }
+
+    /// Packed into `result`, as older versions do. The other tests use the form without it.
+    fn marked_answer(path: &str) -> Value {
+        if path.ends_with("/sessions") {
+            return json!({ "result": [{
+                "id": 1, "vehicle": "vehicle_1", "identifier": MARKER,
+                "chargedEnergy": 12.4, "co2PerKWh": 40, "socStart": 20, "socEnd": 80, "meterStop": 900.5
+            }] });
+        }
+        if path.contains("/tariff/") {
+            return json!({ "result": { "rates": [{ "start": "2026-12-22T00:00:00Z", "value": 0.25 }] } });
+        }
+        let mut state = sample_evcc_state();
+        state["grid"] = json!({ "power": -1500, "energy": 7.5 });
+        state["pv"] = json!([{ "title": "Roof", "power": 4200 }]);
+        state["battery"]["devices"] = json!([{ "title": "Cellar", "soc": 78 }]);
+        state["batteryGridDischarge"] = json!(false);
+        state["statistics"] = json!({ "30d": { "solarPercentage": 81.5 } });
+        state["forecast"] = json!({ "solar": { "tomorrow": { "energy": 9100 } } });
+        state["circuits"] = json!({ "main": { "power": 700, "maxPower": 11000 } });
+        state["mqtt"] = json!({ "user": MARKER });
+        state["sponsor"] = json!({ "name": MARKER });
+        state["vehicles"]["vehicle_1"]["plan"] =
+            json!({ "soc": 90, "time": "2026-12-22T06:00:00Z" });
+        let loadpoint = &mut state["loadpoints"][0];
+        loadpoint["vehicleIdentity"] = json!(MARKER);
+        loadpoint["minSoc"] = json!(20);
+        loadpoint["effectivePlanTime"] = json!("2026-12-22T06:00:00Z");
+        loadpoint["chargeRemainingDuration"] = json!(3600);
+        loadpoint["sessionPrice"] = json!(1.2);
+        json!({ "result": state })
+    }
+
+    #[tokio::test]
+    async fn a_web_page_is_an_error() {
+        let upstream = MarkedUpstream::spawn(|_| json!("<!doctype html>"), &[]).await;
+        let audit = AuditLogger::new(SERVICE_NAME);
+        let (reg, _) = build_test_registry(upstream.base.clone(), None, audit);
+        let state = reg.get("get_energy_summary").unwrap().call(json!({})).await;
+        assert!(state.unwrap_err().to_string().contains("web page"));
+    }
+
+    #[tokio::test]
+    async fn read_tools_show_their_fields_and_no_secret() {
+        let upstream = MarkedUpstream::spawn(marked_answer, &[]).await;
+        let (reg, _) =
+            build_test_registry(upstream.base.clone(), None, AuditLogger::new(SERVICE_NAME));
+        assert_answers(
+            &reg,
+            &upstream,
+            &[
+                ("get_state", json!({}), Some("/result")),
+                ("get_energy_summary", json!({}), None),
+                ("list_loadpoints", json!({}), Some("/result/loadpoints")),
+                (
+                    "list_vehicles",
+                    json!({}),
+                    Some("/result/vehicles/vehicle_1"),
+                ),
+                ("list_sessions", json!({}), Some("/result")),
+                (
+                    "get_tariffs",
+                    json!({ "tariff_type": "all" }),
+                    Some("/result"),
+                ),
+                ("get_battery_settings", json!({}), None),
+            ],
+        )
+        .await;
     }
 }

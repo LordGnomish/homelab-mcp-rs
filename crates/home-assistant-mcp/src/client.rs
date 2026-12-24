@@ -30,7 +30,7 @@ impl HomeAssistantClient {
         let url = format!("{}{}", self.config.base_url, path);
         let mut req = self
             .http
-            .request(method, &url)
+            .request(method.clone(), &url)
             .bearer_auth(&self.config.token)
             .header(reqwest::header::ACCEPT, "application/json");
 
@@ -65,6 +65,12 @@ impl HomeAssistantClient {
         }
         match serde_json::from_str::<Value>(trimmed) {
             Ok(v) => Ok(v),
+            Err(_) if trimmed.starts_with('<') => Err(McpError::Upstream {
+                status: 502,
+                message: format!(
+                    "Home Assistant {method} {path} answered with a web page, not with data"
+                ),
+            }),
             Err(_) => Ok(json!({ "text": trimmed.chars().take(4096).collect::<String>() })),
         }
     }

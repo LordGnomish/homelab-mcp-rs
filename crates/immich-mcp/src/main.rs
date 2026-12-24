@@ -32,6 +32,7 @@ mod tests {
     use axum::routing::{get, post, put};
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
+    use mcp_core::test_support::{assert_answers, MarkedUpstream};
     use serde_json::{json, Value};
 
     use immich_mcp::client::ImmichClient;
@@ -140,5 +141,66 @@ mod tests {
         tools::register_all(&mut reg, client);
         mcp_core::test_support::assert_all_tools_enforce_schema(crate::SERVICE_NAME, &reg, &hits)
             .await;
+    }
+
+    fn marked_answer(path: &str) -> Value {
+        let user = json!({ "id": SAMPLE_ASSET_ID, "name": "Alex", "email": "alex@example.com" });
+        let album = json!({
+            "id": SAMPLE_ALBUM_ID, "albumName": "Alps 2026", "assetCount": 1,
+            "albumUsers": [{ "role": "editor", "user": user }]
+        });
+        let asset = json!({
+            "id": SAMPLE_ASSET_ID, "type": "IMAGE", "originalFileName": "IMG_0001.HEIC", "isTrashed": false,
+            "exifInfo": { "city": "Zermatt", "make": "Example", "fileSizeInByte": 2841234 },
+            "people": [{ "id": SAMPLE_ALBUM_ID, "name": "Kim" }]
+        });
+        match path.trim_start_matches("/api/") {
+            "server/ping" => json!({ "res": "pong" }),
+            "server/about" => json!({ "version": "1.120.0", "licensed": false }),
+            "server/statistics" => json!({
+                "photos": 1200, "videos": 80, "usageByUser": [{ "userName": "Alex", "photos": 700 }]
+            }),
+            "albums" => json!([album]),
+            "search/smart" => {
+                json!({ "assets": { "total": 1, "nextPage": "2", "items": [asset] } })
+            }
+            "people" => json!({ "total": 1, "people": [{ "id": SAMPLE_ASSET_ID, "name": "Kim" }] }),
+            "timeline/buckets" => json!([{ "timeBucket": "2026-12-01", "count": 3 }]),
+            _ => {
+                let mut album = album;
+                album["assets"] = json!([asset]);
+                album
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_tools_show_their_fields_and_no_secret() {
+        let upstream = MarkedUpstream::spawn(marked_answer, &[]).await;
+        let client = Arc::new(ImmichClient::new_for_test(
+            upstream.base.clone(),
+            "example-api-key",
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        assert_answers(
+            &reg,
+            &upstream,
+            &[
+                ("ping", json!({}), Some("")),
+                ("get_server_info", json!({}), Some("")),
+                ("get_storage_stats", json!({}), Some("")),
+                ("list_albums", json!({}), Some("")),
+                (
+                    "get_album",
+                    json!({ "album_id": SAMPLE_ALBUM_ID }),
+                    Some(""),
+                ),
+                ("search_assets", json!({ "query": "mountains" }), Some("")),
+                ("list_people", json!({}), Some("")),
+                ("get_timeline_buckets", json!({}), Some("")),
+            ],
+        )
+        .await;
     }
 }

@@ -3,6 +3,7 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use mcp_core::args::{opt_bool, opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
+use mcp_core::project::{project, project_named_list, project_page};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::validate_no_control_chars;
 use regex::Regex;
@@ -49,6 +50,50 @@ fn validate_uuid_array(args: &Value, key: &str, max_len: usize) -> Result<Vec<St
     Ok(out)
 }
 
+const ALBUM_FIELDS: &[&str] = &[
+    "id",
+    "albumName",
+    "description",
+    "albumThumbnailAssetId",
+    "shared",
+    "isShared",
+    "assetCount",
+    "ownerId",
+    "owner.{id,name,email}",
+    "createdAt",
+    "updatedAt",
+    "startDate",
+    "endDate",
+    "lastModifiedAssetTimestamp",
+    "hasSharedLink",
+    "isActivityEnabled",
+    "order",
+    "albumUsers.role",
+    "albumUsers.user.{id,name,email}",
+    "contributorCounts.{userId,assetCount}",
+];
+const ASSET_FIELDS: &[&str] = &[
+    "id",
+    "type",
+    "originalFileName",
+    "fileCreatedAt",
+    "fileModifiedAt",
+    "localDateTime",
+    "updatedAt",
+    "isFavorite",
+    "isArchived",
+    "isTrashed",
+    "visibility",
+    "duration",
+    "width",
+    "height",
+    "exifInfo.{dateTimeOriginal,timeZone,city,state,country,latitude,longitude}",
+    "exifInfo.{make,model,lensModel,fNumber,focalLength,iso,exposureTime}",
+    "exifInfo.{description,rating,fileSizeInByte,exifImageWidth,exifImageHeight,orientation}",
+    "people.{id,name}",
+    "tags.{id,value}",
+];
+
 // 1. ping
 struct PingTool(Arc<ImmichClient>);
 
@@ -64,9 +109,11 @@ impl ToolHandler for PingTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/api/server/ping", &[], None)
-            .await
+            .await?;
+        Ok(project(raw, &["res"]))
     }
 }
 
@@ -87,9 +134,34 @@ impl ToolHandler for GetServerInfoTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/api/server/about", &[], None)
-            .await
+            .await?;
+        Ok(project(
+            raw,
+            &[
+                "version",
+                "versionUrl",
+                "build",
+                "buildUrl",
+                "buildImage",
+                "buildImageUrl",
+                "nodejs",
+                "ffmpeg",
+                "imagemagick",
+                "libvips",
+                "exiftool",
+                "repository",
+                "repositoryUrl",
+                "sourceRef",
+                "sourceCommit",
+                "sourceUrl",
+                "thirdPartySourceUrl",
+                "thirdPartyBugFeatureUrl",
+                "licensed",
+            ],
+        ))
     }
 }
 
@@ -110,9 +182,23 @@ impl ToolHandler for GetStorageStatsTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/api/server/statistics", &[], None)
-            .await
+            .await?;
+        Ok(project(
+            raw,
+            &[
+                "photos",
+                "videos",
+                "usage",
+                "usagePhotos",
+                "usageVideos",
+                "usageRaw",
+                "usageByUser.{userId,userName,photos,videos,usage,usagePhotos,usageVideos}",
+                "usageByUser.quotaSizeInBytes",
+            ],
+        ))
     }
 }
 
@@ -140,9 +226,11 @@ impl ToolHandler for ListAlbumsTool {
         if let Some(shared) = opt_bool(&args, "shared")? {
             query.push(("shared".to_string(), shared.to_string()));
         }
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/api/albums", &query, None)
-            .await
+            .await?;
+        Ok(project(raw, ALBUM_FIELDS))
     }
 }
 
@@ -174,7 +262,13 @@ impl ToolHandler for GetAlbumTool {
             query.push(("withoutAssets".to_string(), wa.to_string()));
         }
         let path = format!("/api/albums/{id}");
-        self.0.request(Method::GET, &path, &query, None).await
+        let raw = self.0.request(Method::GET, &path, &query, None).await?;
+        Ok(project_named_list(
+            raw,
+            "assets",
+            ASSET_FIELDS,
+            ALBUM_FIELDS,
+        ))
     }
 }
 
@@ -270,9 +364,16 @@ impl ToolHandler for SearchAssetsTool {
             "/api/search/metadata"
         };
         let payload = Value::Object(body);
-        self.0
+        let raw = self
+            .0
             .request(Method::POST, endpoint, &[], Some(&payload))
-            .await
+            .await?;
+        Ok(project_named_list(
+            raw,
+            "assets.items",
+            ASSET_FIELDS,
+            &["{assets,albums}.{total,count}", "assets.nextPage"],
+        ))
     }
 }
 
@@ -314,9 +415,24 @@ impl ToolHandler for ListPeopleTool {
             }
             query.push(("size".to_string(), size.to_string()));
         }
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/api/people", &query, None)
-            .await
+            .await?;
+        Ok(project_named_list(
+            raw,
+            "people",
+            &[
+                "id",
+                "name",
+                "birthDate",
+                "isHidden",
+                "isFavorite",
+                "updatedAt",
+                "color",
+            ],
+            &["total", "hidden", "hasNextPage"],
+        ))
     }
 }
 
@@ -351,9 +467,11 @@ impl ToolHandler for GetTimelineBucketsTool {
         if let Some(arch) = opt_bool(&args, "is_archived")? {
             query.push(("isArchived".to_string(), arch.to_string()));
         }
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/api/timeline/buckets", &query, None)
-            .await
+            .await?;
+        Ok(project_page(raw, &["timeBucket", "count"]))
     }
 }
 

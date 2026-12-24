@@ -16,6 +16,7 @@ use axum::{Json, Router};
 use mcp_core::audit::AuditLogger;
 use mcp_core::protocol::{JsonRpcRequest, ToolRegistry};
 use mcp_core::server::{build_router, HealthProbe, ServerConfig};
+use mcp_core::test_support::{plant_markers, R5_SECRET_MARKER};
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -270,6 +271,8 @@ enum Mood {
     Slow(u64),
     /// A read gets an answer that nobody understands.
     Strange,
+    /// Every object in an answer has secrets next to its other fields.
+    Marked,
 }
 
 /// One upstream for all servers. It reads the audit file whenever a write arrives.
@@ -357,7 +360,7 @@ async fn answer(State(up): State<Upstream>, method: Method, uri: Uri, body: Byte
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     }
-    let found = if let Some((_, id)) = path.split_once("/firewall/policies") {
+    let mut found = if let Some((_, id)) = path.split_once("/firewall/policies") {
         up.policy(&method, id.trim_start_matches('/'), &body)
     } else if path.ends_with("/assets") {
         // A photo that was in the album before is fine.
@@ -378,6 +381,10 @@ async fn answer(State(up): State<Upstream>, method: Method, uri: Uri, body: Byte
             return StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
         Mood::Half if method != Method::GET => return "{\"data\": \"exam".into_response(),
+        // The firewall tools compare all fields with the request, one more is an error there.
+        Mood::Marked if !path.contains("/firewall/") => {
+            found.iter_mut().for_each(|v| plant_markers(v, true, &[]))
+        }
         _ => {}
     }
     let missing = || StatusCode::NOT_FOUND.into_response();
@@ -648,6 +655,19 @@ async fn the_result_line_has_what_the_answer_says() {
         let (_, _, events) = run(&row, Mood::Normal).await;
         assert!(events[0]["details"].get(field).is_none(), "{tool}");
         assert_eq!(events[1]["details"][field], json!([said]), "{tool}");
+    }
+}
+
+/// A write does not show a secret of its upstream either, neither to the caller nor in the log.
+#[tokio::test]
+async fn a_write_shows_no_secret_of_the_upstream() {
+    for row in table() {
+        let (answer, _, events) = run(&row, Mood::Marked).await;
+        let answer = answer.unwrap_or_else(|error| panic!("{}: {error}", row.tool));
+        for shown in [json!(answer), json!(events)] {
+            let shown = shown.to_string();
+            assert!(!shown.contains(R5_SECRET_MARKER), "{}: a secret", row.tool);
+        }
     }
 }
 

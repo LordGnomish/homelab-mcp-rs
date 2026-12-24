@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use mcp_core::args::opt_i64;
 use mcp_core::error::McpError;
+use mcp_core::project::{project, project_named_list};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use serde_json::{json, Map, Value};
 
@@ -40,6 +41,131 @@ pub(super) fn register(registry: &mut ToolRegistry, client: &EvccClient) {
 // Read-only tools (7)
 // =========================================================================
 
+// Names as in evcc's `core/keys`, with older names for older versions. The number of the RFID card
+// is left out on purpose: `vehicleIdentity` of a loadpoint and `identifier` of a session.
+const STATE_FIELDS: &[&str] = &[
+    "siteTitle",
+    "version",
+    "currency",
+    "pvPower",
+    "pvEnergy",
+    "pv.{title,power,energy}",
+    "gridPower",
+    "grid.{power,energy,powers,currents}",
+    "homePower",
+    "auxPower",
+    "{aux,ext,consumers}.{title,power,energy}",
+    "circuits.*.{title,power,current,maxPower,maxCurrent}",
+    "greenShareHome",
+    "greenShareLoadpoints",
+    "autarkyHome",
+    "autarkyLoadpoints",
+    "statistics.*.{solarPercentage,chargedKWh,avgPrice,avgCo2}",
+    "forecast.solar.scale",
+    "forecast.solar.{today,tomorrow,dayAfterTomorrow}.{energy,complete}",
+    "battery.{title,power,energy,soc,capacity,controllable}",
+    "battery.devices.{title,power,energy,soc,capacity,controllable}",
+    "batterySoc",
+    "batteryPower",
+    "batteryEnergy",
+    "batteryCapacity",
+    "batteryMode",
+    "batteryModeExternal",
+    "prioritySoc",
+    "bufferSoc",
+    "bufferStartSoc",
+    "batteryDischargeControl",
+    "batteryGridChargeActive",
+    "batteryGridChargeLimit",
+    "batteryGridDischarge",
+    "batteryGridDischargeActive",
+    "batteryGridDischargeLimit",
+    "residualPower",
+    "smartCostType",
+    "smartCostAvailable",
+    "smartFeedInPriorityAvailable",
+    "tariffGrid",
+    "tariffFeedIn",
+    "tariffCo2",
+    "tariffSolar",
+    "tariffPriceHome",
+    "tariffPriceLoadpoints",
+    "tariffCo2Home",
+    "tariffCo2Loadpoints",
+    "vehicles.*.{title,capacity,minSoc,limitSoc,minCurrent,maxCurrent,phases,priority,features}",
+    "vehicles.*.plan.{soc,time}",
+    "vehicles.*.repeatingPlans.{active,soc,time,tz,weekdays}",
+];
+const LOADPOINT_FIELDS: &[&str] = &[
+    "name",
+    "title",
+    "mode",
+    "priority",
+    "effectivePriority",
+    "chargePower",
+    "chargeCurrents",
+    "chargeVoltages",
+    "offeredCurrent",
+    "connected",
+    "connectedDuration",
+    "charging",
+    "chargerStatusReason",
+    "enabled",
+    "vehicleName",
+    "vehicleTitle",
+    "vehicleSoc",
+    "vehicleLimitSoc",
+    "vehicleRange",
+    "vehicleOdometer",
+    "vehicleClimaterActive",
+    "vehicleDetectionActive",
+    "vehicleWelcomeActive",
+    "minSoc",
+    "effectiveMinSoc",
+    "limitSoc",
+    "effectiveLimitSoc",
+    "limitEnergy",
+    "chargedEnergy",
+    "chargeDuration",
+    "chargeRemainingEnergy",
+    "chargeRemainingDuration",
+    "chargeTotalImport",
+    "sessionEnergy",
+    "sessionPrice",
+    "sessionPricePerKWh",
+    "sessionCo2PerKWh",
+    "sessionSolarPercentage",
+    "minCurrent",
+    "maxCurrent",
+    "effectiveMinCurrent",
+    "effectiveMaxCurrent",
+    "phasesConfigured",
+    "phasesActive",
+    "pvAction",
+    "pvRemaining",
+    "enableThreshold",
+    "disableThreshold",
+    "enableDelay",
+    "disableDelay",
+    "batteryBoost",
+    "batteryBoostLimit",
+    "planActive",
+    "planTime",
+    "planSoc",
+    "planEnergy",
+    "planOverrun",
+    "planProjectedStart",
+    "planProjectedEnd",
+    "effectivePlanTime",
+    "effectivePlanSoc",
+    "smartCostActive",
+    "smartCostLimit",
+    "smartCostNextStart",
+    "smartFeedInPriorityActive",
+    "smartFeedInPriorityLimit",
+    "smartFeedInPriorityNextStart",
+];
+
 pub(super) struct GetStateTool {
     pub(super) client: EvccClient,
 }
@@ -49,7 +175,8 @@ impl ToolHandler for GetStateTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "get_state".to_string(),
-            description: "Get the full raw evcc state JSON from /api/state.".to_string(),
+            description: "Get a fixed set of evcc site, battery, PV, grid, and loadpoint fields."
+                .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -60,11 +187,17 @@ impl ToolHandler for GetStateTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        Ok(self
+        let state = self
             .client
             .request(Method::GET, "/api/state", &[], false)
             .await?
-            .unwrap_or_else(|| json!({})))
+            .unwrap_or_else(|| json!({}));
+        Ok(project_named_list(
+            state,
+            "loadpoints",
+            LOADPOINT_FIELDS,
+            STATE_FIELDS,
+        ))
     }
 }
 
@@ -167,7 +300,7 @@ impl ToolHandler for ListLoadpointsTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "list_loadpoints".to_string(),
-            description: "List all configured evcc loadpoints with 1-based IDs and full status."
+            description: "List all configured evcc loadpoints with 1-based IDs, their status, limits and plan."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -192,9 +325,11 @@ impl ToolHandler for ListLoadpointsTool {
                 arr.iter()
                     .enumerate()
                     .map(|(idx, lp)| {
-                        let mut map = lp.as_object().cloned().unwrap_or_default();
-                        map.insert("id".to_string(), json!(idx + 1));
-                        Value::Object(map)
+                        let mut item = project(lp.clone(), LOADPOINT_FIELDS);
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert("id".to_string(), json!(idx + 1));
+                        }
+                        item
                     })
                     .collect()
             })
@@ -240,10 +375,32 @@ impl ToolHandler for ListVehiclesTool {
             .and_then(|v| v.as_object())
             .map(|obj| {
                 obj.iter()
+                    .filter(|(_, cfg)| cfg.is_object())
                     .map(|(name, cfg)| {
-                        let mut map = cfg.as_object().cloned().unwrap_or_default();
-                        map.insert("name".to_string(), Value::String(name.clone()));
-                        Value::Object(map)
+                        let mut item = project(
+                            cfg.clone(),
+                            &[
+                                "title",
+                                "capacity",
+                                "soc",
+                                "range",
+                                "limitSoc",
+                                "minSoc",
+                                "targetSoc",
+                                "minCurrent",
+                                "maxCurrent",
+                                "phases",
+                                "mode",
+                                "priority",
+                                "features",
+                                "repeatingPlans.{active,soc,time,tz,weekdays}",
+                                "plan.{soc,time}",
+                            ],
+                        );
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert("name".to_string(), Value::String(name.clone()));
+                        }
+                        item
                     })
                     .collect()
             })
@@ -309,11 +466,35 @@ impl ToolHandler for ListSessionsTool {
         let sessions: Vec<Value> = raw.and_then(|v| v.as_array().cloned()).unwrap_or_default();
         let total = sessions.len();
         let slice: Vec<Value> = sessions.into_iter().take(limit).collect();
+        let projected = project(
+            Value::Array(slice),
+            &[
+                "id",
+                "created",
+                "finished",
+                "chargedEnergy",
+                "chargeDuration",
+                "vehicle",
+                "odometer",
+                "meterStart",
+                "meterStop",
+                "socStart",
+                "socEnd",
+                "addedRange",
+                "price",
+                "pricePerKWh",
+                "referencePricePerKWh",
+                "co2PerKWh",
+                "referenceCo2PerKWh",
+                "solarPercentage",
+                "loadpoint",
+            ],
+        );
 
         Ok(json!({
             "total": total,
-            "returned": slice.len(),
-            "sessions": slice,
+            "returned": projected.as_array().map(|a| a.len()).unwrap_or(0),
+            "sessions": projected,
         }))
     }
 }
@@ -364,7 +545,13 @@ impl ToolHandler for GetTariffsTool {
                     results.insert(t.to_string(), json!({ "available": false }));
                 }
                 Some(data) => {
-                    results.insert(t.to_string(), json!({ "available": true, "data": data }));
+                    results.insert(
+                        t.to_string(),
+                        json!({
+                            "available": true,
+                            "data": project(data, &["rates.{start,end,value,price}", "type", "price", "unit", "currency"])
+                        }),
+                    );
                 }
             }
         }

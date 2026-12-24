@@ -150,7 +150,15 @@ impl EvccClient {
         }
 
         match serde_json::from_str::<Value>(trimmed) {
+            // Older versions, such as 0.200, pack their answers into `result`.
+            Ok(mut v) if method == Method::GET && v.get("result").is_some() => {
+                Ok(Some(v["result"].take()))
+            }
             Ok(v) => Ok(Some(v)),
+            Err(_) if trimmed.starts_with('<') => Err(McpError::Upstream {
+                status: 502,
+                message: format!("evcc {method} {path} answered with a web page, not with data"),
+            }),
             Err(_) => {
                 let snippet: String = trimmed.chars().take(500).collect();
                 Ok(Some(json!({ "ok": true, "text": snippet })))

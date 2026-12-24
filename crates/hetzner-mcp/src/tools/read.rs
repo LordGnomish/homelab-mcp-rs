@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use mcp_core::args::opt_i64;
 use mcp_core::error::McpError;
+use mcp_core::project::{project, project_named_list};
 use mcp_core::protocol::ToolRegistry;
 use mcp_core::validate::validate_positive_i64;
 use serde_json::json;
@@ -11,6 +12,138 @@ use super::{
     ALLOWED_ACTION_STATUSES, ALLOWED_IMAGE_TYPES, ALLOWED_METRIC_TYPES,
 };
 use crate::client::HetznerClient;
+
+const META_FIELDS: &[&str] =
+    &["meta.pagination.{page,per_page,previous_page,next_page,last_page,total_entries}"];
+const SERVER_FIELDS: &[&str] = &[
+    "id",
+    "name",
+    "status",
+    "created",
+    "volumes",
+    "load_balancers",
+    "locked",
+    "backup_window",
+    "outgoing_traffic",
+    "ingoing_traffic",
+    "included_traffic",
+    "primary_disk_size",
+    "rescue_enabled",
+    "public_net.floating_ips",
+    "public_net.{ipv4,ipv6}.{id,ip,blocked,dns_ptr}",
+    "public_net.ipv6.dns_ptr.{ip,dns_ptr}",
+    "public_net.firewalls.{id,status}",
+    "private_net.{network,ip,alias_ips,mac_address}",
+    "server_type.{id,name,description,cores,memory,disk,architecture}",
+    "datacenter.{id,name,description}",
+    "location.{id,name,description,city,country,network_zone}",
+    "image.{id,name,type,description,os_flavor,os_version}",
+    "iso.{id,name,description}",
+    "placement_group.{id,name,type}",
+    "protection.{delete,rebuild}",
+    "labels.*",
+];
+const FIREWALL_FIELDS: &[&str] = &["id", "name", "created", "{rules,applied_to}.**", "labels.*"];
+const NETWORK_FIELDS: &[&str] = &[
+    "id",
+    "name",
+    "ip_range",
+    "servers",
+    "created",
+    "expose_routes_to_vswitch",
+    "load_balancers",
+    "subnets.{type,ip_range,network_zone,gateway,vswitch_id}",
+    "routes.{destination,gateway}",
+    "protection.delete",
+    "labels.*",
+];
+const VOLUME_FIELDS: &[&str] = &[
+    "id",
+    "name",
+    "status",
+    "size",
+    "server",
+    "linux_device",
+    "format",
+    "created",
+    "location.{id,name,description,city,country,network_zone}",
+    "protection.delete",
+    "labels.*",
+];
+const IP_FIELDS: &[&str] = &[
+    "id",
+    "name",
+    "ip",
+    "type",
+    "assignee_id",
+    "assignee_type",
+    "auto_delete",
+    "blocked",
+    "created",
+    "description",
+    "server",
+    "dns_ptr.{ip,dns_ptr}",
+    "{location,home_location}.{id,name,description,city,country,network_zone}",
+    "datacenter.{id,name,description}",
+    "protection.delete",
+    "labels.*",
+];
+const IMAGE_FIELDS: &[&str] = &[
+    "id",
+    "name",
+    "description",
+    "type",
+    "status",
+    "image_size",
+    "disk_size",
+    "created",
+    "bound_to",
+    "os_flavor",
+    "os_version",
+    "architecture",
+    "rapid_deploy",
+    "deprecated",
+    "deleted",
+    "created_from.{id,name}",
+    "protection.delete",
+    "labels.*",
+];
+const SSH_FIELDS: &[&str] = &["id", "name", "fingerprint", "created", "labels.*"];
+const ACTION_FIELDS: &[&str] = &[
+    "id",
+    "command",
+    "status",
+    "progress",
+    "started",
+    "finished",
+    "resources.{id,type}",
+    "error.{code,message}",
+];
+const LOCATION_FIELDS: &[&str] = &[
+    "id",
+    "name",
+    "description",
+    "country",
+    "city",
+    "latitude",
+    "longitude",
+    "network_zone",
+];
+const METRICS_FIELDS: &[&str] = &["start", "end", "step", "time_series.*.values"];
+const PRICING_FIELDS: &[&str] = &[
+    "currency",
+    "vat_rate",
+    "{server_types,load_balancer_types}.{id,name}",
+    "{primary_ips,floating_ips}.type",
+    "{server_types,load_balancer_types,primary_ips,floating_ips}.prices.{location,included_traffic}",
+    "{server_types,load_balancer_types}.prices.price_per_tb_traffic.{net,gross}",
+    "{server_types,load_balancer_types}.prices.{price_hourly,price_monthly}.{net,gross}",
+    "{primary_ips,floating_ips}.prices.{price_hourly,price_monthly}.{net,gross}",
+    "{volume,image}.price_per_gb_month.{net,gross}",
+    "floating_ip.price_monthly.{net,gross}",
+    "traffic.price_per_tb.{net,gross}",
+    "server_backup.percentage",
+];
 
 pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
     // 1. list_servers
@@ -39,7 +172,13 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     opt_filter(&args, "label_selector", 256)?,
                 );
                 push_opt(&mut params, "status", opt_filter(&args, "status", 64)?);
-                c.get("/servers", Some(&params)).await
+                let raw = c.get("/servers", Some(&params)).await?;
+                Ok(project_named_list(
+                    raw,
+                    "servers",
+                    SERVER_FIELDS,
+                    META_FIELDS,
+                ))
             })
         },
     );
@@ -58,7 +197,9 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
         |c, args| {
             Box::pin(async move {
                 let sid = req_positive_id(&args, "server_id")?;
-                c.get(&format!("/servers/{sid}"), None).await
+                let raw = c.get(&format!("/servers/{sid}"), None).await?;
+                let server = raw.get("server").cloned().unwrap_or(raw);
+                Ok(json!({ "server": project(server, SERVER_FIELDS) }))
             })
         },
     );
@@ -97,8 +238,11 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     let s = validate_positive_i64(step, "step")?;
                     params.push(("step".to_string(), s.to_string()));
                 }
-                c.get(&format!("/servers/{sid}/metrics"), Some(&params))
-                    .await
+                let raw = c
+                    .get(&format!("/servers/{sid}/metrics"), Some(&params))
+                    .await?;
+                let metrics = raw.get("metrics").cloned().unwrap_or(raw);
+                Ok(json!({ "metrics": project(metrics, METRICS_FIELDS) }))
             })
         },
     );
@@ -127,7 +271,13 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     "label_selector",
                     opt_filter(&args, "label_selector", 256)?,
                 );
-                c.get("/firewalls", Some(&params)).await
+                let raw = c.get("/firewalls", Some(&params)).await?;
+                Ok(project_named_list(
+                    raw,
+                    "firewalls",
+                    FIREWALL_FIELDS,
+                    META_FIELDS,
+                ))
             })
         },
     );
@@ -146,7 +296,9 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
         |c, args| {
             Box::pin(async move {
                 let fid = req_positive_id(&args, "firewall_id")?;
-                c.get(&format!("/firewalls/{fid}"), None).await
+                let raw = c.get(&format!("/firewalls/{fid}"), None).await?;
+                let fw = raw.get("firewall").cloned().unwrap_or(raw);
+                Ok(json!({ "firewall": project(fw, FIREWALL_FIELDS) }))
             })
         },
     );
@@ -175,7 +327,13 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     "label_selector",
                     opt_filter(&args, "label_selector", 256)?,
                 );
-                c.get("/networks", Some(&params)).await
+                let raw = c.get("/networks", Some(&params)).await?;
+                Ok(project_named_list(
+                    raw,
+                    "networks",
+                    NETWORK_FIELDS,
+                    META_FIELDS,
+                ))
             })
         },
     );
@@ -206,7 +364,13 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     opt_filter(&args, "label_selector", 256)?,
                 );
                 push_opt(&mut params, "status", opt_filter(&args, "status", 64)?);
-                c.get("/volumes", Some(&params)).await
+                let raw = c.get("/volumes", Some(&params)).await?;
+                Ok(project_named_list(
+                    raw,
+                    "volumes",
+                    VOLUME_FIELDS,
+                    META_FIELDS,
+                ))
             })
         },
     );
@@ -235,7 +399,13 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     "label_selector",
                     opt_filter(&args, "label_selector", 256)?,
                 );
-                c.get("/floating_ips", Some(&params)).await
+                let raw = c.get("/floating_ips", Some(&params)).await?;
+                Ok(project_named_list(
+                    raw,
+                    "floating_ips",
+                    IP_FIELDS,
+                    META_FIELDS,
+                ))
             })
         },
     );
@@ -266,7 +436,13 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     opt_filter(&args, "label_selector", 256)?,
                 );
                 push_opt(&mut params, "ip", opt_filter(&args, "ip", 64)?);
-                c.get("/primary_ips", Some(&params)).await
+                let raw = c.get("/primary_ips", Some(&params)).await?;
+                Ok(project_named_list(
+                    raw,
+                    "primary_ips",
+                    IP_FIELDS,
+                    META_FIELDS,
+                ))
             })
         },
     );
@@ -306,7 +482,8 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     opt_filter(&args, "label_selector", 256)?,
                 );
                 push_opt(&mut params, "status", opt_filter(&args, "status", 64)?);
-                c.get("/images", Some(&params)).await
+                let raw = c.get("/images", Some(&params)).await?;
+                Ok(project_named_list(raw, "images", IMAGE_FIELDS, META_FIELDS))
             })
         },
     );
@@ -341,7 +518,8 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     "label_selector",
                     opt_filter(&args, "label_selector", 256)?,
                 );
-                c.get("/ssh_keys", Some(&params)).await
+                let raw = c.get("/ssh_keys", Some(&params)).await?;
+                Ok(project_named_list(raw, "ssh_keys", SSH_FIELDS, META_FIELDS))
             })
         },
     );
@@ -380,7 +558,13 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     ));
                 }
                 params.push(("sort".to_string(), sort));
-                c.get("/actions", Some(&params)).await
+                let raw = c.get("/actions", Some(&params)).await?;
+                Ok(project_named_list(
+                    raw,
+                    "actions",
+                    ACTION_FIELDS,
+                    META_FIELDS,
+                ))
             })
         },
     );
@@ -403,7 +587,13 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
             Box::pin(async move {
                 let mut params = pagination_params(&args)?;
                 push_opt(&mut params, "name", opt_filter(&args, "name", 128)?);
-                c.get("/locations", Some(&params)).await
+                let raw = c.get("/locations", Some(&params)).await?;
+                Ok(project_named_list(
+                    raw,
+                    "locations",
+                    LOCATION_FIELDS,
+                    META_FIELDS,
+                ))
             })
         },
     );
@@ -415,6 +605,12 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
         "get_pricing",
         "Get current Hetzner Cloud pricing for servers, traffic, volumes, IPs, and snapshots.",
         json!({"type": "object", "properties": {}}),
-        |c, _args| Box::pin(async move { c.get("/pricing", None).await }),
+        |c, _args| {
+            Box::pin(async move {
+                let raw = c.get("/pricing", None).await?;
+                let pricing = raw.get("pricing").cloned().unwrap_or(raw);
+                Ok(json!({ "pricing": project(pricing, PRICING_FIELDS) }))
+            })
+        },
     );
 }

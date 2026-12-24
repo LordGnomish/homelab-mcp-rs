@@ -1,6 +1,7 @@
 pub mod args;
 pub mod audit;
 pub mod error;
+pub mod project;
 pub mod protocol;
 pub mod read_only;
 pub mod security;

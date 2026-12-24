@@ -45,9 +45,10 @@ mod tests {
     use axum::{Json, Router};
     use mcp_core::audit::AuditLogger;
     use mcp_core::protocol::ToolRegistry;
+    use mcp_core::test_support::{assert_answers, MarkedUpstream, R5_SECRET_MARKER as MARKER};
     use serde_json::{json, Value};
 
-    use crate::openapi_check::{check_request, parse_query, RecordedRequest};
+    use crate::openapi_check::{check_request, example_answer, parse_query, RecordedRequest};
     use crate::SERVICE_NAME;
     use unifi_mcp::client::UniFiClient;
     use unifi_mcp::tools;
@@ -792,6 +793,125 @@ mod tests {
         tools::register_all(&mut reg, client);
         mcp_core::test_support::assert_all_tools_enforce_schema(crate::SERVICE_NAME, &reg, &hits)
             .await;
+    }
+
+    /// Answers of the Integration API hold every published field. The other two have no published
+    /// format, so here are the fields that matter and the places where they hold secrets.
+    fn marked_answer(version: &str, path: &str) -> Value {
+        if let Some(path) = path.strip_prefix("/proxy/network/integration") {
+            let mut answer = example_answer(version, path);
+            if path.ends_with("/firewall/policies") {
+                answer["totalCount"] = json!(1);
+                answer["data"][0]["metadata"]["origin"] = json!("USER_DEFINED");
+            }
+            // The core takes out every field that names a key.
+            if path.ends_with("/wifi/broadcasts") {
+                answer["data"][0]["securityConfiguration"]["presharedKeyNetworkIds"] =
+                    json!(MARKER);
+            }
+            return answer;
+        }
+        let row = match path.rsplit('/').next().unwrap() {
+            "device" => json!({
+                "name": "example-switch",
+                "x_authkey": MARKER,
+                "port_table": [{
+                    "port_idx": 1, "up": true, "is_uplink": true, "poe_mode": "auto",
+                    "tagged_vlan_mgmt": "block_all", "excluded_networkconf_ids": ["net-9"],
+                    "last_connection": { "mac": "aa:bb:cc:dd:ee:ff", "ip": "192.0.2.7" }
+                }],
+                "port_overrides": [{
+                    "port_idx": 1, "op_mode": "mirror", "mirror_port_idx": 3,
+                    "tagged_vlan_mgmt": "custom", "excluded_networkconf_ids": ["net-9"]
+                }]
+            }),
+            "portconf" => json!({
+                "_id": "prof-1", "name": "IoT", "forward": "customize",
+                "tagged_vlan_mgmt": "custom", "excluded_networkconf_ids": ["net-9"]
+            }),
+            "networkconf" => json!({
+                "_id": "net-1", "name": "VPN", "purpose": "vpn-client", "vlan": 10,
+                "ip_subnet": "192.0.2.1/24",
+                "x_wireguard_private_key": MARKER,
+                "wireguard_client_preshared_key": MARKER,
+                "wireguard_client_configuration_file": format!("PrivateKey = {MARKER}"),
+                "openvpn_configuration": format!("auth-user-pass {MARKER}")
+            }),
+            "user" => json!({
+                "_id": "usr-1", "mac": "aa:bb:cc:dd:ee:ff", "name": "tv", "use_fixedip": true,
+                "fixed_ip": "192.0.2.20", "blocked": true, "local_dns_record_enabled": false
+            }),
+            "hosts" => json!({
+                "id": "host-1", "type": "console", "isBlocked": false,
+                "userData": { "link": MARKER },
+                "reportedState": { "name": "gw", "state": "connected", "wans": [{ "login": MARKER }] }
+            }),
+            "5m" => json!({
+                "metricType": "5m",
+                "periods": [{ "metricTime": "2026-01-01T00:00:00Z", "data": { "wan": { "avgLatency": 5 } } }]
+            }),
+            _ => panic!("no answer for {path}"),
+        };
+        json!({ "data": [row] })
+    }
+
+    #[tokio::test]
+    async fn read_tools_show_every_published_field_and_no_secret() {
+        // Here any name passes: the parts of a rule, and the numbers of an internet line.
+        const WHOLE: &[&str] = &[
+            "action",
+            "source",
+            "destination",
+            "ipProtocolScope",
+            "schedule",
+            "sourceFilter",
+            "destinationFilter",
+            "enforcingDeviceFilter",
+            "wan",
+        ];
+        for answer in [
+            (|path| marked_answer("10.2.105", path)) as fn(&str) -> Value,
+            |path| marked_answer("11.1.65", path),
+        ] {
+            let upstream = MarkedUpstream::spawn(answer, WHOLE).await;
+            let mut reg = ToolRegistry::new();
+            let client = UniFiClient::new_for_test_with_cloud(upstream.base.clone());
+            tools::register_all(&mut reg, Arc::new(client));
+            let switch = json!({ "device_name_or_mac": "example-switch" });
+            let calls = [
+                ("list_consoles", json!({}), Some("")),
+                ("list_sites", json!({}), Some("/data")),
+                ("list_devices", json!({}), Some("")),
+                ("get_device_details", json!({ "device_id": "d" }), Some("")),
+                ("get_device_stats", json!({ "device_id": "d" }), Some("")),
+                ("list_clients", json!({}), Some("")),
+                ("get_client_details", json!({ "client_id": "c" }), Some("")),
+                ("list_networks", json!({}), Some("")),
+                ("list_wifi_broadcasts", json!({}), Some("")),
+                ("list_firewall_zones", json!({}), Some("")),
+                ("list_firewall_policies", json!({}), Some("")),
+                (
+                    "list_firewall_policies",
+                    json!({ "user_defined_only": true }),
+                    Some("/data"),
+                ),
+                ("get_firewall_policy", json!({ "policy_id": "p" }), Some("")),
+                ("list_acl_rules", json!({}), Some("")),
+                ("list_dns_policies", json!({}), Some("")),
+                ("list_traffic_matching_lists", json!({}), Some("")),
+                ("list_vpn_and_wans", json!({}), Some("")),
+                ("get_isp_metrics", json!({}), Some("")),
+                (
+                    "list_switch_ports",
+                    switch.clone(),
+                    Some("/data/0/port_table"),
+                ),
+                ("list_switch_ports", switch, Some("/data/0/port_overrides")),
+                ("list_port_profiles", json!({}), Some("/data")),
+                ("list_known_clients", json!({}), Some("/data")),
+            ];
+            assert_answers(&reg, &upstream, &calls).await;
+        }
     }
 
     #[tokio::test]

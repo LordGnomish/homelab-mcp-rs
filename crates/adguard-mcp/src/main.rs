@@ -33,6 +33,7 @@ mod tests {
     use axum::routing::{get, post};
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
+    use mcp_core::test_support::{assert_answers, MarkedUpstream, R5_SECRET_MARKER as MARKER};
     use serde_json::{json, Value};
 
     use adguard_mcp::client::AdGuardClient;
@@ -289,5 +290,84 @@ mod tests {
         tools::register_all(&mut reg, client);
         mcp_core::test_support::assert_all_tools_enforce_schema(crate::SERVICE_NAME, &reg, &hits)
             .await;
+    }
+
+    fn marked_answer(path: &str) -> Value {
+        match path.trim_start_matches("/control/") {
+            "status" => json!({
+                "version": "v0.107.55", "running": true, "dns_addresses": ["192.0.2.53"],
+                "protection_enabled": false, "protection_disabled_duration": 540000
+            }),
+            "stats" => json!({
+                "num_dns_queries": 1000, "dns_queries": [5, 6],
+                "top_clients": [{ "hockey-tablet": 9 }],
+                "top_queried_domains": [{ "token.example.com": 400 }, { "keyvalueservice.example.com": 380 }],
+                "top_upstreams_avg_time": [{ "tls://dns.example.com": 0.01 }]
+            }),
+            "querylog" => json!({
+                "oldest": "2026-12-21T00:00:00Z",
+                "data": [{
+                    "question": { "name": "video.example.com", "type": "A" },
+                    "answer": [{ "type": "A", "value": "192.0.2.9", "ttl": 55 }],
+                    "client": "192.0.2.4", "client_info": { "name": "Tablet", "whois": {} },
+                    "reason": "FilteredBlockedService", "service_name": "example-video",
+                    "rules": [{ "filter_list_id": 1, "text": "||video.example.com^" }]
+                }]
+            }),
+            "filtering/status" => json!({
+                "enabled": true, "user_rules": ["||tracker.example^"],
+                "filters": [
+                    { "id": 1, "name": "public", "url": "https://lists.example.com/a.txt", "rules_count": 7 },
+                    { "id": 2, "url": format!("https://me:{MARKER}@lists.example.com/b.txt?token={MARKER}") }
+                ]
+            }),
+            "rewrite/list" => json!([{ "domain": "app.example.com", "answer": "192.0.2.10" }]),
+            "blocked_services/get" => json!({
+                "ids": ["example-video"], "schedule": { "time_zone": "UTC", "mon": { "start": 0, "end": 60000 } }
+            }),
+            _ => panic!("no answer for {path}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_web_page_is_an_error() {
+        let upstream = MarkedUpstream::spawn(|_| json!("<!doctype html>"), &[]).await;
+        let client = Arc::new(AdGuardClient::new_for_test(upstream.base.clone()));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        let rewrite = json!({ "domain": "app.example.com", "answer": "192.0.2.10" });
+        for (tool, args) in [("list_rewrites", json!({})), ("add_rewrite", rewrite)] {
+            let error = reg.get(tool).unwrap().call(args).await.unwrap_err();
+            assert!(error.to_string().contains("web page"), "{tool}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_tools_show_their_fields_and_no_secret() {
+        let upstream = MarkedUpstream::spawn(marked_answer, &[]).await;
+        let client = Arc::new(AdGuardClient::new_for_test(upstream.base.clone()));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        assert_answers(
+            &reg,
+            &upstream,
+            &[
+                ("get_status", json!({}), Some("")),
+                ("get_stats", json!({}), Some("/dns_queries")),
+                ("get_query_log", json!({}), Some("")),
+                ("get_filtering_status", json!({}), Some("")),
+                ("list_rewrites", json!({}), Some("")),
+                ("get_blocked_services", json!({}), Some("")),
+            ],
+        )
+        .await;
+        let stats = reg.get("get_stats").unwrap().call(json!({})).await;
+        assert_eq!(
+            stats.unwrap()["top_queried_domains"],
+            json!([
+                { "name": "token.example.com", "value": 400 },
+                { "name": "keyvalueservice.example.com", "value": 380 }
+            ])
+        );
     }
 }

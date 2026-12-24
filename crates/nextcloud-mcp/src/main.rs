@@ -33,7 +33,8 @@ mod tests {
     use axum::routing::{any, delete, get};
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
-    use serde_json::json;
+    use mcp_core::test_support::{assert_answers, MarkedUpstream, R5_SECRET_MARKER as MARKER};
+    use serde_json::{json, Value};
 
     use nextcloud_mcp::client::{normalize_webdav_path, parse_propfind_xml, NextcloudClient};
     use nextcloud_mcp::tools;
@@ -79,7 +80,13 @@ mod tests {
             )
             .route(
                 "/ocs/v2.php/apps/files_sharing/api/v1/shares",
-                get(|| async { Json(json!({ "ocs": { "data": [{ "id": 7, "path": "/Documents" }] } })) })
+                get(|| async {
+                    Json(json!({ "ocs": { "data": [
+                        { "id": 7, "share_type": 3, "password": "example-hash", "share_with": "example-hash" },
+                        { "id": 8, "share_type": 3, "password": null },
+                        { "id": 9, "share_type": 0, "share_with": "bob" }
+                    ] } }))
+                })
                     .post(|| async { Json(json!({ "ocs": { "data": { "id": 8, "token": "sharetok" } } })) }),
             )
             .route(
@@ -170,6 +177,13 @@ mod tests {
             .unwrap();
         assert_eq!(files["count"], 2);
 
+        let shares = reg.get("list_shares").unwrap().call(json!({})).await;
+        let shares = &shares.unwrap()["ocs"]["data"];
+        assert_eq!(shares[0]["protected"], true);
+        assert_eq!(shares[0]["share_with"], Value::Null);
+        assert_eq!(shares[1]["protected"], false);
+        assert_eq!(shares[2]["share_with"], "bob");
+
         let mk = reg
             .get("create_folder")
             .unwrap()
@@ -209,6 +223,76 @@ mod tests {
             .call(json!({ "source_path": "/Documents/../secret", "destination_path": "/Documents/b.txt" }))
             .await
             .is_err());
+    }
+
+    fn marked_answer(path: &str) -> Value {
+        let data = match path.rsplit('/').next().unwrap() {
+            _ if path.contains("/dav/") => return json!(SAMPLE_PROPFIND),
+            "status.php" => {
+                return json!({ "installed": true, "maintenance": false, "version": "30.0.4.1" })
+            }
+            "info" => json!({
+                "nextcloud": {
+                    "system": { "version": "30.0.4", "memcache.local": "apcu", "apps": { "num_installed": 40 } },
+                    "storage": { "num_files": 9000 }
+                },
+                "server": { "webserver": "nginx", "php": { "version": "8.3" }, "database": { "type": "pgsql" } },
+                "activeUsers": { "last24hours": 2 }
+            }),
+            "shares" => json!([
+                { "id": "7", "share_type": 3, "path": "/a", "label": "holiday", "share_with": MARKER,
+                  "url": format!("https://cloud.example.com/s/{MARKER}") },
+                { "id": "9", "share_type": 0, "path": "/c", "share_with": "kim" }
+            ]),
+            "search" => {
+                json!({ "entries": [{ "title": "report.pdf", "attributes": { "path": "/a" } }] })
+            }
+            "apps" => json!({ "apps": ["files"] }),
+            "users" => json!({ "users": ["alice"] }),
+            "alice" => json!({ "id": "alice", "quota": { "used": 1024, "relative": 0.1 } }),
+            _ => panic!("no answer for {path}"),
+        };
+        json!({ "ocs": { "meta": { "statuscode": 200 }, "data": data } })
+    }
+
+    #[tokio::test]
+    async fn read_tools_show_their_fields_and_no_secret() {
+        // The numbers of the server are maps with free names.
+        const FREE: &[&str] = &[
+            "system",
+            "storage",
+            "php",
+            "database",
+            "activeUsers",
+            "apps",
+        ];
+        let upstream = MarkedUpstream::spawn(marked_answer, FREE).await;
+        let client = Arc::new(NextcloudClient::new_for_test(
+            upstream.base.clone(),
+            "alice",
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        assert_answers(
+            &reg,
+            &upstream,
+            &[
+                ("status", json!({}), Some("")),
+                ("server_info", json!({}), Some("")),
+                ("list_files", json!({ "path": "/Documents" }), None),
+                ("search_files", json!({ "term": "report" }), Some("")),
+                (
+                    "get_file_metadata",
+                    json!({ "path": "/Documents/report.pdf" }),
+                    None,
+                ),
+                ("list_shares", json!({}), Some("")),
+                ("list_apps", json!({}), Some("")),
+                ("list_users", json!({}), Some("")),
+                ("get_quota", json!({ "user_id": "alice" }), Some("")),
+            ],
+        )
+        .await;
     }
 
     #[tokio::test]
