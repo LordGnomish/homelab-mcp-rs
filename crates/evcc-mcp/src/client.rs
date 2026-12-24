@@ -141,7 +141,9 @@ impl EvccClient {
             *self.session_cookie.write().await = None;
         }
 
-        let body_text = resp.text().await.unwrap_or_default();
+        let body_text = mcp_core::upstream::read_text(resp)
+            .await
+            .unwrap_or_default();
         if !status.is_success() {
             let detail = extract_sanitized_error(&body_text);
             return Err(McpError::Upstream {

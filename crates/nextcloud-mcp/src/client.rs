@@ -281,7 +281,9 @@ impl NextcloudClient {
                 message: format!("Nextcloud status request failed: {e}"),
             })?;
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = mcp_core::upstream::read_text(resp)
+            .await
+            .unwrap_or_default();
         if !status.is_success() {
             return Err(McpError::Upstream {
                 status: status.as_u16(),
@@ -320,7 +322,9 @@ impl NextcloudClient {
             message: format!("Nextcloud OCS request failed: {e}"),
         })?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = mcp_core::upstream::read_text(resp)
+            .await
+            .unwrap_or_default();
         if !status.is_success() {
             return Err(McpError::Upstream {
                 status: status.as_u16(),
@@ -360,7 +364,9 @@ impl NextcloudClient {
                 message: format!("Nextcloud WebDAV PROPFIND failed: {e}"),
             })?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = mcp_core::upstream::read_text(resp)
+            .await
+            .unwrap_or_default();
         if !status.is_success() && status.as_u16() != 207 {
             return Err(McpError::Upstream {
                 status: status.as_u16(),
@@ -391,7 +397,9 @@ impl NextcloudClient {
             })?;
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = mcp_core::upstream::read_text(resp)
+                .await
+                .unwrap_or_default();
             return Err(McpError::Upstream {
                 status: status.as_u16(),
                 message: text.chars().take(300).collect(),
@@ -434,7 +442,9 @@ impl NextcloudClient {
             })?;
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = mcp_core::upstream::read_text(resp)
+                .await
+                .unwrap_or_default();
             return Err(McpError::Upstream {
                 status: status.as_u16(),
                 message: text.chars().take(300).collect(),

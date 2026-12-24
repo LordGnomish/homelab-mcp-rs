@@ -54,7 +54,9 @@ impl HomeAssistantClient {
         })?;
 
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = mcp_core::upstream::read_text(resp)
+            .await
+            .unwrap_or_default();
 
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(McpError::NotFound(format!(
@@ -113,7 +115,9 @@ impl HomeAssistantClient {
         })?;
 
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = mcp_core::upstream::read_text(resp)
+            .await
+            .unwrap_or_default();
         if !status.is_success() {
             return Err(McpError::Upstream {
                 status: status.as_u16(),

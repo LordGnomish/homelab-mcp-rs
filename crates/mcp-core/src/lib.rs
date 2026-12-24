@@ -7,6 +7,7 @@ pub mod read_only;
 pub mod security;
 pub mod server;
 pub mod tls;
+pub mod upstream;
 pub mod validate;
 
 #[doc(hidden)]

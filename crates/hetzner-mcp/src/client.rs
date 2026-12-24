@@ -134,7 +134,9 @@ impl HetznerClient {
         })?;
 
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = mcp_core::upstream::read_text(resp)
+            .await
+            .unwrap_or_default();
         if !status.is_success() {
             let excerpt: String = text.chars().take(240).collect();
             return Err(McpError::Upstream {

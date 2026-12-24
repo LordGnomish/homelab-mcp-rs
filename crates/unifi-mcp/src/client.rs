@@ -247,7 +247,7 @@ fn no_answer(e: reqwest::Error) -> McpError {
 async fn send_json(req: reqwest::RequestBuilder) -> Result<Value, McpError> {
     let resp = req.send().await.map_err(no_answer)?;
     let status = resp.status();
-    let body = resp.text().await;
+    let body = mcp_core::upstream::read_text(resp).await;
     if !status.is_success() {
         let excerpt: String = body.unwrap_or_default().chars().take(240).collect();
         return Err(McpError::Upstream {
