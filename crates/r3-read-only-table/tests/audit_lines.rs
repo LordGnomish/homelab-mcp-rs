@@ -138,9 +138,10 @@ const TABLE: &str = r#"[
 ["home-assistant-mcp", "call_service",
     {"domain": "input_select", "service": "set_options", "entity_id": "input_select.house_mode", "service_data": {"options": ["home"]}},
     [{"entity_id": "input_select.house_mode", "state": "home", "attributes": {"options": ["home", "away"]}}], {"options": ["home"]}],
-["home-assistant-mcp", "trigger_automation", {"entity_id": "automation.lights", "skip_condition": false},
-    [{"entity_id": "automation.lights", "state": "on", "attributes": {}}], "args"],
-["home-assistant-mcp", "run_script", {"entity_id": "script.evening", "variables": {"level": 3, "gate_code": "example-hidden-2"}},
+["home-assistant-mcp", "trigger_automation", {"entity_id": "automation.lights", "skip_condition": false, "confirm_sensitive": true},
+    [{"entity_id": "automation.lights", "state": "on", "attributes": {}}], {"entity_id": "automation.lights", "skip_condition": false}],
+["home-assistant-mcp", "run_script",
+    {"entity_id": "script.evening", "variables": {"level": 3, "gate_code": "example-hidden-2"}, "confirm_sensitive": true},
     [{"entity_id": "script.evening", "state": "off", "attributes": {}}], {"variables": {"level": 3, "gate_code": "[REDACTED]"}}],
 
 ["immich-mcp", "create_album", {"album_name": "Summer"}, null, {"albumName": "Summer"}],

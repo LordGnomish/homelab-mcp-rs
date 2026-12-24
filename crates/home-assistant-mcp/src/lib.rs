@@ -6,8 +6,9 @@ pub mod validate;
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use axum::body::Body;
     use axum::extract::{Path, Query, State};
@@ -31,8 +32,8 @@ mod tests {
     use crate::tools::{register_tools, TOOL_COUNT};
     use crate::validate::{
         authorize_call_service, hide_logged_secrets, is_allowed_call_service_domain,
-        parse_allowed_actions, parse_owner_devices, sanitize_log_line, validate_domain,
-        validate_entity_id, validate_event_type, ALLOWED_CALL_SERVICE_DOMAINS,
+        parse_allowed_actions, parse_allowed_entities, parse_owner_devices, sanitize_log_line,
+        validate_domain, validate_entity_id, validate_event_type, ALLOWED_CALL_SERVICE_DOMAINS,
     };
 
     const MOCK_HA_TOKEN: &str = "example-ha-long-lived-token-12345";
@@ -307,6 +308,7 @@ mod tests {
             timeout_secs: 5,
             owner_devices,
             allowed_actions,
+            allowed_entities: Vec::new(),
         };
         let client = HomeAssistantClient::new(cfg).unwrap();
         let mut reg = ToolRegistry::new();
@@ -356,6 +358,14 @@ mod tests {
             ]
         );
         assert!(parse_allowed_actions("light.kitchen").is_err());
+        assert!(parse_allowed_entities(" ").unwrap().is_empty());
+        assert_eq!(
+            parse_allowed_entities("light.hall, lock.door").unwrap(),
+            ["light.hall", "lock.door"]
+        );
+        for typo in ["light.*", "all", "light.hall,", "light.hall;light.porch"] {
+            assert!(parse_allowed_entities(typo).is_err(), "{typo}");
+        }
 
         let empty_owner: Vec<String> = Vec::new();
         assert!(authorize_call_service(
@@ -719,6 +729,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_answer_is_an_error_only_if_nothing_can_have_changed() {
         static SET_BY_ANOTHER_CALL: AtomicBool = AtomicBool::new(false);
+        static STARTED: AtomicBool = AtomicBool::new(false);
         let states = get(|Path(entity_id): Path<String>| async move {
             let state = match entity_id.as_str() {
                 "input_text.late" if !SET_BY_ANOTHER_CALL.swap(true, Ordering::Relaxed) => "",
@@ -726,13 +737,17 @@ mod tests {
                 "input_number.target" => "21.5",
                 "input_select.mode" => "home",
                 "input_boolean.guests" | "light.hall" => "on",
+                "automation.stopped" | "automation.started" => "on",
                 "lock.cellar" => "unavailable",
-                "light.slow" => return Err(StatusCode::BAD_GATEWAY),
+                "light.slow" | "automation.unread" => return Err(StatusCode::BAD_GATEWAY),
                 _ => return Err(StatusCode::NOT_FOUND),
             };
-            Ok(Json(
-                json!({ "state": state, "attributes": { "mode": "text" } }),
-            ))
+            let mut attributes = json!({ "mode": "text" });
+            if entity_id.starts_with("automation.") {
+                let again = entity_id.ends_with("started") && STARTED.swap(true, Ordering::Relaxed);
+                attributes["last_triggered"] = json!(if again { "now" } else { "before" });
+            }
+            Ok(Json(json!({ "state": state, "attributes": attributes })))
         });
         let services = post(|| async { Json(json!([])) });
         let app = Router::new()
@@ -742,9 +757,10 @@ mod tests {
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let audit = AuditLogger::new(SERVICE_NAME);
-        let scripts = vec!["script.gone".to_string()];
+        let ids = "script.gone automation.stopped automation.started automation.unread";
+        let actions = ids.split(' ').map(str::to_string).collect();
         let (reg, _) =
-            build_test_registry_with_lists(base_url, MOCK_HA_TOKEN, audit, vec![], scripts);
+            build_test_registry_with_lists(base_url, MOCK_HA_TOKEN, audit, vec![], actions);
         let table = r#"[
             [true, "set_input_helper", {"entity_id": "input_text.note", "value": "Welcome"}],
             [true, "set_input_helper", {"entity_id": "input_text.late", "value": "Welcome"}],
@@ -762,7 +778,10 @@ mod tests {
             [true, "call_service", {"domain": "light", "service": "toggle", "entity_id": "light.gone", "service_data": {"area_id": "hall"}}],
             [true, "call_service", {"domain": "light", "service": "toggle", "service_data": {"area_id": "hall"}}],
             [false, "call_service", {"domain": "lock", "service": "lock", "entity_id": "lock.cellar", "confirm_sensitive": true}],
-            [false, "run_script", {"entity_id": "script.gone"}]
+            [false, "run_script", {"entity_id": "script.gone", "confirm_sensitive": true}],
+            [false, "trigger_automation", {"entity_id": "automation.stopped", "confirm_sensitive": true}],
+            [true, "trigger_automation", {"entity_id": "automation.started", "confirm_sensitive": true}],
+            [true, "trigger_automation", {"entity_id": "automation.unread", "confirm_sensitive": true}]
         ]"#;
         let table: Vec<(bool, String, Value)> = serde_json::from_str(table).unwrap();
         for (is_ok, tool, args) in table {
@@ -938,6 +957,9 @@ mod tests {
             ("alarm_control_panel", "alarm_disarm"),
             ("cover", "open_cover"),
             ("valve", "open_valve"),
+            ("siren", "turn_on"),
+            ("water_heater", "turn_off"),
+            ("scene", "turn_on"),
         ] {
             let entity = format!("{domain}.front");
             let call = json!({ "domain": domain, "service": service, "entity_id": entity });
@@ -991,6 +1013,242 @@ mod tests {
         ] {
             let call = json!({ "domain": "media_player", "service": "play_media", "entity_id": "media_player.kitchen", "service_data": data });
             assert!(!call_service_passes(call).await);
+        }
+    }
+
+    /// The states as Home Assistant sends them: a scene and a group name what is in them, a script
+    /// and an automation do not. The requests come back as `GET light.hall` and `POST light/turn_on`.
+    async fn spawn_house() -> (String, Arc<Mutex<Vec<String>>>) {
+        let requests: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (reads, writes) = (Arc::clone(&requests), Arc::clone(&requests));
+        let state = |Path(id): Path<String>| async move {
+            reads.lock().unwrap().push(format!("GET {id}"));
+            let inside = match id.as_str() {
+                "scene.evening" => json!(["light.hall", "light.upstairs"]),
+                "scene.leaving" => json!(["light.hall", "lock.front_door", "cover.gate"]),
+                "scene.with_group" => json!(["light.hall", "group.doors"]),
+                "scene.with_automation" => json!(["light.hall", "automation.night"]),
+                "scene.empty" => json!([]),
+                "scene.a_text" | "light.a_text" => json!("light.hall"),
+                "scene.a_number" => json!(["light.hall", 1]),
+                "group.doors" => json!(["lock.front_door"]),
+                // Home Assistant keeps such a group in one domain, an extra integration may not.
+                "switch.with_gate" => json!(["switch.fan", "cover.gate"]),
+                "light.upstairs" => json!(["light.hall"]),
+                "light.downstairs" => json!(["light.hall", "light.porch"]),
+                "light.house" => json!(["light.upstairs", "light.downstairs"]),
+                "light.circle" => json!(["light.other_circle"]),
+                "light.other_circle" => json!(["light.circle"]),
+                "light.slow_group" => json!(["light.slow"]),
+                "scene.unread" | "light.unread" => return Err(StatusCode::BAD_GATEWAY),
+                _ => Value::Null,
+            };
+            if id.starts_with("light.slow") {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            let mut attributes = json!({ "last_triggered": "2026-12-01T07:00:00+00:00" });
+            if !inside.is_null() {
+                attributes["entity_id"] = inside;
+            }
+            Ok(Json(json!({ "state": "on", "attributes": attributes })))
+        };
+        let service = |Path((domain, service)): Path<(String, String)>, body: String| async move {
+            let request = format!("POST {domain}/{service} {body}");
+            writes.lock().unwrap().push(request);
+            Json(json!([{ "entity_id": "light.hall", "state": "on" }]))
+        };
+        let app = Router::new()
+            .route("/api/states/{id}", get(state))
+            .route("/api/services/{domain}/{service}", post(service));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, requests)
+    }
+
+    /// Makes one call with this list of allowed entities. Returns the error, the requests and the
+    /// audit lines.
+    async fn call_in_house(
+        list: &[&str],
+        tool: &str,
+        args: &Value,
+    ) -> (String, Vec<String>, Vec<Value>) {
+        static FILES: AtomicUsize = AtomicUsize::new(0);
+        let (base_url, requests) = spawn_house().await;
+        let texts = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-audit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let number = FILES.fetch_add(1, Ordering::Relaxed);
+        let file = dir.join(format!("r6-{}-{number}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let client = HomeAssistantClient::new(HomeAssistantConfig {
+            base_url,
+            token: MOCK_HA_TOKEN.to_string(),
+            tls_fingerprint: None,
+            timeout_secs: 10,
+            owner_devices: texts(&["notify.owner_phone"]),
+            allowed_actions: texts(&["script.lamp", "script.other", "automation.lamp"]),
+            allowed_entities: texts(list),
+        });
+        let mut reg = ToolRegistry::new();
+        let audit = AuditLogger::with_file(SERVICE_NAME, file.clone());
+        register_tools(&mut reg, client.unwrap(), audit);
+        let answer = reg.get(tool).unwrap().call(args.clone()).await;
+        let lines = std::fs::read_to_string(&file).unwrap_or_default();
+        let _ = std::fs::remove_file(&file);
+        let lines = lines
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap());
+        let requests = requests.lock().unwrap().clone();
+        let error = answer.err().map(|error| error.to_string());
+        (error.unwrap_or_default(), requests, lines.collect())
+    }
+
+    /// The call is refused for this reason, nothing is sent, and one line says what was asked.
+    async fn assert_refused(list: &[&str], tool: &str, args: &Value, reason: &str) {
+        let (error, requests, lines) = call_in_house(list, tool, args).await;
+        assert!(error.contains(reason), "{tool} {args}: not for this reason");
+        let sent = requests.iter().any(|request| request.starts_with("POST"));
+        assert!(!sent, "{tool} {args}: it was sent");
+        assert_eq!(lines.len(), 1, "{tool} {args}: audit lines");
+        assert_eq!(lines[0]["outcome"], "refused", "{tool} {args}");
+        let details = &lines[0]["details"];
+        let same_error = details["error"] == error;
+        assert!(same_error, "{tool} {args}: the reason in the line");
+        let logged = &details.get("new").unwrap_or(details)["entity_id"];
+        let asked = &args.get("service_data").unwrap_or(args)["entity_id"];
+        assert_eq!(logged, asked, "{tool} {args}: the entities in the line");
+    }
+
+    /// The call goes out once, after this many states were read. Returns the request.
+    async fn assert_sent(list: &[&str], tool: &str, args: &Value, read: usize) -> String {
+        let (error, mut requests, lines) = call_in_house(list, tool, args).await;
+        assert!(error.is_empty(), "{tool} {args}: refused");
+        assert_eq!(lines.len(), 2, "{tool} {args}: audit lines");
+        let sent = requests.pop().unwrap();
+        assert!(sent.starts_with("POST"), "{tool} {args}: not sent");
+        assert_eq!(requests.len(), read, "{tool} {args}: states read");
+        sent
+    }
+
+    #[tokio::test]
+    async fn what_can_change_a_sensitive_device_needs_the_confirm() {
+        // What the call names, and what the refusal names.
+        for (id, reason) in [
+            (
+                "scene.leaving",
+                "lock.front_door, scene.leaving can change cover.gate",
+            ),
+            ("scene.with_group", "group.doors"),
+            ("scene.with_automation", "automation.night"),
+            ("scene.names_nothing", "any device"),
+            ("scene.empty", "any device"),
+            ("scene.a_text", "any device"),
+            ("scene.a_number", "any device"),
+            ("scene.unread", "any device"),
+            ("switch.with_gate", "cover.gate"),
+            ("script.lamp", "any device"),
+            ("automation.lamp", "any device"),
+        ] {
+            let (tool, mut args, named) = match id.split_once('.').unwrap().0 {
+                "script" => ("run_script", json!({ "entity_id": id }), 1),
+                "automation" => ("trigger_automation", json!({ "entity_id": id }), 1),
+                domain => {
+                    let data = json!({ "entity_id": [format!("{domain}.evening"), id] });
+                    let args =
+                        json!({ "domain": domain, "service": "turn_on", "service_data": data });
+                    ("call_service", args, 2)
+                }
+            };
+            assert_refused(&[], tool, &args, &format!("{id} can change {reason}")).await;
+            args["confirm_sensitive"] = json!(true);
+            assert_sent(&[], tool, &args, named).await;
+        }
+        let gates = json!({ "domain": "cover", "service": "open_cover", "service_data": { "entity_id": ["cover.garage", "cover.gate"] } });
+        assert_refused(&[], "call_service", &gates, "confirm_sensitive=true").await;
+        for (domain, id) in [
+            ("scene", "scene.evening"),
+            ("light", "light.house"),
+            ("light", "light.unread"),
+        ] {
+            let args = json!({ "domain": domain, "service": "turn_on", "entity_id": id });
+            assert_sent(&[], "call_service", &args, 1).await;
+        }
+    }
+
+    /// With a list, a call changes only what is on it. The confirm does not help.
+    #[tokio::test]
+    async fn a_call_changes_only_what_is_on_the_list() {
+        let list = "light.hall light.upstairs light.downstairs light.house light.circle \
+            light.other_circle light.unread light.a_text light.slow_group light.slow scene.evening \
+            scene.leaving scene.names_nothing script.lamp automation.lamp input_boolean.guests \
+            media_player.kitchen media_player.bath";
+        let list: Vec<&str> = list.split_whitespace().collect();
+        // Why the call is refused, or how many states are read before it goes out.
+        let table = r#"[
+            ["light", "turn_on", {}, "name its entities"],
+            ["light", "turn_on", {"entity_id": []}, "name its entities"],
+            ["light", "turn_on", {"area_id": "hall"}, "name its entities"],
+            ["light", "turn_on", {"entity_id": "light.hall", "area_id": "hall"}, "name its entities"],
+            ["light", "turn_on", {"entity_id": "light.hall", "device_id": "x"}, "name its entities"],
+            ["light", "turn_on", {"entity_id": "light.hall", "label_id": "x"}, "name its entities"],
+            ["light", "turn_on", {"entity_id": "light.hall", "floor_id": "x"}, "name its entities"],
+            ["light", "turn_on", {"entity_id": "light.porch"}, "light.porch is not on it"],
+            ["light", "turn_on", {"entity_id": ["light.hall", "light.porch"]}, "light.porch is not on it"],
+            ["light", "turn_on", {"entity_id": "light.downstairs"}, "light.porch is not on it"],
+            ["light", "turn_on", {"entity_id": "light.house"}, "light.porch is not on it"],
+            ["light", "turn_on", {"entity_id": "light.unread"}, "nobody knows what light.unread changes"],
+            ["light", "turn_on", {"entity_id": "light.a_text"}, "nobody knows what light.a_text changes"],
+            ["light", "turn_on", {"entity_id": "light.slow_group"}, "nobody knows what light.slow"],
+            ["light", "turn_on", {"entity_id": "light.hall"}, 1],
+            ["light", "turn_on", {"entity_id": "light.upstairs"}, 2],
+            ["light", "turn_on", {"entity_id": "light.circle"}, 2],
+            ["scene", "turn_on", {"entity_id": "scene.leaving"}, "lock.front_door is not on it"],
+            ["scene", "turn_on", {"entity_id": "scene.names_nothing"}, "nobody knows what scene.names_nothing changes"],
+            ["scene", "turn_on", {"entity_id": "scene.evening"}, 3],
+            ["media_player", "join", {"entity_id": "media_player.kitchen", "group_members": "media_player.hall"}, "media_player.hall is not on it"],
+            ["media_player", "join", {"entity_id": "media_player.kitchen", "group_members": ["media_player.bath", "media_player.hall"]}, "media_player.hall is not on it"],
+            ["media_player", "join", {"entity_id": "media_player.kitchen", "group_members": ["media_player.bath"]}, 2],
+            ["notify", "owner_phone", {"message": "x"}, 0],
+            ["notify", "send_message", {"entity_id": "notify.owner_phone", "message": "x"}, 1],
+            ["run_script", null, {"entity_id": "script.other"}, "script.other is not on it"],
+            ["run_script", null, {"entity_id": "script.lamp"}, 1],
+            ["trigger_automation", null, {"entity_id": "automation.lamp"}, 1],
+            ["set_input_helper", null, {"entity_id": "input_boolean.alarm", "value": true}, "input_boolean.alarm is not on it"],
+            ["set_input_helper", null, {"entity_id": "input_boolean.guests", "value": true}, 1]
+        ]"#;
+        let table: Vec<(String, Option<String>, Value, Value)> =
+            serde_json::from_str(table).unwrap();
+        for (tool, service, data, expected) in table {
+            let (tool, mut args) = match service {
+                Some(service) => {
+                    let args = json!({ "domain": tool, "service": service, "service_data": data });
+                    ("call_service", args)
+                }
+                None => (tool.as_str(), data),
+            };
+            args["confirm_sensitive"] = json!(true);
+            match expected.as_str() {
+                Some(reason) => assert_refused(&list, tool, &args, reason).await,
+                None => {
+                    let read = expected.as_u64().unwrap() as usize;
+                    assert_sent(&list, tool, &args, read).await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_automation_keeps_its_conditions_unless_the_caller_says_otherwise() {
+        for (skip, sent) in [
+            (Value::Null, false),
+            (json!(false), false),
+            (json!(true), true),
+        ] {
+            let args = json!({ "entity_id": "automation.lamp", "skip_condition": skip, "confirm_sensitive": true });
+            let request = assert_sent(&[], "trigger_automation", &args, 1).await;
+            let expected = format!("\"skip_condition\":{sent}");
+            assert!(request.contains(&expected), "{args}");
         }
     }
 
@@ -1164,7 +1422,6 @@ mod tests {
         // Indirect call_service targets are refused with zero upstream calls.
         for (domain, service, entity_id) in [
             ("script", "turn_on", "script.movie_mode"),
-            ("scene", "turn_on", "scene.evening"),
             ("automation", "trigger", "automation.evening_lights"),
             ("group", "turn_on", "group.lights"),
             ("homeassistant", "turn_on", "light.living_room"),
@@ -1212,13 +1469,13 @@ mod tests {
         listed_reg
             .get("run_script")
             .unwrap()
-            .call(json!({ "entity_id": "script.movie_mode" }))
+            .call(json!({ "entity_id": "script.movie_mode", "confirm_sensitive": true }))
             .await
             .unwrap();
         listed_reg
             .get("trigger_automation")
             .unwrap()
-            .call(json!({ "entity_id": "automation.evening_lights" }))
+            .call(json!({ "entity_id": "automation.evening_lights", "confirm_sensitive": true }))
             .await
             .unwrap();
         let listed_calls = mock.calls.lock().unwrap().clone();
@@ -1493,10 +1750,14 @@ mod tests {
                     json!({ "entity_id": "input_boolean.a", "value": true }),
                     all,
                 ),
-                ("run_script", json!({ "entity_id": "script.movie" }), all),
+                (
+                    "run_script",
+                    json!({ "entity_id": "script.movie", "confirm_sensitive": true }),
+                    all,
+                ),
                 (
                     "trigger_automation",
-                    json!({ "entity_id": "automation.dusk" }),
+                    json!({ "entity_id": "automation.dusk", "confirm_sensitive": true }),
                     all,
                 ),
             ],
@@ -1537,11 +1798,14 @@ mod tests {
             ("get_calendar_events", day),
             ("get_history", json!({ "entity_id": "sensor.a" })),
             ("get_state", json!({ "entity_id": "sensor.a" })),
-            ("run_script", json!({ "entity_id": "script.movie" })),
+            (
+                "run_script",
+                json!({ "entity_id": "script.movie", "confirm_sensitive": true }),
+            ),
             ("set_input_helper", helper),
             (
                 "trigger_automation",
-                json!({ "entity_id": "automation.dusk" }),
+                json!({ "entity_id": "automation.dusk", "confirm_sensitive": true }),
             ),
         ];
         assert_broken_answers(&reg, &upstream, &args).await;

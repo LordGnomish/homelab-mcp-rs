@@ -39,6 +39,7 @@ pub const ALLOWED_CALL_SERVICE_DOMAINS: &[&str] = &[
 
 /// Allowed domains that also need `confirm_sensitive=true` and a named entity.
 /// The confirm stops slips. It is not an approval, because the model fills it in.
+/// A scene does without it if its state names its devices and all of them are harmless.
 pub const SENSITIVE_DOMAINS: &[&str] = &[
     "alarm_control_panel",
     "cover",
@@ -182,6 +183,12 @@ pub fn is_indirect_call_domain(domain: &str) -> bool {
     INDIRECT_CALL_DOMAINS.contains(&domain)
 }
 
+/// Whether `call_service` changes this entity without the confirm.
+pub fn is_harmless(entity_id: &str) -> bool {
+    let domain = entity_domain(entity_id);
+    is_allowed_call_service_domain(domain) && !SENSITIVE_DOMAINS.contains(&domain)
+}
+
 pub fn entity_domain(entity_id: &str) -> &str {
     entity_id.split('.').next().unwrap_or("")
 }
@@ -228,6 +235,22 @@ pub fn allowed_actions_for_domain<'a>(actions: &'a [String], domain: &str) -> Ve
         .filter(|id| id.starts_with(&prefix))
         .map(String::as_str)
         .collect()
+}
+
+/// Parse `HOME_ASSISTANT_ALLOWED_ENTITIES`. Empty or unset means that there is no such limit.
+pub fn parse_allowed_entities(raw: &str) -> Result<Vec<String>, McpError> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let parse = |entry: &str| {
+        validate_entity_id(entry).map_err(|_| {
+            McpError::Config(format!(
+                "HOME_ASSISTANT_ALLOWED_ENTITIES entry '{}' must be an entity ID",
+                entry.trim()
+            ))
+        })
+    };
+    raw.split(',').map(parse).collect()
 }
 
 /// Parse `HOME_ASSISTANT_OWNER_DEVICES`. Empty or unset means no notify targets.
@@ -279,7 +302,7 @@ pub fn collect_entity_ids(
     Ok(ids)
 }
 
-fn collect_entity_id_value(
+pub fn collect_entity_id_value(
     value: &serde_json::Value,
     ids: &mut Vec<String>,
 ) -> Result<(), McpError> {
@@ -367,7 +390,7 @@ pub fn authorize_call_service(
     }
 
     if SENSITIVE_DOMAINS.contains(&domain) {
-        if !confirm_sensitive {
+        if !confirm_sensitive && domain != "scene" {
             return Err(McpError::Forbidden(format!(
                 "domain '{domain}' is sensitive and requires explicit confirm_sensitive=true"
             )));
@@ -421,6 +444,22 @@ fn authorize_owner_notify(
     Err(McpError::Forbidden(
         "notify reaches only devices that are listed in HOME_ASSISTANT_OWNER_DEVICES".to_string(),
     ))
+}
+
+/// The entities that a scene or a group shows in its state, and none for a single device. `None` if
+/// nobody knows them: the state did not come, or a scene does not name its devices.
+pub fn members(entity_id: &str, state: &serde_json::Value) -> Option<Vec<String>> {
+    let members = match state.pointer("/attributes/entity_id") {
+        Some(ids) => {
+            let ids = ids.as_array()?.iter();
+            ids.map(|id| validate_entity_id(id.as_str()?).ok())
+                .collect::<Option<Vec<_>>>()?
+        }
+        None if state == "unknown" => return None,
+        None => Vec::new(),
+    };
+    let known = entity_domain(entity_id) != "scene" || !members.is_empty();
+    known.then_some(members)
 }
 
 /// Home Assistant writes these into its log without a name before the secret: a command that failed,
