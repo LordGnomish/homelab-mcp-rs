@@ -152,7 +152,10 @@ const TABLE: &str = r#"[
 ["nextcloud-mcp", "create_folder", {"path": "/Projects/2026"}, null, "args"],
 ["nextcloud-mcp", "create_share",
     {"path": "/Projects", "share_type": 3, "permissions": 1, "expire_date": "2030-01-01", "confirm_public_link": true, "note": "example-hidden"},
-    null, {"path": "/Projects", "rights": 1, "expire_date": "2030-01-01", "password_set": false, "note": {"bytes": 14}}],
+    null, {"path": "/Projects", "permissions": 1, "expire_date": "2030-01-01", "password_set": false, "note": {"bytes": 14}}],
+["nextcloud-mcp", "create_share",
+    {"path": "/Projects", "share_type": 3, "confirm_public_link": true, "password": "example-hidden"},
+    null, {"path": "/Projects", "permissions": 1, "expire_date": null, "password_set": true}],
 ["nextcloud-mcp", "delete_share", {"share_id": 17},
     {"path": "/Projects", "share_type": 3, "share_with": "[REDACTED]", "permissions": 1, "expiration": null}, null],
 ["nextcloud-mcp", "delete_share", {"share_id": 18},
@@ -434,11 +437,18 @@ async fn answer(State(up): State<Upstream>, method: Method, uri: Uri, body: Byte
             state("sensor.shows_the_code", shown),
         ];
         Some(json!([light("on"), codes[0], codes[1], light("off")]))
-    } else if path.contains("/ocs/") {
-        // Nextcloud 36 OCS v2 success: HTTP 200 and meta.statuscode 200.
-        Some(
-            json!({ "ocs": { "meta": { "status": "ok", "statuscode": 200, "message": "OK" }, "data": { "id": 8 } } }),
-        )
+    } else if path.starts_with("/ocs/") {
+        // The answer to a new link has more fields, these are the ones that matter for the log.
+        // Recorded from Nextcloud 33.0.3 on 24 December 2026, the hash of the password is in two.
+        let link = json!({ "id": "8", "share_type": 3, "permissions": 17, "expiration": "2030-01-01 23:59:59",
+            "url": HIDDEN, "token": HIDDEN, "password": HIDDEN, "share_with": HIDDEN });
+        let data = if method == Method::POST {
+            link
+        } else {
+            json!([])
+        };
+        let meta = json!({ "status": "ok", "statuscode": 200, "message": "OK" });
+        Some(json!({ "ocs": { "meta": meta, "data": data } }))
     } else {
         let action = json!({ "id": 7, "status": "running" });
         Some(json!({ "data": "example", "action": action, "image": { "id": 8 } }))
@@ -725,6 +735,7 @@ async fn the_result_line_has_what_the_answer_says() {
         { "entity_id": "sensor.shows_the_code", "state": "[REDACTED]", "attributes": {} }
     ]);
     let rewrite = json!({ "domain": "nas.example.com", "answer": "192.0.2.5" });
+    let link = json!({ "share_id": "8", "permissions": 17, "expiration": "2030-01-01 23:59:59", "protected": true });
     for (tool, field, said) in [
         ("add_assets_to_album", "already_there", json!(["example"])),
         ("call_service", "changed_during_call", changed),
@@ -734,6 +745,7 @@ async fn the_result_line_has_what_the_answer_says() {
         ("proxmox_vm_power", "upid", json!("example")),
         ("proxmox_delete_snapshot", "upid", json!("example")),
         ("create_folder", "status", json!(200)),
+        ("create_share", "made", link),
         ("move_path", "status", json!(200)),
         ("delete_rewrite", "args", rewrite),
         ("update_firewall_policy", "policy_name", json!("Printer")),
@@ -818,6 +830,24 @@ async fn only_a_write_that_replaces_a_list_waits_for_the_one_before() {
             "{tool}: the read before the second write"
         );
         let _ = std::fs::remove_file(&file);
+    }
+}
+
+/// A public link without the confirm, or with neither an expiry date nor a password: one line, and
+/// nothing is sent.
+#[tokio::test]
+async fn a_refused_link_is_in_the_log() {
+    for missing in ["confirm_public_link", "expire_date"] {
+        let mut rows = table().into_iter();
+        let mut row = rows.find(|row| row.tool == "create_share").unwrap();
+        row.args.as_object_mut().unwrap().remove(missing);
+        let (answer, up, events) = run(&row, Mood::Normal).await;
+        assert!(answer
+            .unwrap_err()
+            .contains("confirm_public_link=true and an expiry date or a password"));
+        assert!(up.writes().is_empty(), "{missing}: it was sent");
+        assert_eq!(events.len(), 1, "{missing}");
+        assert_eq!(events[0]["outcome"], "refused", "{missing}");
     }
 }
 
