@@ -30,17 +30,19 @@ mod tests {
     use std::sync::Arc;
 
     use axum::http::StatusCode;
-    use axum::middleware::from_fn;
     use axum::routing::get;
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::test_support::{
-        assert_answers, assert_broken_answers, assert_health, BrokenUpstream, MarkedUpstream,
+        assert_answers, assert_broken_answers, assert_health, checked, serve, BrokenUpstream,
+        MarkedUpstream,
     };
     use serde_json::{json, Value};
 
     use paperless_mcp::client::PaperlessClient;
     use paperless_mcp::tools;
+
+    const OPENAPI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/openapi");
 
     async fn spawn_mock_paperless() -> String {
         let app = Router::new()
@@ -92,18 +94,8 @@ mod tests {
             .route(
                 "/api/statistics/",
                 get(|| async { Json(json!({ "documents_total": 120, "documents_inbox": 3 })) }),
-            )
-            .layer(from_fn(|req, next| async move {
-                // Extract of the OpenAPI answer of Paperless-ngx 3.6.3, dumped 2026-12-24.
-                mcp_core::test_support::check_published("paperless", "", &[], req, next).await
-            }));
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        format!("http://{addr}")
+            );
+        serve(checked(OPENAPI, app)).await
     }
 
     #[tokio::test]
@@ -309,8 +301,9 @@ mod tests {
 
     #[tokio::test]
     async fn read_tools_show_their_fields_and_no_secret() {
-        let upstream =
-            MarkedUpstream::spawn_checked(marked_answer, &["children"], "paperless", "", &[]).await;
+        const FREE: &[&str] = &["children"];
+        let more = json!({ "query": "paid", "tag_ids": [1, 2] });
+        let upstream = MarkedUpstream::spawn_checked(marked_answer, FREE, OPENAPI, more).await;
         let client = Arc::new(PaperlessClient::new_for_test(
             upstream.base.clone(),
             "example-token",

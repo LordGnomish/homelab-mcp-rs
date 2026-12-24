@@ -44,14 +44,12 @@ mod tests {
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::test_support::{
         assert_answers, assert_broken_answers, assert_every_part_is_checked, assert_health,
-        BrokenUpstream, MarkedUpstream, R5_SECRET_MARKER as MARKER,
+        checked, serve, BrokenUpstream, MarkedUpstream, R5_SECRET_MARKER as MARKER,
     };
     use serde_json::{json, Value};
 
     use crate::SERVICE_NAME;
-    use mcp_core::test_support::openapi_check::{
-        check_request, example_answer, parse_query, RecordedRequest,
-    };
+    use mcp_core::openapi_check::{example_answer, parse_query};
     use unifi_mcp::client::UniFiClient;
     use unifi_mcp::tools;
 
@@ -97,6 +95,25 @@ mod tests {
             policy["metadata"] = json!({ "origin": origin });
         }
         policy
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        query: Vec<(String, String)>,
+        body: Option<Value>,
+    }
+
+    /// The published format for the version that the fake gateway plays. An update sends back what the
+    /// gateway knows, so a request to one version does not have to fit the other.
+    fn published(version: &str) -> String {
+        let version = match version.starts_with("10.") {
+            true => "10.2.105",
+            false => "11.1.65",
+        };
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/openapi");
+        format!("{folder}/network-{version}.json")
     }
 
     #[derive(Clone)]
@@ -276,12 +293,8 @@ mod tests {
         let app = Router::new()
             .fallback(any(mock_handler))
             .with_state(handle.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        (format!("http://{addr}"), handle)
+        let extract = published(&handle.inner.lock().unwrap().version);
+        (serve(checked(&extract, app)).await, handle)
     }
 
     async fn mock_handler(
@@ -302,21 +315,15 @@ mod tests {
             query: parse_query(uri.query()),
             body: parsed_body,
         };
-        let (version, fault) = {
+        let fault = {
             let mut state = handle.inner.lock().unwrap();
             state.requests.push(request.clone());
             let faults = state.faults.get_mut(method.as_str());
-            let fault = faults
+            faults
                 .filter(|_| path.contains("/firewall/policies") || path.contains("/device"))
                 .and_then(VecDeque::pop_front)
-                .flatten();
-            (state.version.clone(), fault)
+                .flatten()
         };
-        if path.starts_with("/proxy/network/integration") {
-            if let Err(err) = check_request(&version, &request) {
-                return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
-            }
-        }
         let status = |code| StatusCode::from_u16(code).unwrap().into_response();
         if let Some(Fault::NotDone(code)) = fault {
             return status(code);
@@ -1175,8 +1182,8 @@ mod tests {
     /// Answers of the Integration API hold every published field. The other two have no published
     /// format, so here are the fields that matter and the places where they hold secrets.
     fn marked_answer(version: &str, path: &str) -> Value {
-        if let Some(path) = path.strip_prefix("/proxy/network/integration") {
-            let mut answer = example_answer(version, path);
+        if path.starts_with("/proxy/network/integration") {
+            let mut answer = example_answer(&published(version), path);
             if path.ends_with("/firewall/policies") {
                 answer["totalCount"] = json!(1);
                 answer["data"][0]["metadata"]["origin"] = json!("USER_DEFINED");
@@ -1246,11 +1253,19 @@ mod tests {
             "enforcingDeviceFilter",
             "wan",
         ];
-        for answer in [
-            (|path| marked_answer("10.2.105", path)) as fn(&str) -> Value,
-            |path| marked_answer("11.1.65", path),
+        for (version, answer) in [
+            (
+                "10.2.105",
+                (|path| marked_answer("10.2.105", path)) as fn(&str) -> Value,
+            ),
+            ("11.1.65", |path| marked_answer("11.1.65", path)),
         ] {
-            let upstream = MarkedUpstream::spawn(answer, WHOLE).await;
+            let more = json!({
+                "console_id": "c", "site_id": "s", "site_ref": "default", "duration": "24h",
+                "begin_timestamp": "2026-12-23T00:00:00Z", "end_timestamp": "2026-12-24T00:00:00Z"
+            });
+            let extract = published(version);
+            let upstream = MarkedUpstream::spawn_checked(answer, WHOLE, &extract, more).await;
             let mut reg = ToolRegistry::new();
             let client = UniFiClient::new_for_test_with_cloud(upstream.base.clone());
             tools::register_all(&mut reg, Arc::new(client));

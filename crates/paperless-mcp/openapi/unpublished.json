@@ -1,0 +1,3 @@
+{
+ "GET /api/documents/": {"why": "Paperless adds this to the answer to a search.", "answer": ["results[].__search_hit__"]}
+}

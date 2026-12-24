@@ -16,7 +16,6 @@ pub const MAX_REPEATING_PLANS: usize = 32;
 pub struct RepeatingPlan {
     pub weekdays: Vec<u8>,
     pub time: String,
-    #[serde(skip_serializing)]
     pub tz: String,
     pub soc: u32,
     pub active: bool,
@@ -164,7 +163,7 @@ pub fn validate_repeating_plans(raw_plans: &[Value]) -> Result<Vec<RepeatingPlan
             .ok_or_else(|| McpError::Validation(format!("plans[{idx}] must be an object")))?;
 
         for key in obj.keys() {
-            if !matches!(key.as_str(), "weekdays" | "time" | "soc" | "active") {
+            if !matches!(key.as_str(), "weekdays" | "time" | "tz" | "soc" | "active") {
                 return Err(McpError::Validation(format!(
                     "plans[{idx}] contains unsupported field '{key}'"
                 )));
@@ -190,13 +189,19 @@ pub fn validate_repeating_plans(raw_plans: &[Value]) -> Result<Vec<RepeatingPlan
             ))
         })?;
 
-        // The published RepeatingPlan of evcc 0.321.1 has no tz. A plan uses the time zone of the site.
-        if obj.get("tz").is_some_and(|v| !v.is_null()) {
-            return Err(McpError::Validation(format!(
-                "plans[{idx}].tz is not a field of the published repeating plan"
-            )));
-        }
-        let tz = DEFAULT_TIMEZONE.to_string();
+        let tz = match obj.get("tz") {
+            None | Some(Value::Null) => DEFAULT_TIMEZONE.to_string(),
+            Some(v) => {
+                let tz_str = v.as_str().ok_or_else(|| {
+                    McpError::Validation(format!("plans[{idx}].tz must be a string"))
+                })?;
+                validate_timezone(tz_str).map_err(|_| {
+                    McpError::Validation(format!(
+                        "plans[{idx}].tz must be a valid IANA timezone string (e.g. Europe/Berlin, UTC)"
+                    ))
+                })?
+            }
+        };
 
         let soc_i64 = obj.get("soc").and_then(|v| v.as_i64()).ok_or_else(|| {
             McpError::Validation(format!(

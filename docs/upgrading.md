@@ -68,15 +68,14 @@ There is nothing to convert, and the new settings can stay. But the old version 
 Your assistant learns them from the new list of tools. In prompts, workflows and scripts you have to change them yourself. The calls of adguard, evcc, metrics, paperless, proxmox and teslamate stay the same.
 
 - **All servers:** an argument that a tool does not know is refused, and so is a number above its limit.
-- **hetzner:** `change_server_protection` is now `enable_server_protection` and `disable_server_protection`. Both take `server_id`, the second one also the exact name of the server in `confirm_server_name`. `get_server_metrics` needs `start` and `end`. `list_actions` needs `id`, a list of action ids.
-- **evcc:** `set_vehicle_repeating_plans` has no `tz`. A plan uses the time zone of the site.
+- **hetzner:** `change_server_protection` is now `enable_server_protection` and `disable_server_protection`. Both take `server_id`, the second one also the exact name of the server in `confirm_server_name`. `get_server_metrics` needs `start` and `end`. `list_actions` shows only the actions of servers.
 - **home-assistant:** `fire_event` is gone. `run_script`, `trigger_automation` and `render_template` need the settings of section 1, and the first two also `confirm_sensitive: true`. `trigger_automation` respects the conditions of the automation, unless the call has `skip_condition: true`.
 - **home-assistant, `call_service`:**
   - Only the domains in its description work. Others are refused, for example `script`, `automation`, `homeassistant`, `tts` and `todo`, and so are `entity_id: all` and groups such as `group.all_lights`. `notify` reaches only the devices of section 1.
   - Locks, covers, valves, sirens, alarm panels and water heaters still need `confirm_sensitive: true`, and now the exact `entity_id` instead of an area. Some scenes need `confirm_sensitive: true` too, the error says so.
 - **nextcloud:** `create_share` makes only public links, with `share_type: 3` and without `share_with`. It needs `confirm_public_link: true`, and an `expire_date` or a `password`. A space at the start or end of a path belongs to the name.
 - **proton:** `proton_move_message` and `proton_set_flags` need the `uid_validity` that list, search and get now return. Folder names are written as you see them, `Folders/Übersicht` instead of `Folders/&ANw-bersicht`, also in the setting `PROTON_DRAFTS_MAILBOX`. Each entry in `to` and `cc` is exactly one address.
-- **unifi:** changes of firewall policies need UniFi Network 10.2 or later. `index` is gone. A policy with ports needs `ip_protocol` `TCP`, `UDP` or `TCP_UDP`. A new policy needs a name that its two zones do not have yet. An update that changes nothing is an error.
+- **unifi:** changes of firewall policies need UniFi Network 10.2 or later. `index` is gone. A policy with ports needs `ip_protocol` `TCP`, `UDP` or `TCP_UDP`. A new policy needs a name that its two zones do not have yet. An update that changes nothing is an error. The `limit` of a list is 200 at most.
 - **unifi, `update_switch_port`:** `tagged_vlan_mgmt` takes `"auto"` instead of `"allow_all"`. Its value `custom` and the value `customize` of `forward` are gone. It refuses a VLAN, a network, a profile or a port that does not exist, VLAN settings next to a port profile, and a call that changes nothing.
 - **immich:** `list_albums` takes `is_shared` instead of `shared`, and also `is_owned`. `get_album` shows the album without its photos, so `without_assets` is gone. `search_assets` with `album_id` finds them, page by page. `get_timeline_buckets` takes `visibility` (`archive`, `timeline`, `hidden` or `locked`) instead of `size` and `is_archived`.
 
@@ -90,6 +89,7 @@ Your assistant learns them from the new list of tools. In prompts, workflows and
   - nextcloud `list_files`: without the folder itself. Names are written as you see them, `My File.txt` instead of `My%20File.txt`, and `path` goes into the next call.
   - paperless `search_documents`: without the text of the documents. `get_document` returns it.
   - proton `proton_move_message`: look at `moved`. If it is `false`, `error` says why, and `isError` is still `false`.
+  - teslamate: `id` and `car_id` of a car have the real number instead of `0`, and `ascent_m` and `descent_m` are no longer empty.
   - unifi `delete_firewall_policy`: `{"deleted": true, "id": "..."}` instead of `{"ok": true}`.
   - unifi `update_switch_port`: `{"device": "...", "mac": "...", "port": {...}}` instead of the whole record of the switch.
 - **Errors:** look at both `error` and `isError`. Wrong arguments (-32602) and changes on a server that only reads (-32003) come as a JSON-RPC `error`. Many error texts are new. These are errors now too: an empty or broken answer of a device to a read tool, a very large answer, a Home Assistant call for a device that is not there or not available, and a no of Nextcloud to `list_users`, `list_apps` or `get_quota`.

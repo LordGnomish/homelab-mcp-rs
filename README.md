@@ -46,7 +46,7 @@ Do you run a version from before 24 December 2026? Read [docs/upgrading.md](docs
 # Run checks and tests locally
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo test --workspace # also the queries of teslamate-mcp, if TESLAMATE_TEST_DATABASE_URL names a Postgres
 
 # Run an individual server locally
 export MCP_BEARER_TOKEN="replace-with-strong-random-token"

@@ -1,0 +1,20 @@
+{
+ "why": [
+  "`format`: without it the answer is XML.",
+  "`form`: a new share goes out as a form. The file names only JSON, Nextcloud takes both.",
+  "`ocs/v1.php`: takes the same calls as `ocs/v2.php`, but only that one is published.",
+  "`serverinfo` and WebDAV: Nextcloud has no API file for them. The headers of WebDAV are from RFC 4918."
+ ],
+ "GET /ocs/v1.php/cloud/apps": {"header": {"OCS-APIRequest": {"type": "boolean"}}, "query": {"filter": {"enum": ["enabled", "disabled"]}, "format": {"enum": ["json"]}}},
+ "GET /ocs/v1.php/cloud/users": {"header": {"OCS-APIRequest": {"type": "boolean"}}, "query": {"format": {"enum": ["json"]}, "limit": {"type": "integer"}, "offset": {"type": "integer"}, "search": {"type": "string"}}},
+ "GET /ocs/v1.php/cloud/users/{userId}": {"header": {"OCS-APIRequest": {"type": "boolean"}}, "query": {"format": {"enum": ["json"]}}},
+ "GET /ocs/v2.php/apps/serverinfo/api/v1/info": {"header": {"OCS-APIRequest": {"type": "boolean"}}, "query": {"format": {"enum": ["json"]}}},
+ "GET /ocs/v2.php/apps/files_sharing/api/v1/shares": {"query": {"format": {"enum": ["json"]}}},
+ "GET /ocs/v2.php/apps/files_sharing/api/v1/shares/{id}": {"query": {"format": {"enum": ["json"]}}},
+ "POST /ocs/v2.php/apps/files_sharing/api/v1/shares": {"form": true, "query": {"format": {"enum": ["json"]}}},
+ "DELETE /ocs/v2.php/apps/files_sharing/api/v1/shares/{id}": {"query": {"format": {"enum": ["json"]}}},
+ "GET /ocs/v2.php/search/providers/{providerId}/search": {"query": {"format": {"enum": ["json"]}}},
+ "PROPFIND /remote.php/dav/files/**": {"header": {"Depth": {"enum": ["0", "1"]}}, "body": {"type": "string"}},
+ "MKCOL /remote.php/dav/files/**": {},
+ "MOVE /remote.php/dav/files/**": {"header": {"Destination": {"pattern": "^https?://[^/]+/remote.php/dav/files/"}, "Overwrite": {"enum": ["T", "F"]}}}
+}

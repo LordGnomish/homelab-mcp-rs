@@ -20,8 +20,8 @@ use crate::client::UniFiClient;
 pub(super) fn page_params(args: &Value) -> Result<Vec<(String, String)>, McpError> {
     let limit = opt_i64(args, "limit")?.unwrap_or(100);
     let offset = opt_i64(args, "offset")?.unwrap_or(0);
-    if !(1..=500).contains(&limit) {
-        return Err(McpError::Validation("limit must be 1..=500".to_string()));
+    if !(1..=200).contains(&limit) {
+        return Err(McpError::Validation("limit must be 1..=200".to_string()));
     }
     if !(0..=100_000).contains(&offset) {
         return Err(McpError::Validation(
@@ -122,7 +122,7 @@ pub(super) fn paged_site_schema() -> Value {
         "properties": {
             "console_id": { "type": "string" },
             "site_id": { "type": "string" },
-            "limit": { "type": "integer", "default": 100, "minimum": 1, "maximum": 500 },
+            "limit": { "type": "integer", "default": 100, "minimum": 1, "maximum": 200 },
             "offset": { "type": "integer", "default": 0, "minimum": 0 }
         }
     })

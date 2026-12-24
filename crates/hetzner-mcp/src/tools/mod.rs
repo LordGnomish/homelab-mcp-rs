@@ -14,11 +14,17 @@ use crate::client::HetznerClient;
 
 pub(super) const ALLOWED_METRIC_TYPES: &[&str] = &["cpu", "disk", "network", "cpu,disk,network"];
 pub(super) const ALLOWED_IMAGE_TYPES: &[&str] = &["system", "app", "snapshot", "backup"];
+pub(super) const ALLOWED_ACTION_STATUSES: &[&str] = &["running", "success", "error"];
 pub(super) const ALLOWED_POWER_ACTIONS: &[&str] = &["poweron", "shutdown", "reboot", "poweroff"];
 
 pub(super) fn re_server_type() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[a-z0-9-]+$").expect("valid regex"))
+}
+
+pub(super) fn re_sort() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[a-z_]+:(asc|desc)$").expect("valid regex"))
 }
 
 pub(super) fn opt_filter(
