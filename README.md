@@ -32,6 +32,7 @@ Dual-licensed under **MIT** and **Apache-2.0**.
 6. **Audited writes**: Every state-changing tool call emits a single-line JSON audit event with automatic recursive secret redaction.
 7. **No secrets in answers**: Read tools return a fixed list of fields, also inside objects. The core also drops any JSON key that starts with `x_` or names a password, key, token, or secret. The audit log takes the names from the same list. In a URL the core hides the password of the login and parameters such as `token` or `api_key`. In log lines, notes and error texts it also hides the value of a pair such as `password=...`. `[REDACTED]` stands in its place. Home Assistant text fields in password mode, or with a name such as `door_pin`, do not show their text. If fields are missing for one of these reasons, a second text in the answer names them. If the names do not fit, it counts the rest. For most read tools an upstream answer without any of the listed fields is an error. The other read tools show an empty result.
 8. **Minimal distroless containers**: Multi-stage Rust builds produce tiny non-root (`65532:65532`) images with `read_only: true` and `cap_drop: [ALL]`.
+9. **Mail text is written by strangers**: Do not give `proton-mcp` the same client profile as tools that change things.
 
 ## Quick Start
 
