@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use mcp_core::audit::AuditLogger;
 use mcp_core::error::McpError;
+use mcp_core::project::not_there;
 use mcp_core::server::HealthProbe;
 use mcp_core::tls::build_http_client;
 use mcp_core::upstream::{kind_for_method, send_json, CallKind, Good};
@@ -92,15 +93,26 @@ impl ImmichClient {
         };
         send_json("Immich", req, kind, good).await
     }
+
+    /// The tools need Immich 3 or later. Only a version that is too old gives a `Config` error.
+    pub async fn check_version(&self) -> Result<(), McpError> {
+        let version = self
+            .request(Method::GET, "/api/server/version", &[], None)
+            .await?;
+        match version["major"].as_u64() {
+            None => Err(not_there("version")),
+            Some(0..=2) => Err(McpError::Config(format!(
+                "Immich {}.{}.{} is too old, immich-mcp needs Immich 3 or later",
+                version["major"], version["minor"], version["patch"]
+            ))),
+            Some(_) => Ok(()),
+        }
+    }
 }
 
 #[async_trait]
 impl HealthProbe for ImmichClient {
     async fn check(&self) -> (bool, bool) {
-        let ok = self
-            .request(Method::GET, "/api/server/ping", &[], None)
-            .await
-            .is_ok();
-        (true, ok)
+        (true, self.check_version().await.is_ok())
     }
 }

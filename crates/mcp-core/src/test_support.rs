@@ -627,7 +627,7 @@ pub async fn assert_program_reports_a_bad_audit_file(
 
 /// Start `program` with exactly `env`, ask for `tools/list`, call `tool`, stop it.
 /// Returns both answers (none if it did not start), the exit code and the whole log.
-async fn run_program(
+pub async fn run_program(
     program: &str,
     env: &[(&str, &str)],
     tool: &str,
@@ -753,7 +753,8 @@ pub const WEB_PAGE: &str = "<!doctype html><title>Sign in</title>";
 pub async fn assert_health(probe: &impl HealthProbe, upstream: &BrokenUpstream, accepted: &[&str]) {
     let [empty, text, page] = ["", "OK\n", WEB_PAGE].map(|text| accepted.contains(&text));
     for (name, reply, healthy) in [
-        ("data", whole("{}"), true),
+        // Data for all, and a version for immich-mcp.
+        ("data", whole(r#"{"major": 3}"#), true),
         ("half the data", reply("Content-Length: 64", "{"), false),
         ("nothing", whole(""), empty),
         ("a plain text", whole("OK\n"), text),
