@@ -354,10 +354,45 @@ fn list_names(missing: &Missing) -> String {
     format!("{names} and {more} more")
 }
 
+/// The error for an answer without the part that a tool is about.
+pub fn not_there(what: &str) -> McpError {
+    McpError::Upstream {
+        status: 502,
+        message: format!("the answer has no {what}"),
+    }
+}
+
+/// Takes the list at `place`, a JSON pointer, out of an answer. Without it the upstream sent
+/// something else, and that is not an empty list.
+pub fn take_list(mut answer: Value, place: &str, what: &str) -> Result<Vec<Value>, McpError> {
+    match answer.pointer_mut(place).map(Value::take) {
+        Some(Value::Array(list)) => Ok(list),
+        _ => Err(not_there(&format!("list of {what}"))),
+    }
+}
+
+/// Takes the part `name` out of an answer, or the whole answer if it is not packed.
+pub fn unpack(mut answer: Value, name: &str) -> Value {
+    match answer.get_mut(name) {
+        Some(part) => part.take(),
+        None => answer,
+    }
+}
+
+/// One part of an answer. If nothing in it is known, the upstream sent something else.
+pub fn known(part: Value) -> Result<Value, McpError> {
+    if has_nothing(&part) {
+        return Err(not_there("field that this tool knows"));
+    }
+    Ok(part)
+}
+
 fn has_nothing(value: &Value) -> bool {
     match value {
         Value::Null => true,
-        Value::Object(map) => map.values().all(has_nothing),
+        Value::Object(map) => map
+            .iter()
+            .all(|(name, child)| name == LEFT_OUT || has_nothing(child)),
         Value::Array(items) => !items.is_empty() && items.iter().all(has_nothing),
         _ => false,
     }
@@ -370,10 +405,14 @@ pub fn finish(mut answer: Value, is_read: bool) -> Result<Vec<String>, McpError>
     let mut missing = Missing::new();
     drop_secrets(&mut answer, "", &mut missing);
     let names = list_names(&missing);
-    if is_read && !missing.is_empty() && has_nothing(&answer) {
+    if is_read && has_nothing(&answer) {
+        let mut message = "the answer has none of the expected fields".to_string();
+        if !names.is_empty() {
+            message += &format!(", only: {names}");
+        }
         return Err(McpError::Upstream {
             status: 502,
-            message: format!("the answer has none of the expected fields, only: {names}"),
+            message,
         });
     }
     let mut texts = vec![match answer {
@@ -650,12 +689,16 @@ mod tests {
             json!({ "version": null, "sites": project(json!({ "message": "busy" }), &["id"]) });
         let error = finish(assembled, true).unwrap_err().to_string();
         assert!(error.contains("sites.message"), "{error}");
-        // Nothing there is a result, and a write has happened whatever it answers.
-        for empty in [json!([]), json!({}), json!(null), json!({ "ids": [] })] {
+        // An empty list is a result, no data at all is not. A write has happened whatever it answers.
+        for empty in [json!([]), json!({ "ids": [] })] {
             assert_eq!(
                 finish(project(empty.clone(), &["ids"]), true).unwrap(),
                 [empty.to_string()]
             );
+        }
+        for nothing in [json!({}), json!(null)] {
+            assert!(finish(nothing.clone(), true).is_err());
+            assert!(finish(nothing, false).is_ok());
         }
         assert!(finish(json!({ "token": "abc" }), false).is_ok());
     }

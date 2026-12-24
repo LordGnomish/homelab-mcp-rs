@@ -64,6 +64,18 @@ impl McpError {
         Self::NotSent(self.to_string())
     }
 
+    /// The error of a write. If its end is not certain, the caller has to look.
+    pub fn after_write(self) -> Self {
+        let is_final = self.is_final();
+        match self {
+            Self::Upstream { status, message } if !is_final => Self::Upstream {
+                status,
+                message: format!("{message}; the change may have been made"),
+            },
+            certain => certain,
+        }
+    }
+
     /// Returns a JSON-RPC 2.0 error code appropriate for this error.
     pub fn rpc_code(&self) -> i32 {
         match self {

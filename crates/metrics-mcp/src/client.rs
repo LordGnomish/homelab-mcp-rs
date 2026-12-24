@@ -6,6 +6,7 @@ use base64::Engine;
 use mcp_core::error::McpError;
 use mcp_core::server::HealthProbe;
 use mcp_core::tls::build_http_client;
+use mcp_core::upstream::{send, send_json, short, CallKind, Good};
 use serde_json::{json, Value};
 
 #[derive(Clone)]
@@ -91,20 +92,8 @@ impl MetricsClient {
         if let Some(ref tok) = self.prometheus_bearer {
             req = req.header("Authorization", format!("Bearer {tok}"));
         }
-        let resp = req.send().await.map_err(|e| McpError::Upstream {
-            status: 502,
-            message: format!("Prometheus/VictoriaMetrics request failed: {e}"),
-        })?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: text.chars().take(400).collect(),
-            });
-        }
-        serde_json::from_str(&text)
-            .map_err(|e| McpError::Internal(format!("Invalid Prometheus JSON response: {e}")))
+        let system = "Prometheus/VictoriaMetrics";
+        send_json(system, req, CallKind::Read, Good::default()).await
     }
 
     pub async fn fetch_uptime_kuma_metrics(&self) -> Result<String, McpError> {
@@ -115,19 +104,8 @@ impl MetricsClient {
         if let Some(ref auth) = self.uptime_kuma_auth_header {
             req = req.header("Authorization", auth);
         }
-        let resp = req.send().await.map_err(|e| McpError::Upstream {
-            status: 502,
-            message: format!("Uptime Kuma /metrics request failed: {e}"),
-        })?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: text.chars().take(300).collect(),
-            });
-        }
-        Ok(text)
+        let answer = send("Uptime Kuma", req, CallKind::Read).await?;
+        answer.success(short).await?.text().await
     }
 }
 

@@ -284,6 +284,17 @@ impl Row {
     fn runs_to_the_end(&self) -> bool {
         self.tool.ends_with("_firewall_policy")
     }
+
+    /// What the server takes as a good answer to a write, next to data: no body, or a plain text.
+    fn accepts(&self) -> (bool, bool) {
+        let webdav = ["create_folder", "move_path"].contains(&self.tool.as_str());
+        let text =
+            ["adguard-mcp", "evcc-mcp", "home-assistant-mcp"].contains(&self.server.as_str());
+        let data = ["nextcloud-mcp", "proxmox-mcp"].contains(&self.server.as_str());
+        // Only the entries of this one say what was added.
+        let entries = self.tool == "add_assets_to_album";
+        (webdav || !data && !entries, webdav || text)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -295,8 +306,8 @@ enum Mood {
     RefusesInside,
     /// A write is done and gets HTTP 500.
     Fails,
-    /// A write is done and gets HTTP 200 with half an answer.
-    Half,
+    /// A write is done and gets HTTP 200 with this text.
+    Says(&'static str),
     /// A write is done, after that nothing can be read.
     NoReadBack,
     /// The answer to a write takes this many milliseconds.
@@ -428,7 +439,7 @@ async fn answer(State(up): State<Upstream>, method: Method, uri: Uri, body: Byte
         Mood::Fails if method != Method::GET => {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
-        Mood::Half if method != Method::GET => return "{\"data\": \"exam".into_response(),
+        Mood::Says(text) if method != Method::GET => return text.into_response(),
         // The firewall tools compare all fields with the request, one more is an error there.
         Mood::Marked if !path.contains("/firewall/") => {
             found.iter_mut().for_each(|v| plant_markers(v, true, &[]))
@@ -676,21 +687,23 @@ async fn nothing_is_sent_if_the_intent_line_cannot_be_stored() {
 async fn a_change_that_was_made_is_never_logged_as_an_error() {
     for row in table() {
         // The firewall tools look at what is there, the others cannot know.
-        let (failed, unread) = match row.runs_to_the_end() {
-            true => ("ok", "unknown"),
-            false => ("unknown", "ok"),
-        };
-        for (mood, expected) in [
-            (Mood::Fails, Some(failed)),
-            (Mood::NoReadBack, Some(unread)),
-            // Not every tool needs to understand the answer.
-            (Mood::Half, None),
+        let looks = row.runs_to_the_end();
+        let (empty, text) = row.accepts();
+        for (mood, is_known) in [
+            (Mood::Fails, looks),
+            (Mood::NoReadBack, !looks),
+            (Mood::Says("{\"data\": \"exam"), looks),
+            (Mood::Says("<html>Sign in</html>"), looks),
+            (Mood::Says(""), looks || empty),
+            (Mood::Says("OK"), looks || text),
         ] {
-            let (tool, (_, up, events)) = (&row.tool, run(&row, mood).await);
+            let (tool, (answer, up, events)) = (&row.tool, run(&row, mood).await);
             assert!(!up.writes().is_empty(), "{tool}: nothing was sent");
-            let outcome = events[1]["outcome"].as_str().unwrap();
-            assert_ne!(outcome, "error", "{tool} {mood:?}");
-            assert_eq!(outcome, expected.unwrap_or(outcome), "{tool} {mood:?}");
+            let outcome = if is_known { "ok" } else { "unknown" };
+            assert_eq!(events[1]["outcome"], outcome, "{tool} {mood:?}");
+            assert_eq!(answer.is_ok(), is_known, "{tool} {mood:?}");
+            let tells = |error: String| error.contains("the change may have been made");
+            assert!(looks || answer.err().is_none_or(tells), "{tool} {mood:?}");
         }
     }
 }

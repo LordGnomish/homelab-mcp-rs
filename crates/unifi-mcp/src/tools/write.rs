@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
+use mcp_core::project::take_list;
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
 use mcp_core::validate::{validate_id, validate_ipv4, validate_mac, validate_no_control_chars};
 use reqwest::Method;
@@ -198,9 +199,8 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let devices_res = c
                     .local_request(Method::GET, &format!("/proxy/network/api/s/{s}/stat/device"), None, None)
                     .await?;
-                let empty = Vec::new();
-                let devices = devices_res.get("data").and_then(|v| v.as_array()).unwrap_or(&empty);
-                let Some(dev) = find_device(devices, &target_dev) else {
+                let devices = take_list(devices_res, "/data", "devices")?;
+                let Some(dev) = find_device(&devices, &target_dev) else {
                     return Err(McpError::NotFound(format!("Switch not found: {target_dev}")));
                 };
                 let dev_id = dev
@@ -236,11 +236,10 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     ));
                 }
 
-                let mut overrides = dev
-                    .get("port_overrides")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
+                // The call below replaces the settings of all ports, so it needs those that are there.
+                let overrides = dev["port_overrides"].clone();
+                let mut overrides =
+                    take_list(overrides, "", "port settings").map_err(McpError::before_write)?;
 
                 let old_entry = overrides
                     .iter()
@@ -355,8 +354,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let users_res = c
                     .local_request(Method::GET, &format!("/proxy/network/api/s/{s}/rest/user"), None, None)
                     .await?;
-                let empty = Vec::new();
-                let users = users_res.get("data").and_then(|v| v.as_array()).unwrap_or(&empty);
+                let users = take_list(users_res, "/data", "clients")?;
                 let Some(user) = users.iter().find(|u| {
                     u.get("mac")
                         .and_then(|m| m.as_str())

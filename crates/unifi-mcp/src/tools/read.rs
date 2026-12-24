@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
-use mcp_core::project::{project, project_page};
+use mcp_core::project::{known, project, project_page, take_list, unpack};
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
 use mcp_core::validate::{validate_id, validate_no_control_chars};
 use reqwest::Method;
@@ -282,7 +282,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     return Ok(project_page(payload, HOST_FIELDS));
                 }
                 let info = c.integration_get("/info", None).await?;
-                Ok(json!({ "mode": "local", "info": project(info, INFO_FIELDS) }))
+                Ok(json!({ "mode": "local", "info": known(project(info, INFO_FIELDS))? }))
             })
         },
     );
@@ -301,11 +301,12 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     c.integration_get("/sites", None),
                     c.integration_get("/info", None)
                 )?;
-                let site_list = sites.get("data").cloned().unwrap_or(sites);
-                Ok(json!({
-                    "applicationVersion": info.get("applicationVersion"),
-                    "sites": project(site_list, SITE_FIELDS)
-                }))
+                let version = known(project(info, INFO_FIELDS))?["applicationVersion"].clone();
+                let sites = known(project(unpack(sites, "data"), SITE_FIELDS))?;
+                Ok(Value::from_iter([
+                    ("applicationVersion", version),
+                    ("sites", sites),
+                ]))
             })
         },
     );
@@ -690,11 +691,12 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     c.integration_get(&p_srv, None),
                     c.integration_get(&p_tun, None)
                 )?;
-                Ok(json!({
-                    "wans": project_page(wans, WAN_AND_VPN_FIELDS),
-                    "vpnServers": project_page(servers, WAN_AND_VPN_FIELDS),
-                    "siteToSiteTunnels": project_page(tunnels, WAN_AND_VPN_FIELDS)
-                }))
+                let part = |answer| known(project_page(answer, WAN_AND_VPN_FIELDS));
+                Ok(Value::from_iter([
+                    ("wans", part(wans)?),
+                    ("vpnServers", part(servers)?),
+                    ("siteToSiteTunnels", part(tunnels)?),
+                ]))
             })
         },
     );
@@ -784,12 +786,8 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         None,
                     )
                     .await?;
-                let empty = Vec::new();
-                let devices = devices_res
-                    .get("data")
-                    .and_then(|v| v.as_array())
-                    .unwrap_or(&empty);
-                let Some(dev) = find_device(devices, &target) else {
+                let devices = take_list(devices_res, "/data", "devices")?;
+                let Some(dev) = find_device(&devices, &target) else {
                     return Err(McpError::NotFound(format!("Switch not found: {target}")));
                 };
                 let ports = dev.get("port_table").cloned().unwrap_or(json!([]));
@@ -826,12 +824,11 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     c.local_request(Method::GET, &p_prof, None, None),
                     c.local_request(Method::GET, &p_net, None, None)
                 )?;
-                let profile_list = profiles.get("data").cloned().unwrap_or(profiles);
-                let network_list = networks.get("data").cloned().unwrap_or(networks);
-                Ok(json!({
-                    "port_profiles": project(profile_list, PORT_PROFILE_FIELDS),
-                    "networks": project(network_list, NETWORKCONF_FIELDS)
-                }))
+                let part = |answer, fields| known(project(unpack(answer, "data"), fields));
+                Ok(Value::from_iter([
+                    ("port_profiles", part(profiles, PORT_PROFILE_FIELDS)?),
+                    ("networks", part(networks, NETWORKCONF_FIELDS)?),
+                ]))
             })
         },
     );
@@ -862,22 +859,16 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         None,
                     )
                     .await?;
-                let empty = Vec::new();
-                let list = users
-                    .get("data")
-                    .and_then(|v| v.as_array())
-                    .unwrap_or(&empty);
-                let filtered: Vec<Value> = if fixed_only {
-                    list.iter()
-                        .filter(|u| u.get("use_fixedip").and_then(|b| b.as_bool()) == Some(true))
-                        .map(|u| project(u.clone(), KNOWN_CLIENT_FIELDS))
-                        .collect()
-                } else {
-                    list.iter()
-                        .map(|u| project(u.clone(), KNOWN_CLIENT_FIELDS))
-                        .collect()
-                };
-                Ok(json!({ "count": filtered.len(), "clients": filtered }))
+                let filtered: Vec<Value> = take_list(users, "/data", "clients")?
+                    .into_iter()
+                    .filter(|user| !fixed_only || user["use_fixedip"] == true)
+                    .map(|user| project(user, KNOWN_CLIENT_FIELDS))
+                    .collect();
+                let count = filtered.len();
+                Ok(Value::from_iter([
+                    ("count", count.into()),
+                    ("clients", Value::from(filtered)),
+                ]))
             })
         },
     );
