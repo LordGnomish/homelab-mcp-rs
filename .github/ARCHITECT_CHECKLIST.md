@@ -12,5 +12,5 @@ A pull request is approved only if every point that applies is met.
 8. **No secrets in answers.** Read tools return a fixed list of fields.
 9. **Limits exist.** Time, size of the answer, number of results. Whatever was cut off is reported.
 10. **The tests can fail.** Each new test fails when the change is taken out. The fake upstream checks what it gets. Its answers have the form of the real ones, taken from a real answer or from the source code of the upstream. A comment says which of the two it is, with the version and the date.
-11. **The documents match.** Tool counts, settings and defaults in the README are correct.
+11. **The documents match.** Tool counts, settings and defaults in the README are correct. What an existing installation notices stands in `docs/upgrading.md`.
 12. **Nothing goes out without the owner.** No tool sends a mail, a message, an invitation or a share notice to a person on its own. It prepares. The owner sends it, or approves that one message in the queue (R23). A field that the model fills in is not an approval.
