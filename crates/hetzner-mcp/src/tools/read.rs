@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use mcp_core::args::opt_i64;
 use mcp_core::error::McpError;
-use mcp_core::project::{project, project_named_list};
+use mcp_core::project::{project, project_named_list, unpack};
 use mcp_core::protocol::ToolRegistry;
 use mcp_core::validate::validate_positive_i64;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::{
     opt_filter, pagination_params, push_opt, re_sort, register_ro, req_positive_id,
@@ -198,8 +198,8 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
             Box::pin(async move {
                 let sid = req_positive_id(&args, "server_id")?;
                 let raw = c.get(&format!("/servers/{sid}"), None).await?;
-                let server = raw.get("server").cloned().unwrap_or(raw);
-                Ok(json!({ "server": project(server, SERVER_FIELDS) }))
+                let server = project(unpack(raw, "server"), SERVER_FIELDS);
+                Ok(Value::from_iter([("server", server)]))
             })
         },
     );
@@ -241,8 +241,8 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 let raw = c
                     .get(&format!("/servers/{sid}/metrics"), Some(&params))
                     .await?;
-                let metrics = raw.get("metrics").cloned().unwrap_or(raw);
-                Ok(json!({ "metrics": project(metrics, METRICS_FIELDS) }))
+                let metrics = project(unpack(raw, "metrics"), METRICS_FIELDS);
+                Ok(Value::from_iter([("metrics", metrics)]))
             })
         },
     );
@@ -297,8 +297,8 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
             Box::pin(async move {
                 let fid = req_positive_id(&args, "firewall_id")?;
                 let raw = c.get(&format!("/firewalls/{fid}"), None).await?;
-                let fw = raw.get("firewall").cloned().unwrap_or(raw);
-                Ok(json!({ "firewall": project(fw, FIREWALL_FIELDS) }))
+                let firewall = project(unpack(raw, "firewall"), FIREWALL_FIELDS);
+                Ok(Value::from_iter([("firewall", firewall)]))
             })
         },
     );
@@ -608,8 +608,8 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
         |c, _args| {
             Box::pin(async move {
                 let raw = c.get("/pricing", None).await?;
-                let pricing = raw.get("pricing").cloned().unwrap_or(raw);
-                Ok(json!({ "pricing": project(pricing, PRICING_FIELDS) }))
+                let pricing = project(unpack(raw, "pricing"), PRICING_FIELDS);
+                Ok(Value::from_iter([("pricing", pricing)]))
             })
         },
     );

@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use mcp_core::args::{opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
-use mcp_core::project::project_named_list;
+use mcp_core::project::{not_there, project_named_list, take_list};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::validate_no_control_chars;
 use regex::Regex;
@@ -335,21 +335,13 @@ impl ToolHandler for ListMetricNamesTool {
             .0
             .prometheus_get("/api/v1/label/__name__/values", &[])
             .await?;
-        let names: Vec<String> = resp
-            .get("data")
-            .and_then(|d| d.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str())
-                    .filter(|name| match &prefix {
-                        Some(p) if !p.is_empty() => name.starts_with(p.as_str()),
-                        _ => true,
-                    })
-                    .take(limit as usize)
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let all = take_list(resp, "/data", "names")?;
+        let names: Vec<&str> = all
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|name| name.starts_with(prefix.as_deref().unwrap_or("")))
+            .take(limit as usize)
+            .collect();
 
         Ok(json!({ "count": names.len(), "metrics": names }))
     }
@@ -372,6 +364,10 @@ impl ToolHandler for GetUptimeKumaStatusTool {
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
         let body = self.0.fetch_uptime_kuma_metrics().await?;
+        // Uptime Kuma explains this metric also if it has no monitor yet.
+        if !body.contains("monitor_status") {
+            return Err(not_there("monitors"));
+        }
         Ok(parse_uptime_kuma_exposition(&body))
     }
 }

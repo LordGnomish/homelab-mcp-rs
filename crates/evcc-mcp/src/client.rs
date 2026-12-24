@@ -2,8 +2,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mcp_core::error::McpError;
+use mcp_core::project::{not_there, unpack};
 use mcp_core::server::HealthProbe;
 use mcp_core::tls::build_http_client;
+use mcp_core::upstream::{kind_for_method, send, CallKind, Good};
 use reqwest::Method;
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
@@ -43,30 +45,17 @@ impl EvccClient {
         }
 
         let login_url = format!("{}/api/auth/login", self.config.base_url);
-        let resp = self
+        let req = self
             .http
             .post(&login_url)
             .header(reqwest::header::ACCEPT, "application/json")
-            .json(&json!({ "password": password }))
-            .send()
-            .await
-            .map_err(|e| McpError::Upstream {
-                status: 502,
-                message: format!("evcc login request failed: {e}"),
-            })?;
+            .json(&json!({ "password": password }));
+        // Only the cookie counts, so the body is not read.
+        let failed = |_: &str| "evcc password authentication failed".to_string();
+        let answer = send("evcc", req, CallKind::Read).await?;
+        let answer = answer.success(failed).await?;
 
-        if !resp.status().is_success() {
-            return Err(McpError::Upstream {
-                status: resp.status().as_u16(),
-                message: "evcc password authentication failed".to_string(),
-            });
-        }
-
-        if let Some(set_cookie) = resp
-            .headers()
-            .get(reqwest::header::SET_COOKIE)
-            .and_then(|v| v.to_str().ok())
-        {
+        if let Some(set_cookie) = answer.cookie() {
             let cookie_pair = set_cookie
                 .split(';')
                 .next()
@@ -123,46 +112,37 @@ impl EvccClient {
             }
         }
 
-        let sent = req.send().await;
-        let resp = sent.map_err(|e| McpError::no_answer("evcc", &e))?;
-
-        let status = resp.status();
-        if allow_404 && status == reqwest::StatusCode::NOT_FOUND {
+        let answer = send("evcc", req, kind_for_method(&method)).await?;
+        if allow_404 && answer.status() == 404 {
             return Ok(None);
         }
 
-        if status == reqwest::StatusCode::UNAUTHORIZED && self.config.password.is_some() {
+        if answer.status() == 401 && self.config.password.is_some() {
             *self.session_cookie.write().await = None;
         }
 
-        let body_text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            let detail = extract_sanitized_error(&body_text);
-            return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: format!("evcc {method} {path} failed: {detail}"),
-            });
-        }
+        let failed = |page: &str| {
+            let detail = extract_sanitized_error(page);
+            format!("evcc {method} {path} failed: {detail}")
+        };
+        let good = Good {
+            empty: Some(json!({ "ok": true })),
+            text: Some("text"),
+        };
+        let data = answer.success(failed).await?.json(good).await?;
+        // Older versions, such as 0.200, pack their answers into `result`.
+        Ok(Some(match method {
+            Method::GET => unpack(data, "result"),
+            _ => data,
+        }))
+    }
 
-        let trimmed = body_text.trim();
-        if trimmed.is_empty() {
-            return Ok(Some(json!({ "ok": true })));
-        }
-
-        match serde_json::from_str::<Value>(trimmed) {
-            // Older versions, such as 0.200, pack their answers into `result`.
-            Ok(mut v) if method == Method::GET && v.get("result").is_some() => {
-                Ok(Some(v["result"].take()))
-            }
-            Ok(v) => Ok(Some(v)),
-            Err(_) if trimmed.starts_with('<') => Err(McpError::Upstream {
-                status: 502,
-                message: format!("evcc {method} {path} answered with a web page, not with data"),
-            }),
-            Err(_) => {
-                let snippet: String = trimmed.chars().take(500).collect();
-                Ok(Some(json!({ "ok": true, "text": snippet })))
-            }
+    /// The state of the site. evcc always lists its loadpoints there, also if it has none.
+    pub async fn state(&self) -> Result<Value, McpError> {
+        let state = self.request(Method::GET, "/api/state", &[], false).await?;
+        match state.filter(|state| state["loadpoints"].is_array()) {
+            Some(state) => Ok(state),
+            None => Err(not_there("loadpoints")),
         }
     }
 

@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use mcp_core::error::McpError;
 use mcp_core::server::HealthProbe;
 use mcp_core::tls::build_http_client;
+use mcp_core::upstream::{kind_for_method, send, Answer, CallKind, Good};
 use reqwest::Method;
 use serde_json::{json, Value};
 
@@ -27,10 +28,35 @@ impl HomeAssistantClient {
         query: &[(&str, String)],
         body: Option<&Value>,
     ) -> Result<Value, McpError> {
+        let good = Good {
+            empty: Some(json!({ "ok": true })),
+            text: Some("text"),
+        };
+        let answer = self.request(method, path, query, body).await?;
+        answer.json(good).await
+    }
+
+    /// All entities, one after the other, because there can be thousands.
+    pub async fn each_state(&self, each: impl FnMut(Value) + Send) -> Result<(), McpError> {
+        let answer = self.request(Method::GET, "/api/states", &[], None).await?;
+        answer.each(each).await
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+    ) -> Result<Answer, McpError> {
+        let kind = match path {
+            "/api/config/core/check_config" => CallKind::Read,
+            _ => kind_for_method(&method),
+        };
         let url = format!("{}{}", self.config.base_url, path);
         let mut req = self
             .http
-            .request(method.clone(), &url)
+            .request(method, &url)
             .bearer_auth(&self.config.token)
             .header(reqwest::header::ACCEPT, "application/json");
 
@@ -41,46 +67,23 @@ impl HomeAssistantClient {
             req = req.json(payload);
         }
 
-        let sent = req.send().await;
-        let resp = sent.map_err(|e| McpError::no_answer("Home Assistant", &e))?;
-
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-
-        if status == reqwest::StatusCode::NOT_FOUND {
+        let answer = send("Home Assistant", req, kind).await?;
+        if answer.status() == 404 {
             return Err(McpError::NotFound(format!(
                 "Home Assistant resource not found: {path}"
             )));
         }
-        if !status.is_success() {
-            return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: sanitize_error_body(&text),
-            });
-        }
-
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return Ok(json!({ "ok": true }));
-        }
-        match serde_json::from_str::<Value>(trimmed) {
-            Ok(v) => Ok(v),
-            Err(_) if trimmed.starts_with('<') => Err(McpError::Upstream {
-                status: 502,
-                message: format!(
-                    "Home Assistant {method} {path} answered with a web page, not with data"
-                ),
-            }),
-            Err(_) => Ok(json!({ "text": trimmed.chars().take(4096).collect::<String>() })),
-        }
+        answer.success(sanitize_error_body).await
     }
 
+    /// For an answer in plain text. It can be empty: a template without a result, a log without an
+    /// entry.
     pub async fn request_text(
         &self,
         method: Method,
         path: &str,
         body: Option<&Value>,
-    ) -> Result<String, McpError> {
+    ) -> Result<Answer, McpError> {
         let url = format!("{}{}", self.config.base_url, path);
         let mut req = self
             .http
@@ -91,18 +94,8 @@ impl HomeAssistantClient {
             req = req.json(payload);
         }
 
-        let sent = req.send().await;
-        let resp = sent.map_err(|e| McpError::no_answer("Home Assistant", &e))?;
-
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: sanitize_error_body(&text),
-            });
-        }
-        Ok(text)
+        let answer = send("Home Assistant", req, CallKind::Read).await?;
+        answer.success(sanitize_error_body).await
     }
 
     pub async fn check_health(&self) -> bool {
