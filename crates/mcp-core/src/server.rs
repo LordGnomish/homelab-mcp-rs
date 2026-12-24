@@ -5,7 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::extract::Request;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -14,7 +14,6 @@ use serde::Serialize;
 use tower::limit::ConcurrencyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 
-use crate::approval::{has_audience, ApprovalHub};
 use crate::audit::AuditLogger;
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse, ToolRegistry};
 use crate::security::{
@@ -148,7 +147,6 @@ struct AppState {
     registry: ToolRegistry,
     health_probe: Arc<dyn HealthProbe>,
     rate_limiter: RateLimiter,
-    approval: Option<Arc<ApprovalHub>>,
 }
 
 #[derive(Serialize)]
@@ -206,50 +204,7 @@ async fn rate_limit_middleware(
     next.run(req).await
 }
 
-fn approval_host_name(host: &str) -> String {
-    let h = host.trim().to_ascii_lowercase();
-    h.split(':')
-        .next()
-        .unwrap_or(&h)
-        .trim_end_matches('.')
-        .to_string()
-}
-
-fn request_is_on_approval_host(headers: &HeaderMap, hub: &ApprovalHub) -> bool {
-    headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(|h| approval_host_name(h) == hub.approval_host())
-        .unwrap_or(false)
-}
-
-fn token_has_page_audience(headers: &HeaderMap, hub: &ApprovalHub) -> bool {
-    let audience = hub.audience();
-    for name in [header::AUTHORIZATION.as_str(), "cf-access-jwt-assertion"] {
-        if let Some(raw) = headers.get(name).and_then(|v| v.to_str().ok()) {
-            let token = raw
-                .strip_prefix("Bearer ")
-                .or_else(|| raw.strip_prefix("bearer "))
-                .unwrap_or(raw)
-                .trim();
-            if has_audience(token, audience) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 async fn handle_healthz(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Some(hub) = &state.approval {
-        if request_is_on_approval_host(&headers, hub) {
-            return (
-                StatusCode::MISDIRECTED_REQUEST,
-                "mcp answers only on its own host name",
-            )
-                .into_response();
-        }
-    }
     if !check_host_header(&headers, &state.config.allowed_hosts) {
         return (StatusCode::FORBIDDEN, "Forbidden Host header").into_response();
     }
@@ -271,23 +226,6 @@ async fn handle_mcp(
     headers: HeaderMap,
     Json(req): Json<JsonRpcRequest>,
 ) -> Response {
-    if let Some(hub) = &state.approval {
-        if request_is_on_approval_host(&headers, hub) {
-            return (
-                StatusCode::MISDIRECTED_REQUEST,
-                "mcp answers only on its own host name",
-            )
-                .into_response();
-        }
-        if token_has_page_audience(&headers, hub) {
-            return (
-                StatusCode::FORBIDDEN,
-                "the approval page needs its own Access application",
-            )
-                .into_response();
-        }
-    }
-
     if !check_host_header(&headers, &state.config.allowed_hosts) {
         return (StatusCode::FORBIDDEN, "Forbidden Host header").into_response();
     }
@@ -324,21 +262,27 @@ async fn handle_mcp(
 
 async fn security_headers(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
-    let headers = resp.headers_mut();
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
-    );
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
+    for (name, value) in [
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::CACHE_CONTROL, "no-store"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; frame-ancestors 'none'",
+        ),
+        (header::REFERRER_POLICY, "no-referrer"),
+        // A site that opens the approval page cannot close it or lead it somewhere else.
+        (
+            HeaderName::from_static("cross-origin-opener-policy"),
+            "same-origin",
+        ),
+    ] {
+        // The approval page has some of them in a form of its own.
+        let headers = resp.headers_mut();
+        headers
+            .entry(name)
+            .or_insert(HeaderValue::from_static(value));
+    }
     resp
 }
 
@@ -348,15 +292,15 @@ pub fn build_router(
     registry: ToolRegistry,
     health_probe: Arc<dyn HealthProbe>,
 ) -> Router {
-    build_router_with_approval(config, registry, health_probe, None)
+    build_router_with(config, registry, health_probe, |routes| routes)
 }
 
-/// The same router, plus the approval page of this server when `approval` is set.
-pub fn build_router_with_approval(
+/// The same with routes of its own, such as a page for the owner. All limits hold for them too.
+pub fn build_router_with(
     config: ServerConfig,
     registry: ToolRegistry,
     health_probe: Arc<dyn HealthProbe>,
-    approval: Option<Arc<ApprovalHub>>,
+    more: impl FnOnce(Router) -> Router,
 ) -> Router {
     let request_timeout = config.request_timeout;
     let max_concurrency = config.max_concurrency.max(1);
@@ -367,17 +311,15 @@ pub fn build_router_with_approval(
         registry,
         health_probe,
         rate_limiter,
-        approval: approval.clone(),
     });
 
-    let mcp = Router::new()
+    let routes = Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/mcp", post(handle_mcp))
+        .with_state(Arc::clone(&state));
+    more(routes)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            rate_limit_middleware,
-        ))
+        .layer(middleware::from_fn_with_state(state, rate_limit_middleware))
         .layer(ConcurrencyLimitLayer::new(max_concurrency))
         // A timeout (or a client that leaves) drops this future. A write tool has
         // stored its `intent` line by then, and its ticket adds `unknown` as the result.
@@ -386,13 +328,6 @@ pub fn build_router_with_approval(
             request_timeout,
         ))
         .layer(middleware::from_fn(security_headers))
-        .with_state(state);
-    match approval {
-        Some(hub) => mcp.merge(
-            crate::approval::approval_router(hub).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
-        ),
-        None => mcp,
-    }
 }
 
 async fn shutdown_signal() {
@@ -429,26 +364,13 @@ async fn shutdown_signal() {
 }
 
 /// Start the MCP Streamable HTTP server with graceful SIGTERM/SIGINT shutdown.
-pub async fn serve(
-    config: ServerConfig,
-    registry: ToolRegistry,
-    health_probe: Arc<dyn HealthProbe>,
-) -> Result<(), std::io::Error> {
-    serve_with_approval(config, registry, health_probe, None).await
-}
-
-/// Start the server, with the approval page when this server sends after the owner says yes.
-pub async fn serve_with_approval(
-    config: ServerConfig,
-    registry: ToolRegistry,
-    health_probe: Arc<dyn HealthProbe>,
-    approval: Option<Arc<ApprovalHub>>,
-) -> Result<(), std::io::Error> {
+async fn serve(config: ServerConfig, parts: Parts) -> Result<(), std::io::Error> {
+    let (registry, health_probe, more) = parts;
     let addr = config.bind_addr;
     let service = config.service_name.clone();
     let tool_count = registry.len();
     let read_only = registry.is_read_only();
-    let app = build_router_with_approval(config, registry, health_probe, approval);
+    let app = build_router_with(config, registry, health_probe, more);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(
@@ -474,11 +396,30 @@ pub fn init_tracing() {
         .init();
 }
 
-/// Standard MCP server entrypoint: initializes JSON tracing, loads `ServerConfig`,
-/// constructs the tool registry and health probe via `build`, and starts the HTTP server.
+/// What a server brings: its tools, its health probe, and what it adds to the routes.
+pub type Parts = (
+    ToolRegistry,
+    Arc<dyn HealthProbe>,
+    Box<dyn FnOnce(Router) -> Router + Send>,
+);
+
+/// The start of a server that has only `/mcp` and `/healthz`.
 pub async fn run_service<F, E>(service_name: &str, version: &str, default_port: u16, build: F)
 where
     F: FnOnce() -> Result<(ToolRegistry, Arc<dyn HealthProbe>), E>,
+    E: std::fmt::Display,
+{
+    let build = |_: &ServerConfig| -> Result<Parts, E> {
+        build().map(|(tools, health)| (tools, health, Box::new(|routes| routes) as _))
+    };
+    run_service_with(service_name, version, default_port, build).await;
+}
+
+/// Standard MCP server entrypoint: initializes JSON tracing, loads `ServerConfig`,
+/// constructs the parts of the server via `build`, and starts the HTTP server.
+pub async fn run_service_with<F, E>(service_name: &str, version: &str, default_port: u16, build: F)
+where
+    F: FnOnce(&ServerConfig) -> Result<Parts, E>,
     E: std::fmt::Display,
 {
     init_tracing();
@@ -510,7 +451,7 @@ where
         );
     }
 
-    let (mut registry, health_probe) = match build() {
+    let mut parts = match build(&config) {
         Ok(parts) => parts,
         Err(err) => {
             tracing::error!(service = service_name, error = %err, "client initialization error");
@@ -519,12 +460,12 @@ where
         }
     };
 
-    registry.set_read_only(read_only);
+    parts.0.set_read_only(read_only);
 
     AuditLogger::new(service_name).check_file();
 
     let bind = config.bind_addr;
-    if let Err(err) = serve(config, registry, health_probe).await {
+    if let Err(err) = serve(config, parts).await {
         tracing::error!(service = service_name, %bind, error = %err, "server exited with error");
         eprintln!("Server error: {err}");
         std::process::exit(1);

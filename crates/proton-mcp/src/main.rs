@@ -1,101 +1,38 @@
 use std::sync::Arc;
 
-use mcp_core::approval::{ApprovalHub, ApprovalSettings};
+use mcp_core::approval::{with_page, ApprovalHub, ApprovalSettings};
 use mcp_core::audit::AuditLogger;
+use mcp_core::error::McpError;
 use mcp_core::protocol::ToolRegistry;
-use mcp_core::server::{serve_with_approval, ServerConfig};
+use mcp_core::server::{run_service_with, Parts, ServerConfig};
 
-use proton_mcp::client;
-use proton_mcp::tools;
+use proton_mcp::client::ProtonClient;
+use proton_mcp::tools::{self, Desk};
 
 const SERVICE_NAME: &str = "proton-mcp";
 const DEFAULT_PORT: u16 = 8776;
 
 #[tokio::main]
 async fn main() {
-    mcp_core::server::init_tracing();
+    run_service_with(SERVICE_NAME, env!("CARGO_PKG_VERSION"), DEFAULT_PORT, parts).await;
+}
 
-    let config = match ServerConfig::from_env(SERVICE_NAME, env!("CARGO_PKG_VERSION"), DEFAULT_PORT)
-    {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            tracing::error!(service = SERVICE_NAME, error = %err, "configuration error");
-            eprintln!("Configuration error: {err}");
-            std::process::exit(1);
-        }
-    };
-
-    let read_only = match mcp_core::read_only::enabled_for_service(SERVICE_NAME) {
-        Ok(read_only) => read_only,
-        Err(err) => {
-            tracing::error!(service = SERVICE_NAME, error = %err, "write switch error");
-            eprintln!("{SERVICE_NAME}: {err}");
-            std::process::exit(1);
-        }
-    };
-    if let Some(old_name) = mcp_core::read_only::legacy_env_name(SERVICE_NAME)
-        .filter(|name| std::env::var_os(name).is_some())
-    {
-        tracing::warn!(
-            service = SERVICE_NAME,
-            "{old_name} is an old name and will be removed, use {} instead",
-            mcp_core::read_only::ENV_NAME
-        );
-    }
-
-    let approval = match ApprovalSettings::from_env("PROTON", &config.allowed_hosts) {
-        Ok(settings) => settings,
-        Err(err) => {
-            tracing::error!(service = SERVICE_NAME, error = %err, "approval settings error");
-            eprintln!("{SERVICE_NAME}: {err}");
-            std::process::exit(1);
-        }
-    };
-
-    let client = match client::ProtonClient::from_env() {
-        Ok(client) => client,
-        Err(err) => {
-            tracing::error!(service = SERVICE_NAME, error = %err, "client initialization error");
-            eprintln!("{SERVICE_NAME} client error: {err}");
-            std::process::exit(1);
-        }
-    };
-
-    let hub = if let Some(settings) = approval {
-        let audit = AuditLogger::new(SERVICE_NAME);
-        match ApprovalHub::open(
-            settings,
-            Arc::new(client.clone()),
-            audit,
-            config.allowed_hosts.clone(),
-        ) {
-            Ok(hub) => Some(hub),
-            Err(err) => {
-                tracing::error!(service = SERVICE_NAME, error = %err, "approval store error");
-                eprintln!("{SERVICE_NAME}: {err}");
-                std::process::exit(1);
-            }
-        }
-    } else {
-        None
-    };
-
-    let client = Arc::new(match hub.clone() {
-        Some(hub) => client.with_hub(hub),
-        None => client,
-    });
+/// With the settings of the approval page there is one more tool, and the page.
+fn parts(server: &ServerConfig) -> Result<Parts, McpError> {
+    let client = Arc::new(ProtonClient::from_env()?);
     let mut registry = ToolRegistry::new();
     tools::register_all(&mut registry, Arc::clone(&client));
-    registry.set_read_only(read_only);
-
-    AuditLogger::new(SERVICE_NAME).check_file();
-
-    let bind = config.bind_addr;
-    if let Err(err) = serve_with_approval(config, registry, client, hub).await {
-        tracing::error!(service = SERVICE_NAME, %bind, error = %err, "server exited with error");
-        eprintln!("Server error: {err}");
-        std::process::exit(1);
-    }
+    let Some(settings) = ApprovalSettings::from_env("PROTON", &server.allowed_hosts)? else {
+        return Ok((registry, client, Box::new(|routes| routes)));
+    };
+    let hub = ApprovalHub::open(settings, client.clone(), AuditLogger::new(SERVICE_NAME))?;
+    let default_from = client.default_from().map(str::to_string);
+    let desk = Desk {
+        hub: Arc::clone(&hub),
+        default_from,
+    };
+    tools::register_request_send(&mut registry, &Arc::new(desk));
+    Ok((registry, client, Box::new(|routes| with_page(routes, hub))))
 }
 
 #[cfg(test)]
@@ -109,9 +46,8 @@ mod tests {
     use mcp_core::audit::AuditLogger;
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::server::HealthProbe;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use mcp_core::test_support::test_certificate;
     use serde_json::{json, Value};
-    use sha2::{Digest, Sha256};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;
@@ -403,65 +339,9 @@ mod tests {
     }
 
     async fn spawn_mock_starttls_bridge(state: Arc<Mutex<MockBridgeState>>) -> SpawnedBridge {
-        use rustls::pki_types::pem::PemObject;
-        static CERT_SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = test_artifact_dir();
-        let pid = std::process::id();
-        let seq = CERT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let key_path = dir.join(format!("mock-bridge-key-{pid}-{seq}.pem"));
-        let cert_path = dir.join(format!("mock-bridge-cert-{pid}-{seq}.pem"));
-        let status = std::process::Command::new("openssl")
-            .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
-                "-nodes",
-                "-keyout",
-                key_path.to_str().unwrap(),
-                "-out",
-                cert_path.to_str().unwrap(),
-                "-days",
-                "1",
-                "-subj",
-                "/CN=127.0.0.1",
-                "-addext",
-                "subjectAltName=IP:127.0.0.1,DNS:localhost",
-                "-addext",
-                "basicConstraints=critical,CA:FALSE",
-                "-addext",
-                "keyUsage=critical,digitalSignature",
-                "-addext",
-                "extendedKeyUsage=serverAuth",
-            ])
-            .output()
-            .expect("openssl must be available for TLS integration tests");
-        assert!(
-            status.status.success(),
-            "openssl failed: {}",
-            String::from_utf8_lossy(&status.stderr)
-        );
-        let cert_pem = std::fs::read_to_string(&cert_path).unwrap();
-        let cert_der = CertificateDer::from_pem_file(&cert_path).unwrap();
-        let key_der = PrivateKeyDer::from_pem_file(&key_path).unwrap();
-        let _ = std::fs::remove_file(&key_path);
-        let _ = std::fs::remove_file(&cert_path);
-
-        let digest_slice = Sha256::digest(cert_der.as_ref());
-        let mut cert_sha256 = [0u8; 32];
-        cert_sha256.copy_from_slice(&digest_slice);
-
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert_der], key_der)
-            .unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let certificate = test_certificate();
+        let (cert_pem, cert_sha256) = (certificate.pem, certificate.sha256);
+        let acceptor = TlsAcceptor::from(certificate.server);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1773,11 +1653,6 @@ mod tests {
         let state = Arc::new(Mutex::new(MockBridgeState::sample()));
         let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
         let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
-        let debug = format!("{cfg:?}");
-        assert!(
-            debug.contains("bridge_smtp_port"),
-            "approved send uses the Bridge SMTP port"
-        );
         let client =
             Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
         let mut reg = ToolRegistry::new();
@@ -1842,13 +1717,8 @@ mod tests {
                 table.iter().any(|(tool, _, _)| tool == name),
                 "table must name tool {name}"
             );
-            assert_ne!(name, "proton_send");
-            assert_ne!(name, "proton_send_message");
+            assert!(!name.contains("send"), "{name} must not be a send tool");
         }
-        assert!(
-            reg.get("proton_request_send").is_none(),
-            "without the page settings nothing can be approved"
-        );
 
         for (tool, args, refused) in table {
             assert!(!refused, "{tool} is not a refused send path");

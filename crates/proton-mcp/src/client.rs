@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mcp_core::approval::{ApprovalHub, Outbound, SendOutcome, StoredMail};
+use mcp_core::approval::{Approved, Outbound};
 use mcp_core::audit::{old_value, AuditLogger, AuditTicket};
 use mcp_core::error::McpError;
 use mcp_core::server::HealthProbe;
@@ -13,6 +13,7 @@ use crate::imap::{
     DraftResult, FlagsResult, FullMessage, ImapSession, ListedMessages, MailboxInfo,
     MoveManyResult, SearchCriteria,
 };
+use crate::smtp;
 use crate::validate::build_rfc5322_draft;
 
 #[derive(Debug, Clone, Copy)]
@@ -31,7 +32,6 @@ pub struct ProtonClient {
     config: ProtonConfig,
     tls_config: Arc<ClientConfig>,
     audit: AuditLogger,
-    hub: Option<Arc<ApprovalHub>>,
 }
 
 impl ProtonClient {
@@ -46,21 +46,7 @@ impl ProtonClient {
             config,
             tls_config,
             audit,
-            hub: None,
         })
-    }
-
-    pub fn with_hub(mut self, hub: Arc<ApprovalHub>) -> Self {
-        self.hub = Some(hub);
-        self
-    }
-
-    pub fn hub(&self) -> Option<&Arc<ApprovalHub>> {
-        self.hub.as_ref()
-    }
-
-    pub fn read_only(&self) -> bool {
-        self.config.read_only
     }
 
     pub fn default_from(&self) -> Option<&str> {
@@ -292,15 +278,15 @@ async fn not_sent<T>(ticket: AuditTicket, e: McpError) -> Result<T, McpError> {
 
 #[async_trait]
 impl Outbound for ProtonClient {
-    fn missing(&self) -> Option<String> {
+    async fn missing(&self) -> Option<String> {
         if self.config.read_only {
-            return Some("The server is in read-only mode.".to_string());
+            return Some("the server is in read-only mode".to_string());
         }
-        None
+        smtp::connect(&self.config).await.err()
     }
 
-    async fn send_stored_mail(&self, mail: &StoredMail) -> SendOutcome {
-        crate::smtp::send_stored_mail(&self.config, Arc::clone(&self.tls_config), mail).await
+    async fn send(&self, mail: Approved) -> Result<(), McpError> {
+        smtp::send(&self.config, Arc::clone(&self.tls_config), mail).await
     }
 }
 

@@ -1,60 +1,56 @@
-//! Queue and page for a message that reaches a person only after the owner says yes.
+//! A mail that reaches a person waits here until the owner says yes on a page of its own.
 
 mod access;
 mod page;
 mod queue;
 mod settings;
+#[cfg(test)]
+mod tests;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axum::body::Body;
-use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{Form, Path, Request, State};
+use axum::http::header::{AUTHORIZATION, CONTENT_DISPOSITION, HOST, ORIGIN};
+use axum::http::StatusCode;
+use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::Router;
-use serde_json::json;
-use tokio::sync::Mutex;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::time::{interval, timeout};
 
-use crate::audit::AuditLogger;
+use crate::audit::{outcome, AuditLogger};
 use crate::error::McpError;
-use crate::security::host_allowed;
+use crate::security::host_name;
+use access::{is_for, Access, Refused};
+use queue::{now, Entry, Queue};
 
-pub use access::{has_audience, jwk_set, sign_test_token, AccessError, AccessVerifier};
-pub use page::show_hidden;
-pub use queue::{
-    AttachmentMeta, PendingSend, Queue, Receiver, StoredMail, MAX_WAITING, PENDING_TTL_SECS,
-    STATUS_NOTHING, STATUS_SENT, STATUS_UNCERTAIN,
-};
+pub use queue::{Approved, Attachment, Mail, Person};
 pub use settings::ApprovalSettings;
 
-/// What became of a send. `NothingSent` only if that is certain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SendOutcome {
-    Sent,
-    NothingSent,
-    NotCertain,
-}
+/// Cloudflare Access puts the login of the owner here.
+const ACCESS_LOGIN: &str = "cf-access-jwt-assertion";
 
-/// The one call that reaches a person. Tests replace it. Nothing else does.
+/// The server that sends.
 #[async_trait]
 pub trait Outbound: Send + Sync {
-    /// Empty if a send can start. Otherwise the page says why, and the mail keeps waiting.
-    fn missing(&self) -> Option<String>;
-    /// Send exactly the stored bytes, once.
-    async fn send_stored_mail(&self, mail: &StoredMail) -> SendOutcome;
+    /// Why nothing can be sent right now.
+    async fn missing(&self) -> Option<String>;
+    /// Sends exactly this mail. A final error means that it is certain that nothing went out.
+    async fn send(&self, mail: Approved) -> Result<(), McpError>;
 }
 
-/// Shared state of the queue, the page and the login check.
 pub struct ApprovalHub {
-    pub settings: ApprovalSettings,
+    settings: ApprovalSettings,
+    access: Access,
     queue: Mutex<Queue>,
-    access: AccessVerifier,
     outbound: Arc<dyn Outbound>,
     audit: AuditLogger,
-    allowed_hosts: Vec<String>,
 }
 
 impl ApprovalHub {
@@ -62,355 +58,239 @@ impl ApprovalHub {
         settings: ApprovalSettings,
         outbound: Arc<dyn Outbound>,
         audit: AuditLogger,
-        mut allowed_hosts: Vec<String>,
     ) -> Result<Arc<Self>, McpError> {
-        let queue = Queue::open(&settings.store_dir)?;
-        allowed_hosts.push(settings.host.clone());
-        allowed_hosts.push(format!("{}:*", settings.host));
+        let queue = Mutex::new(Queue::open(&settings.dir, audit.clone(), now())?);
+        let access = Access::new(settings.clone());
         let hub = Arc::new(Self {
-            access: AccessVerifier::new(settings.clone()),
             settings,
-            queue: Mutex::new(queue),
+            access,
+            queue,
             outbound,
             audit,
-            allowed_hosts,
         });
-        let tidy = Arc::clone(&hub);
+        let timer = Arc::clone(&hub);
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            let mut minute = interval(Duration::from_secs(60));
             loop {
-                tick.tick().await;
-                let _ = tidy.queue.lock().await.tidy_now();
+                minute.tick().await;
+                timer.queue(|queue, now| queue.tidy(now)).await;
             }
         });
         Ok(hub)
     }
 
-    /// Checked before anything goes upstream.
-    pub async fn room_for_send(&self) -> Result<(), McpError> {
-        self.queue.lock().await.room_for_send()
+    /// Stores the mail for the owner. `tool` is the name for the log. Nothing is sent.
+    pub async fn request(
+        self: &Arc<Self>,
+        tool: &'static str,
+        mail: Mail,
+    ) -> Result<Value, McpError> {
+        let id = self
+            .queue(move |queue, now| queue.add(tool, mail, now))
+            .await?;
+        Ok(json!({
+            "id": id,
+            "status": "waiting_for_owner",
+            "approval_url": format!("https://{}/approve/{id}", self.settings.host),
+            "valid_minutes": queue::MINUTES,
+        }))
     }
 
-    /// Store a mail. Nothing is sent.
-    pub async fn enqueue(&self, mail: StoredMail) -> Result<PendingSend, McpError> {
-        self.room_for_send().await?;
-        let item = self.queue.lock().await.create(mail)?;
-        self.audit.record(
-            &item.id,
-            "approval",
-            &item.id,
-            "request",
-            "waiting",
-            &json!({ "id": item.id }),
-        );
-        Ok(item)
+    /// On a thread of its own, because a slow disk must not stop the other calls. It runs to its end, also if the
+    /// browser has left.
+    async fn queue<T: Send + 'static>(
+        self: &Arc<Self>,
+        act: impl FnOnce(&mut Queue, u64) -> T + Send + 'static,
+    ) -> T {
+        let hub = Arc::clone(self);
+        let done = tokio::task::spawn_blocking(move || {
+            let mut queue = hub.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            act(&mut queue, now())
+        });
+        done.await.expect("the queue does not panic")
     }
 
-    pub fn page_url(&self, id: &str) -> String {
-        format!("{}/approve/{id}", self.settings.base_url)
+    async fn entry(self: &Arc<Self>, id: String) -> Option<Entry> {
+        self.queue(move |queue, now| queue.get(&id, now)).await
     }
 
-    pub fn approval_host(&self) -> &str {
-        &self.settings.host
-    }
-
-    pub fn audience(&self) -> &str {
-        &self.settings.audience
-    }
-}
-
-#[derive(Clone)]
-struct PageState {
-    hub: Arc<ApprovalHub>,
-}
-
-/// Routes of the approval page. They answer only on the page host.
-pub fn approval_router(hub: Arc<ApprovalHub>) -> Router {
-    Router::new()
-        .route("/approve/{id}", get(show_page))
-        .route("/approve/{id}/send", post(press_send))
-        .route("/approve/{id}/confirm", post(press_confirm))
-        .route("/approve/{id}/reject", post(press_reject))
-        .with_state(PageState { hub })
-}
-
-async fn show_page(
-    State(state): State<PageState>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(resp) = guard(&state.hub, &headers).await {
-        return resp;
-    }
-    if !valid_id(&id) {
-        return (StatusCode::NOT_FOUND, "not found").into_response();
-    }
-    match state.hub.queue.lock().await.get(&id) {
-        Ok(item) => html_page(&item),
-        Err(_) => (StatusCode::NOT_FOUND, "unknown approval request").into_response(),
-    }
-}
-
-async fn press_send(
-    State(state): State<PageState>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    body: String,
-) -> Response {
-    press(state, id, headers, body, "send").await
-}
-
-async fn press_confirm(
-    State(state): State<PageState>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    body: String,
-) -> Response {
-    press(state, id, headers, body, "confirm").await
-}
-
-async fn press_reject(
-    State(state): State<PageState>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    body: String,
-) -> Response {
-    press(state, id, headers, body, "reject").await
-}
-
-async fn press(
-    state: PageState,
-    id: String,
-    headers: HeaderMap,
-    body: String,
-    action: &str,
-) -> Response {
-    if let Err(resp) = guard(&state.hub, &headers).await {
-        return resp;
-    }
-    if !valid_id(&id) {
-        return (StatusCode::NOT_FOUND, "not found").into_response();
-    }
-    let token = form_value(&body, "csrf").unwrap_or_default();
-    if token.is_empty() {
-        state.hub.audit.record(
-            &id,
-            "approval",
-            &id,
-            "decision",
-            "error",
-            &json!({ "id": id, "reason": "missing one-time value" }),
-        );
-        return Redirect::to(&format!("/approve/{id}")).into_response();
-    }
-    match action {
-        "send" => {
-            let result = state.hub.queue.lock().await.begin_confirm(&id, &token);
-            if result.is_err() {
-                state.hub.audit.record(
-                    &id,
-                    "approval",
-                    &id,
-                    "decision",
-                    "error",
-                    &json!({ "id": id }),
-                );
+    /// What a button does.
+    async fn carry_out(
+        self: Arc<Self>,
+        id: String,
+        button: String,
+        value: String,
+    ) -> Result<(), McpError> {
+        match button.as_str() {
+            "send" => {
+                self.queue(move |queue, now| queue.first_yes(&id, &value, now))
+                    .await
             }
-        }
-        "reject" => {
-            let result = state.hub.queue.lock().await.reject(&id, &token);
-            if result.is_ok() {
-                state.hub.audit.record(
-                    &id,
-                    "approval",
-                    &id,
-                    "decision",
-                    "rejected",
-                    &json!({ "id": id }),
-                );
+            "reject" => {
+                self.queue(move |queue, now| queue.no(&id, &value, now))
+                    .await
             }
-        }
-        "confirm" => {
-            confirm_send(Arc::clone(&state.hub), &id, &token).await;
-        }
-        _ => {}
-    }
-    Redirect::to(&format!("/approve/{id}")).into_response()
-}
-
-async fn confirm_send(hub: Arc<ApprovalHub>, id: &str, token: &str) {
-    {
-        let queue = hub.queue.lock().await;
-        if queue.check_confirm(id, token).is_err() {
-            return;
+            "confirm" if self.outbound.missing().await.is_none() => self.last_yes(id, value).await,
+            // What is missing stands on the page.
+            _ => Ok(()),
         }
     }
-    if let Some(problem) = hub.outbound.missing() {
-        let _ = hub.queue.lock().await.set_problem(id, &problem);
-        hub.audit.record(
-            id,
-            "approval",
-            id,
-            "decision",
-            "not sent yet",
-            &json!({ "id": id }),
-        );
-        return;
+
+    /// The press counts as soon as it is stored. Then the mail goes out once, whatever the browser does.
+    async fn last_yes(self: Arc<Self>, id: String, value: String) -> Result<(), McpError> {
+        let name = id.clone();
+        let mail = self
+            .queue(move |queue, now| queue.claim(&name, &value, now))
+            .await?;
+        tokio::spawn(async move {
+            let res = self.send(&id, mail).await;
+            self.queue(move |queue, now| queue.finish(&id, res, now))
+                .await;
+        });
+        Ok(())
     }
-    let claimed = {
-        let queue = hub.queue.lock().await;
-        queue.claim(id, token)
-    };
-    let Ok(item) = claimed else {
-        return;
-    };
-    hub.audit.record(
-        id,
-        "approval",
-        id,
-        "decision",
-        "approved",
-        &json!({ "id": id }),
-    );
-    let id = id.to_string();
-    tokio::spawn(async move {
-        run_send(hub, id, item.mail).await;
-    });
+
+    async fn send(&self, id: &str, mail: Approved) -> Result<(), McpError> {
+        let intent = self.audit.intent("approval", id, "send", json!({}));
+        let ticket = timeout(Duration::from_secs(30), intent).await;
+        let slow = |_| {
+            Err(McpError::NotSent(
+                "the audit log does not answer".to_string(),
+            ))
+        };
+        let ticket = ticket
+            .unwrap_or_else(slow)
+            .map_err(McpError::before_write)?;
+        let res = self.outbound.send(mail).await;
+        // Without the reason, because it can name a receiver. The page shows it.
+        ticket.result(outcome(&res), Value::Null).await;
+        res
+    }
 }
 
-async fn run_send(hub: Arc<ApprovalHub>, id: String, mail: Option<StoredMail>) {
-    let outcome = match &mail {
-        Some(mail) => {
-            match tokio::time::timeout(Duration::from_secs(45), hub.outbound.send_stored_mail(mail))
-                .await
-            {
-                Ok(SendOutcome::Sent) => STATUS_SENT,
-                Ok(SendOutcome::NothingSent) => STATUS_NOTHING,
-                Ok(SendOutcome::NotCertain) | Err(_) => STATUS_UNCERTAIN,
-            }
-        }
-        None => STATUS_NOTHING,
-    };
-    hub.audit.record(
-        &id,
-        "approval",
-        &id,
-        "result",
-        outcome,
-        &json!({ "id": id }),
-    );
-    let _ = hub.queue.lock().await.finish(&id, outcome);
+/// Adds the page to the routes of a server. From then on `/mcp` refuses a login of the page.
+pub fn with_page(app: Router, hub: Arc<ApprovalHub>) -> Router {
+    let page = Router::new()
+        .route("/approve/{id}", get(show))
+        .route("/approve/{id}/", get(show))
+        // After a new login the browser comes back to the address of a button, without the press.
+        .route("/approve/{id}/{button}", get(show).post(on_press))
+        .route("/approve/{id}/files/{number}", get(file))
+        .layer(from_fn_with_state(Arc::clone(&hub), only_the_owner))
+        .with_state(Arc::clone(&hub));
+    app.layer(from_fn_with_state(hub, not_with_a_login_of_the_page))
+        .merge(page)
 }
 
-async fn guard(hub: &ApprovalHub, headers: &HeaderMap) -> Result<(), Response> {
-    let host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !host_allowed(host, &hub.allowed_hosts) || host_name(host) != hub.settings.host {
-        return Err((
+async fn not_with_a_login_of_the_page(
+    State(hub): State<Arc<ApprovalHub>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let login = req
+        .headers()
+        .get(ACCESS_LOGIN)
+        .and_then(|value| value.to_str().ok());
+    if login.is_some_and(|token| is_for(token, &hub.settings.audience)) {
+        return (
+            StatusCode::FORBIDDEN,
+            "The page needs an Access application of its own.",
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+/// Stands before every route of the page. Only the owner with a login of their own gets through, also for a press.
+async fn only_the_owner(State(hub): State<Arc<ApprovalHub>>, req: Request, next: Next) -> Response {
+    let (headers, host) = (req.headers(), &hub.settings.host);
+    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    if text(HOST.as_str()).and_then(host_name).as_ref() != Some(host) {
+        return (
             StatusCode::MISDIRECTED_REQUEST,
-            "the approval page answers only on its own host name",
+            "The page has its own host name.",
         )
-            .into_response());
+            .into_response();
     }
-    if headers.get(header::AUTHORIZATION).is_some() {
-        return Err((StatusCode::FORBIDDEN, "only the owner can open this page").into_response());
+    let own = format!("https://{host}");
+    if headers
+        .get(ORIGIN)
+        .is_some_and(|origin| origin != own.as_str())
+    {
+        return (StatusCode::FORBIDDEN, "This press came from another page.").into_response();
     }
-    let token = headers
-        .get("cf-access-jwt-assertion")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .trim();
-    if token.is_empty() {
-        return Err((StatusCode::FORBIDDEN, "only the owner can open this page").into_response());
+    let login = match text(ACCESS_LOGIN) {
+        Some(token) if !headers.contains_key(AUTHORIZATION) => hub.access.check(token).await,
+        _ => Err(Refused::Stranger("no login, or an Authorization header")),
+    };
+    match login {
+        Ok(()) => next.run(req).await,
+        Err(Refused::Stranger(why)) => {
+            tracing::warn!(why, "a login for the approval page was refused");
+            (StatusCode::FORBIDDEN, "Only the owner can open this page.").into_response()
+        }
+        Err(Refused::NoKeys) => {
+            let text = "Your login cannot be checked right now. Try again in a minute.";
+            (StatusCode::SERVICE_UNAVAILABLE, text).into_response()
+        }
     }
-    match hub.access.verify(token).await {
-        Ok(_) => Ok(()),
-        Err(AccessError::NoKeys) => Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Your login cannot be checked right now. Try again in a minute.",
+}
+
+#[derive(Deserialize)]
+struct Id {
+    id: String,
+}
+
+async fn show(State(hub): State<Arc<ApprovalHub>>, Path(Id { id }): Path<Id>) -> Response {
+    let Some(entry) = hub.entry(id).await else {
+        return (StatusCode::NOT_FOUND, "There is no mail with this address.").into_response();
+    };
+    let missing = if entry.open() {
+        hub.outbound.missing().await
+    } else {
+        None
+    };
+    page::show(&entry, missing, now())
+}
+
+/// An attachment as it goes out, as long as the owner can decide.
+async fn file(
+    State(hub): State<Arc<ApprovalHub>>,
+    Path((id, number)): Path<(String, usize)>,
+) -> Response {
+    let mail = hub
+        .entry(id)
+        .await
+        .filter(Entry::open)
+        .and_then(|entry| entry.mail);
+    let file = mail.and_then(|mail| STANDARD.decode(&mail.attachments.get(number)?.content).ok());
+    match file {
+        Some(bytes) => ([(CONTENT_DISPOSITION, "attachment")], bytes).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "This file does not wait for you any more.",
         )
-            .into_response()),
-        Err(AccessError::Refused) => {
-            Err((StatusCode::FORBIDDEN, "only the owner can open this page").into_response())
-        }
+            .into_response(),
     }
 }
 
-fn html_page(item: &PendingSend) -> Response {
-    let html = page::render_page(item);
-    let mut resp = Response::new(Body::from(html));
-    *resp.status_mut() = StatusCode::OK;
-    let headers = resp.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store, no-transform"),
-    );
-    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    if let Ok(csp) = HeaderValue::from_str(&page::approval_csp()) {
-        headers.insert(header::CONTENT_SECURITY_POLICY, csp);
+#[derive(Deserialize)]
+struct OneTime {
+    csrf: String,
+}
+
+async fn on_press(
+    State(hub): State<Arc<ApprovalHub>>,
+    Path((id, button)): Path<(String, String)>,
+    Form(OneTime { csrf }): Form<OneTime>,
+) -> Response {
+    let page = Redirect::to(&format!("/approve/{id}"));
+    // In a task of its own: the press goes on if the browser leaves.
+    let done = tokio::spawn(hub.carry_out(id, button, csrf)).await;
+    if let Ok(Err(McpError::Internal(why))) = done {
+        let text = format!("This press did not count: {why}. Open the page again.");
+        return (StatusCode::SERVICE_UNAVAILABLE, text).into_response();
     }
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("same-origin"),
-    );
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    resp
-}
-
-fn valid_id(id: &str) -> bool {
-    id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit())
-}
-
-fn host_name(host: &str) -> String {
-    let h = host.trim().to_ascii_lowercase();
-    h.split(':')
-        .next()
-        .unwrap_or(&h)
-        .trim_end_matches('.')
-        .to_string()
-}
-
-fn form_value(body: &str, key: &str) -> Option<String> {
-    for pair in body.split('&') {
-        let mut parts = pair.splitn(2, '=');
-        let k = parts.next()?;
-        let v = parts.next().unwrap_or("");
-        if k == key {
-            return Some(urlencoding_decode(v));
-        }
-    }
-    None
-}
-
-#[cfg(test)]
-mod tests;
-
-fn urlencoding_decode(raw: &str) -> String {
-    let replaced = raw.replace('+', " ");
-    let bytes = replaced.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) =
-                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
-            {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    // Whatever happened, the page says what became of the mail. So a second press and a reload say the same.
+    page.into_response()
 }

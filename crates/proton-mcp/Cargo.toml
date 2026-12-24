@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Production-grade Streamable HTTP MCP server for Proton Mail Bridge over pinned loopback IMAP, with send only after the owner approves."
+description = "Production-grade Streamable HTTP MCP server for Proton Mail Bridge over pinned loopback IMAP. A mail goes out only after the owner has approved it."
 
 [dependencies]
 async-trait.workspace = true
@@ -21,10 +21,11 @@ tokio.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+urlencoding.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
 http-body-util.workspace = true
-rsa = { version = "0.9", features = ["sha2"] }
-rand = "0.8"
+ring.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true

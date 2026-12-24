@@ -40,15 +40,10 @@ pub struct AuditTicket {
 impl AuditTicket {
     /// The write has ended. `extra` is what is known now and was not known before.
     pub async fn done<T>(self, res: &Result<T, McpError>, mut extra: Value) {
-        let outcome = match res {
-            Ok(_) => "ok",
-            Err(e) if e.is_final() => "error",
-            Err(_) => "unknown",
-        };
         if let Err(e) = res {
             extra["error"] = json!(e.to_string());
         }
-        self.result(outcome, extra).await;
+        self.result(outcome(res), extra).await;
     }
 
     /// Store the `result` line: the details of the `intent` line with `extra` on top.
@@ -75,6 +70,15 @@ impl AuditTicket {
             (&self.tool, &self.target, &self.action, outcome),
             &self.details,
         )
+    }
+}
+
+/// How a write has ended, in one word for the log.
+pub fn outcome<T>(res: &Result<T, McpError>) -> &'static str {
+    match res {
+        Ok(_) => "ok",
+        Err(e) if e.is_final() => "error",
+        Err(_) => "unknown",
     }
 }
 
@@ -140,20 +144,6 @@ impl AuditLogger {
             Value::String(text) => Value::String(hide_secrets_in_text(text)),
             other => other.clone(),
         }
-    }
-
-    /// One line with this id. Used for a decision or a result that is not a tool call.
-    pub fn record(
-        &self,
-        id: &str,
-        tool: &str,
-        target: &str,
-        action: &str,
-        outcome: &str,
-        details: &Value,
-    ) {
-        let line = self.format_event_with(Some(id), None, (tool, target, action, outcome), details);
-        self.store_or_warn(&line);
     }
 
     /// Format a single-line JSON audit event (with automatic secret redaction).

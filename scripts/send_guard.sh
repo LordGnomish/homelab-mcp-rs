@@ -1,33 +1,31 @@
 #!/usr/bin/env bash
-# Count every step from the button of the approval page to the call that sends.
-# A tool that approves by itself turns this red.
+# One way leads to a person: the last button of the approval page, the queue, the client, and smtp.rs. The compiler
+# refuses to send anything but an `Approved` mail. This finds what it cannot see: a second caller of any step.
 set -euo pipefail
+cd "$(dirname "$0")/.."
 
-root="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$root"
-
+# How many lines name it, in the whole repository without tests and documents.
 check() {
-  local pattern="$1"
-  local expected="$2"
-  mapfile -t hits < <(grep -REIn --include='*.rs' "$pattern" crates/*/src || true)
+  local expected=$1
+  shift
+  mapfile -t hits < <(git grep -nE "$@" -- . ':(exclude)*.md' ':(exclude)scripts/send_guard.sh' \
+    ':(exclude,glob)crates/*/tests/**' ':(exclude)crates/mcp-core/src/approval/tests.rs' || true)
   if [ "${#hits[@]}" -ne "$expected" ]; then
-    printf '%s: found %s, expected %s\n' "$pattern" "${#hits[@]}" "$expected"
+    printf '%s: found %s lines, expected %s\n' "$*" "${#hits[@]}" "$expected"
     printf '%s\n' "${hits[@]+"${hits[@]}"}"
     exit 1
   fi
 }
 
-# Trait method, SMTP implementation, and the one caller in the Proton client.
-check 'async fn send_stored_mail' 3
-# The page confirm path is the only caller of the send runner.
-check 'async fn run_send' 1
-check 'async fn confirm_send' 1
-check 'confirm_send\(' 2
-check 'post\(press_confirm\)' 1
-# No tool handler may call the SMTP send.
-if grep -REIn --include='*.rs' 'smtp::send_stored_mail' crates/proton-mcp/src/tools; then
-  echo "a tool must not call the send"
-  exit 1
-fi
-
-echo "Send-call guard passed."
+check 2 '\bon_press\b'                      # the buttons, and then each step with its one caller
+check 2 '\bcarry_out\b'
+check 2 '\blast_yes\b'
+check 2 '\bclaim\b'
+check 12 '\bApproved\b'                     # every line that names a mail with the owner's yes
+check 1 '\boutbound\.send\b'
+check 1 '\bsmtp::send\b'
+check 1 -i '\brcpt\b'                       # nothing else talks to a mail server
+check 0 -i 'lettre|mail-send|sendmail'      # and no library does
+check 2 '\bonly_the_owner\b'                # the login, and the layer in front of every route
+check 3 -i 'access-jwt|\bACCESS_LOGIN\b'    # nobody keeps a login and uses it a second time
+echo "Send guard passed."

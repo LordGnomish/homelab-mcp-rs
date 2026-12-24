@@ -1,205 +1,148 @@
-//! Send one stored mail through Proton Mail Bridge SMTP. This is the only call that reaches a person.
+//! The one way to a person. It takes only a mail with the owner's yes.
 
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use mcp_core::approval::{SendOutcome, StoredMail};
+use mcp_core::approval::Approved;
 use mcp_core::error::McpError;
 use rustls::ClientConfig;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
 use crate::config::ProtonConfig;
+use crate::validate::build_mail;
 
-/// The one place that sends. CI counts who calls this.
-pub async fn send_stored_mail(
+/// For everything before the final dot, and then for the answer to it. Bridge answers only after it has talked to
+/// Proton about every receiver and every file, and it takes one mail after the other.
+const LIMIT: Duration = Duration::from_secs(120);
+const GREETING: Duration = Duration::from_secs(5);
+
+/// Until the final dot it is certain that nothing went out. After it only Bridge knows, and for Bridge a lost answer of
+/// Proton is an error too. So an error is certain only if it says that no mail was sent.
+pub(crate) async fn send(
     config: &ProtonConfig,
-    tls_config: Arc<ClientConfig>,
-    mail: &StoredMail,
-) -> SendOutcome {
-    match send_inner(config, tls_config, mail).await {
-        Ok(()) => SendOutcome::Sent,
-        Err(SendFail::Nothing) => SendOutcome::NothingSent,
-        Err(SendFail::Uncertain) => SendOutcome::NotCertain,
+    tls: Arc<ClientConfig>,
+    mail: Approved,
+) -> Result<(), McpError> {
+    let slow = |_| Err("Bridge did not answer in time".to_string());
+    let ready = timeout(LIMIT, prepare(config, tls, &mail)).await;
+    let mut bridge = ready.unwrap_or_else(slow).map_err(McpError::NotSent)?;
+    match timeout(LIMIT, say(&mut bridge, ".\r\n")).await {
+        Ok(Ok(answer)) if answer.starts_with("250") => Ok(()),
+        Ok(Ok(answer)) if answer.contains("No email was sent") => {
+            Err(McpError::NotSent(said(&answer)))
+        }
+        Ok(Ok(answer)) => Err(McpError::Internal(said(&answer))),
+        Ok(Err(e)) => Err(McpError::Internal(broken(e))),
+        Err(_) => Err(McpError::Internal(
+            "Bridge did not answer at the end".to_string(),
+        )),
     }
 }
 
-enum SendFail {
-    Nothing,
-    Uncertain,
+/// Connects and waits for the greeting. An error is the reason in words.
+pub(crate) async fn connect(config: &ProtonConfig) -> Result<BufReader<TcpStream>, String> {
+    let greeted = async {
+        let mut plain = BufReader::new(TcpStream::connect(config.smtp_addr()).await?);
+        let hello = say(&mut plain, "").await?;
+        Ok::<_, io::Error>((plain, hello))
+    };
+    match timeout(GREETING, greeted).await {
+        Ok(Ok((plain, hello))) if hello.starts_with("220") => Ok(plain),
+        Ok(Ok((_, hello))) => Err(said(&hello)),
+        Ok(Err(e)) => Err(format!("Bridge cannot be reached on its SMTP port: {e}")),
+        Err(_) => Err("Bridge does not greet on its SMTP port. Its connection mode for SMTP has to be STARTTLS".to_string()),
+    }
 }
 
-async fn send_inner(
+/// Everything before the final dot.
+async fn prepare(
     config: &ProtonConfig,
-    tls_config: Arc<ClientConfig>,
-    mail: &StoredMail,
-) -> Result<(), SendFail> {
-    let timeout = config.timeout;
-    let addr = config.smtp_addr();
-    let tcp = tokio::time::timeout(timeout, TcpStream::connect(&addr))
-        .await
-        .map_err(|_| SendFail::Nothing)?
-        .map_err(|_| SendFail::Nothing)?;
-    let mut plain = BufReader::new(tcp);
-
-    let greeting = read_reply(&mut plain, timeout)
-        .await
-        .map_err(|_| SendFail::Nothing)?;
-    if !greeting.starts_with("220") {
-        return Err(SendFail::Nothing);
+    tls: Arc<ClientConfig>,
+    mail: &Approved,
+) -> Result<BufReader<TlsStream<TcpStream>>, String> {
+    let mut plain = connect(config).await?;
+    expect(&mut plain, "EHLO localhost\r\n", "250").await?;
+    expect(&mut plain, "STARTTLS\r\n", "220").await?;
+    let name = config.tls_server_name().map_err(|e| e.to_string())?;
+    // Anything that came before the encryption stays behind here, because it can be from anybody.
+    let secure = TlsConnector::from(tls)
+        .connect(name, plain.into_inner())
+        .await;
+    let secure = secure.map_err(|e| format!("there is no secure connection to Bridge: {e}"))?;
+    let mut bridge = BufReader::new(secure);
+    expect(&mut bridge, "EHLO localhost\r\n", "250").await?;
+    let login = STANDARD.encode(format!("\0{}\0{}", config.username, config.password));
+    let login = expect(&mut bridge, &format!("AUTH PLAIN {login}\r\n"), "235").await;
+    login.map_err(|why| format!("the login to Bridge did not work: {why}"))?;
+    expect(
+        &mut bridge,
+        &format!("MAIL FROM:<{}>\r\n", mail.from.address),
+        "250",
+    )
+    .await?;
+    for person in mail.receivers() {
+        expect(
+            &mut bridge,
+            &format!("RCPT TO:<{}>\r\n", person.address),
+            "250",
+        )
+        .await?;
     }
-    write_all(&mut plain, timeout, b"EHLO proton-mcp.example.com\r\n")
+    expect(&mut bridge, "DATA\r\n", "354").await?;
+    write(&mut bridge, &build_mail(mail, None))
         .await
-        .map_err(|_| SendFail::Nothing)?;
-    read_reply(&mut plain, timeout)
-        .await
-        .map_err(|_| SendFail::Nothing)?;
-    write_all(&mut plain, timeout, b"STARTTLS\r\n")
-        .await
-        .map_err(|_| SendFail::Nothing)?;
-    let ready = read_reply(&mut plain, timeout)
-        .await
-        .map_err(|_| SendFail::Nothing)?;
-    if !ready.starts_with("220") {
-        return Err(SendFail::Nothing);
-    }
-    if !plain.buffer().is_empty() {
-        return Err(SendFail::Nothing);
-    }
-
-    let server_name = config.tls_server_name().map_err(|_| SendFail::Nothing)?;
-    let connector = TlsConnector::from(tls_config);
-    let tls = tokio::time::timeout(timeout, connector.connect(server_name, plain.into_inner()))
-        .await
-        .map_err(|_| SendFail::Nothing)?
-        .map_err(|_| SendFail::Nothing)?;
-    let mut stream = BufReader::new(tls);
-
-    write_all(&mut stream, timeout, b"EHLO proton-mcp.example.com\r\n")
-        .await
-        .map_err(|_| SendFail::Nothing)?;
-    read_reply(&mut stream, timeout)
-        .await
-        .map_err(|_| SendFail::Nothing)?;
-
-    let mut secret = Vec::new();
-    secret.push(0);
-    secret.extend(config.username.as_bytes());
-    secret.push(0);
-    secret.extend(config.password.as_bytes());
-    let auth = format!(
-        "AUTH PLAIN {}\r\n",
-        base64::engine::general_purpose::STANDARD.encode(secret)
-    );
-    write_all(&mut stream, timeout, auth.as_bytes())
-        .await
-        .map_err(|_| SendFail::Nothing)?;
-    let auth_reply = read_reply(&mut stream, timeout)
-        .await
-        .map_err(|_| SendFail::Nothing)?;
-    if !auth_reply.starts_with("235") {
-        return Err(SendFail::Nothing);
-    }
-
-    let from = format!("MAIL FROM:<{}>\r\n", mail.from_address);
-    write_all(&mut stream, timeout, from.as_bytes())
-        .await
-        .map_err(|_| SendFail::Nothing)?;
-    let from_reply = read_reply(&mut stream, timeout)
-        .await
-        .map_err(|_| SendFail::Nothing)?;
-    if !from_reply.starts_with("250") {
-        return Err(SendFail::Nothing);
-    }
-
-    for person in mail.to.iter().chain(mail.cc.iter()).chain(mail.bcc.iter()) {
-        let rcpt = format!("RCPT TO:<{}>\r\n", person.address);
-        write_all(&mut stream, timeout, rcpt.as_bytes())
-            .await
-            .map_err(|_| SendFail::Nothing)?;
-        let rcpt_reply = read_reply(&mut stream, timeout)
-            .await
-            .map_err(|_| SendFail::Nothing)?;
-        if !rcpt_reply.starts_with("250") {
-            return Err(SendFail::Nothing);
-        }
-    }
-
-    write_all(&mut stream, timeout, b"DATA\r\n")
-        .await
-        .map_err(|_| SendFail::Nothing)?;
-    let data_ready = read_reply(&mut stream, timeout)
-        .await
-        .map_err(|_| SendFail::Nothing)?;
-    if !data_ready.starts_with("354") {
-        return Err(SendFail::Nothing);
-    }
-
-    // From here a lost connection is not certain.
-    let mut payload = Vec::new();
-    for line in mail.rfc5322.split(|b| *b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.starts_with(b".") {
-            payload.push(b'.');
-        }
-        payload.extend(line);
-        payload.extend(b"\r\n");
-    }
-    payload.extend(b".\r\n");
-    write_all(&mut stream, timeout, &payload)
-        .await
-        .map_err(|_| SendFail::Uncertain)?;
-    let done = read_reply(&mut stream, timeout)
-        .await
-        .map_err(|_| SendFail::Uncertain)?;
-    if done.starts_with("250") {
-        let _ = write_all(&mut stream, timeout, b"QUIT\r\n").await;
-        Ok(())
-    } else if done.starts_with('4') || done.starts_with('5') {
-        Err(SendFail::Nothing)
-    } else {
-        Err(SendFail::Uncertain)
-    }
+        .map_err(broken)?;
+    Ok(bridge)
 }
 
-async fn write_all<S>(
-    stream: &mut BufReader<S>,
-    timeout: Duration,
-    bytes: &[u8],
-) -> Result<(), McpError>
+async fn expect<S>(bridge: &mut BufReader<S>, line: &str, code: &str) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    tokio::time::timeout(timeout, async {
-        stream.get_mut().write_all(bytes).await?;
-        stream.get_mut().flush().await
-    })
-    .await
-    .map_err(|_| McpError::NotSent("SMTP write timed out".to_string()))?
-    .map_err(|e| McpError::NotSent(format!("SMTP write failed: {e}")))
+    let answer = say(bridge, line).await.map_err(broken)?;
+    if !answer.starts_with(code) {
+        return Err(said(&answer));
+    }
+    Ok(())
 }
 
-async fn read_reply<S>(stream: &mut BufReader<S>, timeout: Duration) -> Result<String, McpError>
+fn said(answer: &str) -> String {
+    format!("Bridge said: {answer}")
+}
+
+fn broken(_: io::Error) -> String {
+    "the connection to Bridge broke off".to_string()
+}
+
+async fn write<S>(bridge: &mut BufReader<S>, text: &str) -> io::Result<()>
 where
-    S: AsyncRead + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut last = String::new();
+    bridge.get_mut().write_all(text.as_bytes()).await?;
+    bridge.get_mut().flush().await
+}
+
+/// Writes one line and returns the last line of the answer.
+async fn say<S>(bridge: &mut BufReader<S>, line: &str) -> io::Result<String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    write(bridge, line).await?;
     loop {
-        last.clear();
-        tokio::time::timeout(timeout, stream.read_line(&mut last))
-            .await
-            .map_err(|_| McpError::NotSent("SMTP read timed out".to_string()))?
-            .map_err(|e| McpError::NotSent(format!("SMTP read failed: {e}")))?;
-        if last.is_empty() {
-            return Err(McpError::NotSent("SMTP closed".to_string()));
+        let mut answer = String::new();
+        bridge.take(2_000).read_line(&mut answer).await?;
+        if !answer.ends_with('\n') {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        if last.len() >= 4 && last.as_bytes()[3] == b' ' {
-            return Ok(last);
-        }
-        if last.len() < 4 {
-            return Ok(last);
+        if answer.as_bytes().get(3) != Some(&b'-') {
+            return Ok(answer.trim_end().to_string());
         }
     }
 }

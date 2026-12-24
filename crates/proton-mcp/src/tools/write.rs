@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
+use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use mcp_core::approval::{AttachmentMeta, Receiver, StoredMail};
+use mcp_core::approval::{ApprovalHub, Attachment, Mail, Person};
 use mcp_core::args::{opt_bool, opt_str, opt_str_list, req_i64, req_str};
 use mcp_core::error::McpError;
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
@@ -11,16 +12,12 @@ use serde_json::Value;
 use crate::client::{to_json_value, DraftRequest, ProtonClient};
 use crate::imap::MoveResult;
 use crate::validate::{
-    build_rfc5322_mail, validate_email_address, validate_email_list, validate_header_value,
-    validate_mailbox, validate_message_id, validate_named_list, validate_uid, validate_uid_batch,
-    validate_uid_validity, NamedAddress, MAX_MOVE_UIDS, MAX_SUBJECT_LEN,
+    validate_body, validate_email_address, validate_email_list, validate_header_value,
+    validate_mailbox, validate_message_id, validate_name, validate_uid, validate_uid_batch,
+    validate_uid_validity, MAX_MOVE_UIDS, MAX_NAME_LEN, MAX_RECIPIENTS, MAX_SUBJECT_LEN,
 };
 
 pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
-    if client.hub().is_some() {
-        register_request_send(reg, client);
-    }
-
     // 5. proton_create_draft (audited safe write — NEVER sends emails!)
     register_tool(
         reg,
@@ -269,35 +266,49 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
     );
 }
 
-fn register_request_send(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
+/// Where mails wait for the owner, and the sender if a call names none.
+pub struct Desk {
+    pub hub: Arc<ApprovalHub>,
+    pub default_from: Option<String>,
+}
+
+/// The only tool that has to do with sending. It stores a mail for the owner.
+pub fn register_request_send(reg: &mut ToolRegistry, desk: &Arc<Desk>) {
+    let people = |what: &str, min: usize| {
+        json!({
+            "type": "array", "minItems": min, "maxItems": MAX_RECIPIENTS, "description": what,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "address": { "type": "string", "description": "Exactly one email address" },
+                    "name": { "type": "string", "description": format!("Optional name, at most {MAX_NAME_LEN} characters, without < > @") }
+                },
+                "required": ["address"]
+            }
+        })
+    };
     register_tool(
         reg,
-        client,
+        desk,
         "proton_request_send",
-        "Store a mail and return the address of the owner's approval page. Nothing is sent. The owner opens the page, sees who gets what, and presses send. A field that says the owner agreed is not an approval.",
+        "Prepare a mail that the owner sends. Stores it and returns the address of a page. Nothing is sent. Give the address to the owner, who looks at the mail there and decides within 30 minutes. A yes in the chat is not enough. The whole call may have 256 KB, so the files together about 180 KB.",
         json!({
             "type": "object",
             "properties": {
-                "to": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 50,
-                    "description": "Receivers, each an address or {name, address}"
-                },
-                "cc": { "type": "array", "maxItems": 50 },
-                "bcc": { "type": "array", "maxItems": 50 },
-                "from": { "type": "string" },
-                "from_name": { "type": "string" },
-                "subject": { "type": "string" },
-                "body": { "type": "string" },
+                "to": people("Receivers", 1),
+                "cc": people("Receivers of a copy", 0),
+                "bcc": people("Receivers of a copy that the others do not see", 0),
+                "from": { "type": "string", "description": "Optional From email address (defaults to PROTON_BRIDGE_FROM_ADDRESS / username)" },
+                "from_name": { "type": "string", "description": "Optional name of the sender" },
+                "subject": { "type": "string", "description": "Email subject line (single line, no CR/LF)" },
+                "body": { "type": "string", "description": "Plain-text email body" },
                 "attachments": {
-                    "type": "array",
-                    "maxItems": 5,
+                    "type": "array", "maxItems": 5, "description": "Optional files",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "filename": { "type": "string" },
-                            "content_base64": { "type": "string" }
+                            "filename": { "type": "string", "maxLength": 100, "description": "File name without a path" },
+                            "content_base64": { "type": "string", "description": "Content of the file in base64" }
                         },
                         "required": ["filename", "content_base64"]
                     }
@@ -305,118 +316,49 @@ fn register_request_send(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
             },
             "required": ["to", "subject", "body"]
         }),
-        ToolAnnotations::destructive(),
-        |c, args| {
+        ToolAnnotations::control(),
+        |desk, args| {
             Box::pin(async move {
-                let hub = c.hub().ok_or_else(|| {
-                    McpError::Forbidden("nothing can be approved without the page settings".to_string())
-                })?;
-                hub.room_for_send().await?;
-
-                let to = validate_named_list("to", &args, true)?;
-                let cc = validate_named_list("cc", &args, false)?;
-                let bcc = validate_named_list("bcc", &args, false)?;
-                let from_address = match opt_str(&args, "from")? {
-                    Some(v) => validate_email_address("from", v)?,
-                    None => c
-                        .default_from()
-                        .ok_or_else(|| {
-                            McpError::Validation(
-                                "'from' is required when PROTON_BRIDGE_FROM_ADDRESS is not configured"
-                                    .to_string(),
-                            )
-                        })?
-                        .to_string(),
+                let person = |field: &str, address: &str, name: Option<&str>| {
+                    let address = validate_email_address(field, address)?;
+                    let name = validate_name(field, name.unwrap_or_default())?;
+                    Ok::<_, McpError>(Person { address, name })
                 };
-                let from_name = opt_str(&args, "from_name")?.unwrap_or("").to_string();
-                if from_name.chars().any(|ch| ch.is_control()) {
-                    return Err(McpError::Validation(
-                        "'from_name' must not contain control characters".to_string(),
-                    ));
-                }
-                let subject = req_str(&args, "subject")?;
-                let body = req_str(&args, "body")?;
-                let attachments = read_attachments(&args)?;
-                let from = NamedAddress {
-                    name: from_name.clone(),
-                    address: from_address.clone(),
+                let people = |field: &str| -> Result<Vec<Person>, McpError> {
+                    let list = args[field].as_array().into_iter().flatten();
+                    list.map(|one| person(field, req_str(one, "address")?, opt_str(one, "name")?)).collect()
                 };
-                let rfc5322 = build_rfc5322_mail(&from, &to, &cc, &bcc, subject, body, &attachments)?;
-                let mail = StoredMail {
-                    from_name,
-                    from_address,
-                    to: to.iter().map(as_receiver).collect(),
-                    cc: cc.iter().map(as_receiver).collect(),
-                    bcc: bcc.iter().map(as_receiver).collect(),
-                    subject: subject.to_string(),
-                    body: body.to_string(),
-                    attachments: attachments
-                        .iter()
-                        .map(|(filename, bytes)| AttachmentMeta {
-                            filename: filename.clone(),
-                            size_bytes: bytes.len() as u64,
-                        })
-                        .collect(),
-                    rfc5322,
+                let from = opt_str(&args, "from")?.or(desk.default_from.as_deref());
+                let files = args["attachments"].as_array().into_iter().flatten();
+                let mail = Mail {
+                    from: person("from", from.unwrap_or_default(), opt_str(&args, "from_name")?)?,
+                    to: people("to")?,
+                    cc: people("cc")?,
+                    bcc: people("bcc")?,
+                    subject: validate_header_value("subject", req_str(&args, "subject")?, MAX_SUBJECT_LEN)?,
+                    body: validate_body(req_str(&args, "body")?)?,
+                    attachments: files.map(attachment).collect::<Result<_, _>>()?,
                 };
-                let item = hub.enqueue(mail).await?;
-                Ok(json!({
-                    "id": item.id,
-                    "status": "waiting_for_owner",
-                    "approval_url": hub.page_url(&item.id),
-                    "expires_at": item.expires_at,
-                }))
+                desk.hub.request("proton_request_send", mail).await
             })
         },
     );
 }
 
-fn as_receiver(person: &NamedAddress) -> Receiver {
-    Receiver {
-        name: person.name.clone(),
-        address: person.address.clone(),
+fn attachment(file: &Value) -> Result<Attachment, McpError> {
+    let (name, content) = (req_str(file, "filename")?, req_str(file, "content_base64")?);
+    if name.is_empty() || name.contains(|c: char| c.is_control() || c == '/' || c == '\\') {
+        let wrong = "a filename must not be empty or have / \\ or control characters";
+        return Err(McpError::Validation(wrong.to_string()));
     }
-}
-
-fn read_attachments(args: &Value) -> Result<Vec<(String, Vec<u8>)>, McpError> {
-    let Some(value) = args.get("attachments") else {
-        return Ok(Vec::new());
-    };
-    if value.is_null() {
-        return Ok(Vec::new());
-    }
-    let Some(items) = value.as_array() else {
-        return Err(McpError::Validation(
-            "'attachments' must be a list".to_string(),
-        ));
-    };
-    let mut out = Vec::new();
-    for item in items {
-        let filename = item
-            .get("filename")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| McpError::Validation("attachment needs a filename".to_string()))?;
-        if filename.is_empty()
-            || filename
-                .chars()
-                .any(|c| c.is_control() || c == '/' || c == '\\')
-        {
-            return Err(McpError::Validation(
-                "attachment filename is not usable".to_string(),
-            ));
-        }
-        let raw = item
-            .get("content_base64")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| McpError::Validation("attachment needs content_base64".to_string()))?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(raw)
-            .map_err(|_| {
-                McpError::Validation("attachment content_base64 is not valid".to_string())
-            })?;
-        out.push((filename.to_string(), bytes));
-    }
-    Ok(out)
+    let bytes = STANDARD.decode(content);
+    let bytes = bytes
+        .map_err(|_| McpError::Validation(format!("the content of '{name}' is not base64")))?;
+    Ok(Attachment {
+        name: name.to_string(),
+        size: bytes.len(),
+        content: content.to_string(),
+    })
 }
 
 fn req_uid_list(args: &Value, key: &str) -> Result<Vec<i64>, McpError> {

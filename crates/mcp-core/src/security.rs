@@ -169,6 +169,13 @@ pub fn origin_allowed(origin: &str, allowed_patterns: &[String]) -> bool {
     false
 }
 
+/// The name in a `Host` header or in an entry of `MCP_ALLOWED_HOSTS`, without the port.
+pub fn host_name(host: &str) -> Option<String> {
+    let host = host.trim().to_ascii_lowercase();
+    let name = extract_host_only(host.strip_suffix(":*").unwrap_or(&host))?;
+    Some(name.trim_end_matches('.').to_string())
+}
+
 fn extract_host_only(authority: &str) -> Option<String> {
     if let Some(rest) = authority.strip_prefix('[') {
         let (addr, after_bracket) = rest.split_once(']')?;
