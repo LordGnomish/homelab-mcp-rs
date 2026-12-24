@@ -2220,10 +2220,10 @@ mod tests {
                 let to = json!(vec!["bob@example.com"; *shown]);
                 assert!(
                     fields["to"] == to && fields["headers_truncated"] == *cut,
-                    "{uid}"
+                    "{shown} people"
                 );
             }
-            assert!(mail["body_text"] == "Body.", "{uid}");
+            assert!(mail["body_text"] == "Body.", "{shown} people");
         }
     }
 
