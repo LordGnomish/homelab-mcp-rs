@@ -580,7 +580,8 @@ mod tests {
 
     #[test]
     fn a_request_has_to_fit_every_version() {
-        let folder = std::env::temp_dir().join(format!("openapi-check-{}", std::process::id()));
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let folder = target.join(format!("openapi-check-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         for (version, calls) in [
             ("1", r#"{ "GET /both": {}, "GET /old": {} }"#),
