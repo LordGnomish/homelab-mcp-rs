@@ -6,7 +6,7 @@ use mcp_core::audit::{old_value, only_length};
 use mcp_core::error::McpError;
 use mcp_core::project::{project, project_named_list, REDACTED};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
-use mcp_core::validate::{validate_no_control_chars, validate_positive_i64};
+use mcp_core::validate::{rfc3339_to_utc, validate_no_control_chars, validate_positive_i64};
 use reqwest::Method;
 use serde_json::{json, Value};
 use urlencoding::encode;
@@ -19,9 +19,13 @@ fn project_ocs(raw: Value, data_fields: &[&str]) -> Value {
 }
 
 /// `protected` says whether a link has a password. A link has no receiver, so `share_with` is empty.
-fn describe_links(raw: &mut Value) {
-    let shares = raw.pointer_mut("/ocs/data").and_then(Value::as_array_mut);
-    for share in shares.into_iter().flatten() {
+fn describe_links(mut raw: Value) -> Value {
+    let shares = match &mut raw["ocs"]["data"] {
+        Value::Array(shares) => shares.as_mut_slice(),
+        // A new one comes alone.
+        share => std::slice::from_mut(share),
+    };
+    for share in shares {
         if share.get("password").is_some() {
             share["protected"] = json!(share["password"].as_str().is_some_and(|p| !p.is_empty()));
         }
@@ -29,23 +33,18 @@ fn describe_links(raw: &mut Value) {
             share["share_with"] = Value::Null;
         }
     }
+    raw
 }
 
-fn validate_date_ymd(raw: &str, field: &str) -> Result<String, McpError> {
-    let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() != 10
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || !bytes[0..4].iter().all(|b| b.is_ascii_digit())
-        || !bytes[5..7].iter().all(|b| b.is_ascii_digit())
-        || !bytes[8..10].iter().all(|b| b.is_ascii_digit())
-    {
-        return Err(McpError::Validation(format!(
-            "'{field}' must be formatted as YYYY-MM-DD"
-        )));
+/// Nextcloud turns 31 February into 3 March, so only a day of the calendar passes.
+fn validate_date(raw: &str) -> Result<String, McpError> {
+    let date = raw.trim();
+    match rfc3339_to_utc(&format!("{date}T00:00:00Z")) {
+        Some(_) => Ok(date.to_string()),
+        None => Err(McpError::Validation(
+            "'expire_date' must be a day of the calendar as YYYY-MM-DD".to_string(),
+        )),
     }
-    Ok(trimmed.to_string())
 }
 
 // 1. status
@@ -128,7 +127,7 @@ impl ToolHandler for ListFilesTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "list_files".to_string(),
-            description: "List files and folders in a Nextcloud WebDAV directory (Depth: 1)."
+            description: "List files and folders in a Nextcloud folder. The path of an entry works as it is in every other tool."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -143,7 +142,9 @@ impl ToolHandler for ListFilesTool {
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let raw_path = opt_str(&args, "path")?.unwrap_or("/");
         let path = normalize_webdav_path(raw_path)?;
-        let entries = self.0.propfind(&path, 1).await?;
+        let mut entries = self.0.propfind(&path, 1).await?;
+        // The folder itself is in the answer too. A file is all there is, so it stays.
+        entries.retain(|entry| entry["path"] != path || entry["is_dir"] == false);
         Ok(Value::from_iter([
             ("path", Value::from(path)),
             ("count", entries.len().into()),
@@ -267,7 +268,7 @@ impl ToolHandler for ListSharesTool {
         if opt_bool_or(&args, "subfiles", false)? {
             query.push(("subfiles".to_string(), "true".to_string()));
         }
-        let mut raw = self
+        let raw = self
             .0
             .ocs_request(
                 Method::GET,
@@ -276,9 +277,8 @@ impl ToolHandler for ListSharesTool {
                 None,
             )
             .await?;
-        describe_links(&mut raw);
         Ok(project_ocs(
-            raw,
+            describe_links(raw),
             &[
                 "id",
                 "share_type",
@@ -491,16 +491,18 @@ impl ToolHandler for CreateShareTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "create_share".to_string(),
-            description: "Create a Nextcloud public-link share (share_type=3). Shares that notify a person or a group are refused."
+            description: "Create a Nextcloud public-link share (share_type=3). Shares that notify a person or a group are refused. A public link needs confirm_public_link=true and an expiry date or a password. It is read-only unless permissions are given. The confirm stops slips; it is not an approval by the owner. The answer shows the link as Nextcloud has made it."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
-                    "share_type": { "type": "integer", "enum": [0, 1, 3, 4] },
-                    "share_with": { "type": "string" },
-                    "permissions": { "type": "integer", "minimum": 1, "maximum": 31 },
-                    "expire_date": { "type": "string", "description": "YYYY-MM-DD" },
+                    "share_type": { "type": "integer", "enum": [0, 1, 3, 4], "description": "3, a public link. The others notify somebody and are refused." },
+                    "share_with": { "type": "string", "description": "Refused, a public link has no receiver." },
+                    "permissions": { "type": "integer", "minimum": 1, "maximum": 31, "description": "1 read, 2 change, 4 upload, 8 delete, 16 share on, added up. Default 1, others only when asked. Nextcloud can add 16." },
+                    "expire_date": { "type": "string", "description": "The last day, YYYY-MM-DD. Required unless a password is set." },
+                    "password": { "type": "string", "description": "Required unless expire_date is set. No tool shows it again, so tell the owner." },
+                    "confirm_public_link": { "type": "boolean", "default": false, "description": "Must be true to create a public link. Not an approval by the owner." },
                     "note": { "type": "string" }
                 },
                 "required": ["path", "share_type"]
@@ -513,71 +515,63 @@ impl ToolHandler for CreateShareTool {
         let path = normalize_webdav_path(req_str(&args, "path")?)?;
         let share_type = opt_i64(&args, "share_type")?
             .ok_or_else(|| McpError::Validation("share_type is required".to_string()))?;
+        let refuse = |action: &str, why: &str| {
+            let err = McpError::Forbidden(format!("create_share {why}"));
+            let details = json!({ "share_type": share_type, "error": err.to_string() });
+            self.0
+                .audit()
+                .log("create_share", &path, action, "refused", &details);
+            Err(err)
+        };
         if share_type != 3 {
-            let err = McpError::Forbidden(
-                "create_share refuses shares that notify a person or a group; only public links (share_type=3) are allowed"
-                    .to_string(),
-            );
-            self.0.audit().log(
-                "create_share",
-                &path,
+            return refuse(
                 "refuse_notifying_share",
-                "refused",
-                &json!({ "share_type": share_type, "error": err.to_string() }),
+                "refuses shares that notify a person or a group; only public links (share_type=3) are allowed",
             );
-            return Err(err);
+        }
+        let share_with = opt_str(&args, "share_with")?.unwrap_or("");
+        if !share_with.trim().is_empty() {
+            return refuse(
+                "refuse_notifying_share",
+                "refuses share_with on a public link because that can notify a person",
+            );
         }
 
+        let permissions = opt_i64(&args, "permissions")?.unwrap_or(1);
+        let expire_date = match opt_str(&args, "expire_date")? {
+            Some(date) if !date.trim().is_empty() => Some(validate_date(date)?),
+            _ => None,
+        };
+        let password = opt_str(&args, "password")?.filter(|password| !password.is_empty());
+        let is_limited = expire_date.is_some() || password.is_some();
+        if !is_limited || !opt_bool_or(&args, "confirm_public_link", false)? {
+            return refuse(
+                "refuse_public_link",
+                "needs confirm_public_link=true and an expiry date or a password; the confirm is not an approval by the owner",
+            );
+        }
+
+        // Each field stands by itself. The password is never written, only whether one is set.
+        let mut new = json!({
+            "path": path,
+            "permissions": permissions,
+            "expire_date": expire_date,
+            "password_set": password.is_some(),
+        });
         let mut form = vec![
             ("path".to_string(), path.clone()),
             ("shareType".to_string(), share_type.to_string()),
+            ("permissions".to_string(), permissions.to_string()),
         ];
-
-        if let Some(sw) = opt_str(&args, "share_with")? {
-            let share_with = validate_no_control_chars(sw.trim(), "share_with", 128)?;
-            if !share_with.is_empty() {
-                let err = McpError::Forbidden(
-                    "create_share refuses share_with on a public link because that can notify a person"
-                        .to_string(),
-                );
-                self.0.audit().log(
-                    "create_share",
-                    &path,
-                    "refuse_notifying_share",
-                    "refused",
-                    &json!({ "share_type": share_type, "error": err.to_string() }),
-                );
-                return Err(err);
-            }
-        }
-
-        if let Some(perms) = opt_i64(&args, "permissions")? {
-            if !(1..=31).contains(&perms) {
-                return Err(McpError::Validation(
-                    "permissions must be 1..=31".to_string(),
-                ));
-            }
-            form.push(("permissions".to_string(), perms.to_string()));
-        }
-
-        if let Some(exp) = opt_str(&args, "expire_date")? {
-            form.push((
-                "expireDate".to_string(),
-                validate_date_ymd(exp, "expire_date")?,
-            ));
-        }
-
+        form.extend(expire_date.map(|date| ("expireDate".to_string(), date)));
+        form.extend(password.map(|password| ("password".to_string(), password.to_string())));
         if let Some(note) = opt_str(&args, "note")? {
-            form.push((
-                "note".to_string(),
-                validate_no_control_chars(note, "note", 512)?,
-            ));
+            // Text for whoever opens the link.
+            let note = validate_no_control_chars(note, "note", 512)?;
+            new["note"] = json!(note);
+            only_length(&mut new, "note");
+            form.push(("note".to_string(), note));
         }
-
-        let fields = form.iter().map(|(key, value)| (key.clone(), json!(value)));
-        let mut new = Value::Object(fields.collect());
-        // Text for whoever opens the link.
-        only_length(&mut new, "note");
         let change = json!({ "old": Value::Null, "new": new });
         let ticket = self
             .0
@@ -592,9 +586,32 @@ impl ToolHandler for CreateShareTool {
                 &[],
                 Some(&form),
             )
-            .await;
-        ticket.done(&res, Value::Null).await;
-        res
+            .await
+            .map(describe_links);
+        // Nextcloud can add a right or a last day of its own.
+        let made = res.as_ref().ok().map(|raw| {
+            let link = &raw["ocs"]["data"];
+            json!({
+                "share_id": link["id"],
+                "permissions": link["permissions"],
+                "expiration": link["expiration"],
+                "protected": link["protected"],
+            })
+        });
+        ticket.done(&res, json!({ "made": made })).await;
+        Ok(project_ocs(
+            res?,
+            &[
+                "id",
+                "path",
+                "item_type",
+                "url",
+                "permissions",
+                "expiration",
+                "protected",
+                "note",
+            ],
+        ))
     }
 }
 

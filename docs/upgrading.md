@@ -72,7 +72,7 @@ Your assistant learns them from the new list of tools. In prompts, workflows and
 - **home-assistant, `call_service`:**
   - Only the domains in its description work. Others are refused, for example `script`, `automation`, `homeassistant`, `tts` and `todo`, and so are `entity_id: all` and groups such as `group.all_lights`. `notify` reaches only the devices of section 1.
   - Locks, covers, valves, sirens, alarm panels and water heaters still need `confirm_sensitive: true`, and now the exact `entity_id` instead of an area. Some scenes need `confirm_sensitive: true` too, the error says so.
-- **nextcloud:** `create_share` makes only public links, with `share_type: 3` and without `share_with`.
+- **nextcloud:** `create_share` makes only public links, with `share_type: 3` and without `share_with`. It needs `confirm_public_link: true`, and an `expire_date` or a `password`. A space at the start or end of a path belongs to the name.
 - **proton:** `proton_move_message` and `proton_set_flags` need the `uid_validity` that list, search and get now return. Folder names are written as you see them, `Folders/Übersicht` instead of `Folders/&ANw-bersicht`, also in the setting `PROTON_DRAFTS_MAILBOX`. Each entry in `to` and `cc` is exactly one address.
 - **unifi:** changes of firewall policies need UniFi Network 10.2 or later. `index` is gone. A policy with ports needs `ip_protocol` `TCP`, `UDP` or `TCP_UDP`. A new policy needs a name that its two zones do not have yet. An update that changes nothing is an error.
 - **unifi, `update_switch_port`:** `tagged_vlan_mgmt` takes `"auto"` instead of `"allow_all"`. Its value `custom` and the value `customize` of `forward` are gone. It refuses a VLAN, a network, a profile or a port that does not exist, VLAN settings next to a port profile, and a call that changes nothing.
@@ -82,11 +82,12 @@ Your assistant learns them from the new list of tools. In prompts, workflows and
 - **Answers:** the data is still in `result.content[0].text`. More texts can follow, they name what is not shown, because each read tool now has a fixed list of fields. These answers look different:
   - adguard `get_stats`: `{"name": "example.com", "value": 12}` instead of `{"example.com": 12}` in the `top_` lists.
   - home-assistant `list_services`: `services` and `fields` are lists, with the name in `service` and `field`.
-  - nextcloud `list_shares`: without the link. `create_share` returns it.
+  - nextcloud `list_shares`: without the link. `create_share` returns it in `url`, and next to it only `id`, `path`, `item_type`, `permissions`, `expiration`, `protected` and `note`.
+  - nextcloud `list_files`: without the folder itself. Names are written as you see them, `My File.txt` instead of `My%20File.txt`, and `path` goes into the next call.
   - paperless `search_documents`: without the text of the documents. `get_document` returns it.
   - proton `proton_move_message`: look at `moved`. If it is `false`, `error` says why, and `isError` is still `false`.
   - unifi `delete_firewall_policy`: `{"deleted": true, "id": "..."}` instead of `{"ok": true}`.
   - unifi `update_switch_port`: `{"device": "...", "mac": "...", "port": {...}}` instead of the whole record of the switch.
-- **Errors:** look at both `error` and `isError`. Wrong arguments (-32602) and changes on a server that only reads (-32003) come as a JSON-RPC `error`. Many error texts are new. These are errors now too: an empty or broken answer of a device to a read tool, a very large answer, and a Home Assistant call for a device that is not there or not available.
+- **Errors:** look at both `error` and `isError`. Wrong arguments (-32602) and changes on a server that only reads (-32003) come as a JSON-RPC `error`. Many error texts are new. These are errors now too: an empty or broken answer of a device to a read tool, a very large answer, a Home Assistant call for a device that is not there or not available, and a no of Nextcloud to `list_users`, `list_apps` or `get_quota`.
 - **Audit log:** each change has two lines with the same `id`, `"phase":"intent"` before it and `"phase":"result"` after it. Count only the `result` lines. The values are in `details.new` and `details.old`. The outcome `unknown` is new: the change may have been made, so look at the device. A refused call has one line without a phase.
 - **/healthz:** the fields are the same, and `version` is still `0.1.0`. `tool_count` is lower if the server only reads.
