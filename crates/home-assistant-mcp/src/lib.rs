@@ -28,8 +28,8 @@ mod tests {
     use crate::tools::{register_tools, TOOL_COUNT};
     use crate::validate::{
         authorize_call_service, hide_logged_secrets, is_allowed_call_service_domain,
-        parse_allowed_actions, parse_owner_devices, sanitize_log_line, validate_domain,
-        validate_entity_id, validate_event_type, ALLOWED_CALL_SERVICE_DOMAINS,
+        parse_allowed_actions, parse_allowed_entities, parse_owner_devices, sanitize_log_line,
+        validate_domain, validate_entity_id, validate_event_type, ALLOWED_CALL_SERVICE_DOMAINS,
     };
 
     const MOCK_HA_TOKEN: &str = "example-ha-long-lived-token-12345";
@@ -114,10 +114,23 @@ mod tests {
                         if entity_id == "light.missing" {
                             return (StatusCode::NOT_FOUND, Json(json!({ "message": "Entity not found." })));
                         }
-                        (
-                            StatusCode::OK,
-                            Json(json!({ "entity_id": entity_id, "state": "on" })),
-                        )
+                        let members = match entity_id.as_str() {
+                            "scene.dinner" | "scene.evening" | "group.lights" => {
+                                Some(json!(["light.living_room"]))
+                            }
+                            "script.movie_mode" | "script.movie" | "script.evening" | "script.gone" => {
+                                Some(json!(["light.living_room"]))
+                            }
+                            "automation.evening_lights" | "automation.dusk" | "automation.lights" => {
+                                Some(json!(["light.living_room"]))
+                            }
+                            _ => None,
+                        };
+                        let mut body = json!({ "entity_id": entity_id, "state": "on" });
+                        if let Some(entity_ids) = members {
+                            body["attributes"] = json!({ "entity_id": entity_ids });
+                        }
+                        (StatusCode::OK, Json(body))
                     },
                 ),
             )
@@ -297,6 +310,24 @@ mod tests {
         owner_devices: Vec<String>,
         allowed_actions: Vec<String>,
     ) -> (ToolRegistry, HomeAssistantClient) {
+        build_test_registry_with_entities(
+            base_url,
+            token,
+            audit,
+            owner_devices,
+            allowed_actions,
+            Vec::new(),
+        )
+    }
+
+    fn build_test_registry_with_entities(
+        base_url: String,
+        token: &str,
+        audit: AuditLogger,
+        owner_devices: Vec<String>,
+        allowed_actions: Vec<String>,
+        allowed_entities: Vec<String>,
+    ) -> (ToolRegistry, HomeAssistantClient) {
         let cfg = HomeAssistantConfig {
             base_url,
             token: token.to_string(),
@@ -304,6 +335,7 @@ mod tests {
             timeout_secs: 5,
             owner_devices,
             allowed_actions,
+            allowed_entities,
         };
         let client = HomeAssistantClient::new(cfg).unwrap();
         let mut reg = ToolRegistry::new();
@@ -353,6 +385,12 @@ mod tests {
             ]
         );
         assert!(parse_allowed_actions("light.kitchen").is_err());
+        assert!(parse_allowed_entities("").unwrap().is_empty());
+        assert_eq!(
+            parse_allowed_entities("light.kitchen, lock.front_door").unwrap(),
+            vec!["light.kitchen".to_string(), "lock.front_door".to_string()]
+        );
+        assert!(parse_allowed_entities("not-an-entity").is_err());
 
         let empty_owner: Vec<String> = Vec::new();
         assert!(authorize_call_service(
@@ -1158,13 +1196,10 @@ mod tests {
             "allowed tools must not call notify"
         );
 
-        // Indirect call_service targets are refused with zero upstream calls.
+        // Scripts and automations stay off call_service, with zero upstream calls.
         for (domain, service, entity_id) in [
             ("script", "turn_on", "script.movie_mode"),
-            ("scene", "turn_on", "scene.evening"),
             ("automation", "trigger", "automation.evening_lights"),
-            ("group", "turn_on", "group.lights"),
-            ("homeassistant", "turn_on", "light.living_room"),
         ] {
             let before = hits.load(std::sync::atomic::Ordering::SeqCst);
             let result = refuse_reg
@@ -1444,5 +1479,398 @@ mod tests {
         assert_eq!(services[0]["fields"][0]["field"], "keys");
         assert_eq!(services[1]["service"], "set_pin");
         assert_eq!(services[1]["fields"][0]["required"], true);
+    }
+
+    #[derive(Default, Clone)]
+    struct R6HaState {
+        writes: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn spawn_r6_ha() -> (String, R6HaState) {
+        let state = R6HaState::default();
+        let app = Router::new()
+            .route(
+                "/api/states/{entity_id}",
+                get(|headers: HeaderMap, Path(entity_id): Path<String>| async move {
+                    if verify_bearer(&headers).is_err() {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "message": "Unauthorized" })),
+                        );
+                    }
+                    let body = match entity_id.as_str() {
+                        "scene.movie" => json!({
+                            "entity_id": entity_id,
+                            "state": "scening",
+                            "attributes": { "entity_id": ["light.living_room", "lock.front_door"] }
+                        }),
+                        "scene.lights" => json!({
+                            "entity_id": entity_id,
+                            "state": "scening",
+                            "attributes": { "entity_id": ["light.living_room"] }
+                        }),
+                        "scene.unknown" => json!({
+                            "entity_id": entity_id,
+                            "state": "scening",
+                            "attributes": {}
+                        }),
+                        "group.locks" => json!({
+                            "entity_id": entity_id,
+                            "state": "locked",
+                            "attributes": { "entity_id": ["lock.front_door"] }
+                        }),
+                        "group.lights" => json!({
+                            "entity_id": entity_id,
+                            "state": "on",
+                            "attributes": { "entity_id": ["light.living_room"] }
+                        }),
+                        "script.unlock_door" | "automation.unlock_door" => json!({
+                            "entity_id": entity_id,
+                            "state": "off",
+                            "attributes": { "entity_id": ["lock.front_door"] }
+                        }),
+                        "script.lights" | "automation.lights" => json!({
+                            "entity_id": entity_id,
+                            "state": "off",
+                            "attributes": { "entity_id": ["light.living_room"] }
+                        }),
+                        "script.unknown" | "automation.unknown" => json!({
+                            "entity_id": entity_id,
+                            "state": "off",
+                            "attributes": {}
+                        }),
+                        _ => json!({ "entity_id": entity_id, "state": "on" }),
+                    };
+                    (StatusCode::OK, Json(body))
+                }),
+            )
+            .route(
+                "/api/config/script/config/{id}",
+                get(|headers: HeaderMap, Path(id): Path<String>| async move {
+                    if verify_bearer(&headers).is_err() {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "message": "Unauthorized" })),
+                        );
+                    }
+                    if id == "unknown" {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({ "message": "Entity not found." })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "sequence": [{ "action": "light.turn_on", "target": { "entity_id": "light.living_room" } }]
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/api/config/automation/config/{id}",
+                get(|headers: HeaderMap, Path(id): Path<String>| async move {
+                    if verify_bearer(&headers).is_err() {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "message": "Unauthorized" })),
+                        );
+                    }
+                    if id == "unknown" {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({ "message": "Entity not found." })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "action": [{ "action": "light.turn_on", "target": { "entity_id": "light.living_room" } }]
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/api/services/{domain}/{service}",
+                post(
+                    |State(st): State<R6HaState>,
+                     headers: HeaderMap,
+                     Path((domain, service)): Path<(String, String)>,
+                     Json(body): Json<Value>| async move {
+                        if verify_bearer(&headers).is_err() {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({ "message": "Unauthorized" })),
+                            );
+                        }
+                        st.writes
+                            .lock()
+                            .unwrap()
+                            .push(format!("POST /api/services/{domain}/{service} {body}"));
+                        (
+                            StatusCode::OK,
+                            Json(json!([{ "entity_id": "light.living_room", "state": "on" }])),
+                        )
+                    },
+                ),
+            )
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), state)
+    }
+
+    fn r6_registry(
+        base_url: String,
+        audit: AuditLogger,
+        allowed_entities: Vec<String>,
+    ) -> ToolRegistry {
+        build_test_registry_with_entities(
+            base_url,
+            MOCK_HA_TOKEN,
+            audit,
+            Vec::new(),
+            vec![
+                "script.unlock_door".to_string(),
+                "script.lights".to_string(),
+                "script.unknown".to_string(),
+                "automation.unlock_door".to_string(),
+                "automation.lights".to_string(),
+                "automation.unknown".to_string(),
+            ],
+            allowed_entities,
+        )
+        .0
+    }
+
+    async fn r6_refused(reg: &ToolRegistry, writes: &Mutex<Vec<String>>, tool: &str, args: Value) {
+        let before = writes.lock().unwrap().len();
+        let result = reg.get(tool).unwrap().call(args).await;
+        assert!(
+            matches!(result, Err(McpError::Forbidden(_))),
+            "{tool} must refuse without the confirm, got {result:?}"
+        );
+        assert_eq!(
+            writes.lock().unwrap().len(),
+            before,
+            "{tool}: refused call must make zero write calls"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scene_that_changes_a_lock_needs_the_confirm() {
+        let (base, mock) = spawn_r6_ha().await;
+        let reg = r6_registry(base, AuditLogger::new(SERVICE_NAME), Vec::new());
+        r6_refused(
+            &reg,
+            &mock.writes,
+            "call_service",
+            json!({ "domain": "scene", "service": "turn_on", "entity_id": "scene.movie" }),
+        )
+        .await;
+        reg.get("call_service")
+            .unwrap()
+            .call(json!({
+                "domain": "scene",
+                "service": "turn_on",
+                "entity_id": "scene.lights"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(mock.writes.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_script_that_changes_a_lock_needs_the_confirm() {
+        let (base, mock) = spawn_r6_ha().await;
+        let reg = r6_registry(base, AuditLogger::new(SERVICE_NAME), Vec::new());
+        r6_refused(
+            &reg,
+            &mock.writes,
+            "run_script",
+            json!({ "entity_id": "script.unlock_door" }),
+        )
+        .await;
+        reg.get("run_script")
+            .unwrap()
+            .call(json!({ "entity_id": "script.lights" }))
+            .await
+            .unwrap();
+        assert_eq!(mock.writes.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_automation_that_changes_a_lock_needs_the_confirm() {
+        let (base, mock) = spawn_r6_ha().await;
+        let reg = r6_registry(base, AuditLogger::new(SERVICE_NAME), Vec::new());
+        r6_refused(
+            &reg,
+            &mock.writes,
+            "trigger_automation",
+            json!({ "entity_id": "automation.unlock_door" }),
+        )
+        .await;
+        reg.get("trigger_automation")
+            .unwrap()
+            .call(json!({ "entity_id": "automation.lights" }))
+            .await
+            .unwrap();
+        assert_eq!(mock.writes.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_group_that_changes_a_lock_needs_the_confirm() {
+        let (base, mock) = spawn_r6_ha().await;
+        let reg = r6_registry(base, AuditLogger::new(SERVICE_NAME), Vec::new());
+        r6_refused(
+            &reg,
+            &mock.writes,
+            "call_service",
+            json!({ "domain": "group", "service": "turn_on", "entity_id": "group.locks" }),
+        )
+        .await;
+        reg.get("call_service")
+            .unwrap()
+            .call(json!({
+                "domain": "group",
+                "service": "turn_on",
+                "entity_id": "group.lights"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(mock.writes.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn unknown_affected_devices_need_the_confirm() {
+        let (base, mock) = spawn_r6_ha().await;
+        let reg = r6_registry(base, AuditLogger::new(SERVICE_NAME), Vec::new());
+        r6_refused(
+            &reg,
+            &mock.writes,
+            "call_service",
+            json!({ "domain": "scene", "service": "turn_on", "entity_id": "scene.unknown" }),
+        )
+        .await;
+        r6_refused(
+            &reg,
+            &mock.writes,
+            "run_script",
+            json!({ "entity_id": "script.unknown" }),
+        )
+        .await;
+        r6_refused(
+            &reg,
+            &mock.writes,
+            "trigger_automation",
+            json!({ "entity_id": "automation.unknown" }),
+        )
+        .await;
+        r6_refused(
+            &reg,
+            &mock.writes,
+            "call_service",
+            json!({ "domain": "homeassistant", "service": "turn_on" }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn trigger_automation_keeps_conditions_unless_asked() {
+        let (base, mock) = spawn_r6_ha().await;
+        let reg = r6_registry(base, AuditLogger::new(SERVICE_NAME), Vec::new());
+        reg.get("trigger_automation")
+            .unwrap()
+            .call(json!({ "entity_id": "automation.lights" }))
+            .await
+            .unwrap();
+        reg.get("trigger_automation")
+            .unwrap()
+            .call(json!({
+                "entity_id": "automation.lights",
+                "skip_condition": true
+            }))
+            .await
+            .unwrap();
+        let writes = mock.writes.lock().unwrap().clone();
+        assert_eq!(writes.len(), 2);
+        assert!(writes[0].contains("\"skip_condition\":false"));
+        assert!(writes[1].contains("\"skip_condition\":true"));
+    }
+
+    #[tokio::test]
+    async fn allowed_entities_refuse_a_write_outside_the_list() {
+        let (base, mock) = spawn_r6_ha().await;
+        let reg = r6_registry(
+            base,
+            AuditLogger::new(SERVICE_NAME),
+            vec!["light.living_room".to_string(), "scene.lights".to_string()],
+        );
+        r6_refused(
+            &reg,
+            &mock.writes,
+            "call_service",
+            json!({
+                "domain": "light",
+                "service": "turn_on",
+                "entity_id": "light.kitchen"
+            }),
+        )
+        .await;
+        r6_refused(
+            &reg,
+            &mock.writes,
+            "call_service",
+            json!({
+                "domain": "scene",
+                "service": "turn_on",
+                "entity_id": "scene.movie",
+                "confirm_sensitive": true
+            }),
+        )
+        .await;
+        reg.get("call_service")
+            .unwrap()
+            .call(json!({
+                "domain": "light",
+                "service": "turn_on",
+                "entity_id": "light.living_room"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(mock.writes.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_confirm_is_written_to_the_audit_log() {
+        let (base, mock) = spawn_r6_ha().await;
+        let audit_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-audit");
+        std::fs::create_dir_all(&audit_dir).unwrap();
+        let audit_path = audit_dir.join(format!("ha-mcp-r6-audit-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&audit_path);
+        let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
+        let reg = r6_registry(base, audit, Vec::new());
+        r6_refused(
+            &reg,
+            &mock.writes,
+            "call_service",
+            json!({ "domain": "scene", "service": "turn_on", "entity_id": "scene.movie" }),
+        )
+        .await;
+        let contents = std::fs::read_to_string(&audit_path).unwrap();
+        let refused: Vec<Value> = contents
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|line: &Value| line["outcome"] == "refused")
+            .collect();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0]["tool"], "call_service");
+        assert_eq!(refused[0]["target"], "scene.movie");
+        let _ = std::fs::remove_file(&audit_path);
     }
 }

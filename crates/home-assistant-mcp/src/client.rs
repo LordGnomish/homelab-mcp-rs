@@ -118,6 +118,10 @@ impl HomeAssistantClient {
     pub fn allowed_actions(&self) -> &[String] {
         &self.config.allowed_actions
     }
+
+    pub fn allowed_entities(&self) -> &[String] {
+        &self.config.allowed_entities
+    }
 }
 
 fn sanitize_error_body(body: &str) -> String {
