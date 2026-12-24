@@ -614,7 +614,7 @@ pub async fn assert_program_reports_a_bad_audit_file(
         .await
         .unwrap_or_else(|_| panic!("{program} hangs"));
     let (_, call) = answers.unwrap_or_else(|| panic!("must start, log:\n{log}"));
-    assert!(call.to_string().contains("nothing was sent"), "{call}");
+    assert!(call.to_string().contains("nothing was sent"));
     assert!(
         log.contains("MCP_AUDIT_LOG_FILE cannot be written"),
         "{log}"

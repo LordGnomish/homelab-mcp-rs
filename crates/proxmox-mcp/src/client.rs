@@ -204,10 +204,12 @@ impl ProxmoxClient {
         old: Value,
         new: Value,
     ) -> Result<Value, McpError> {
-        let change = json!({ "object": target, "old": old, "new": new });
+        let change = json!({ "old": old, "new": new });
         let ticket = self.audit.intent(tool, target, action, change).await?;
         let res = self.request(Method::POST, path, None, form_data).await;
-        ticket.done(&res, json!({ "upid": res.as_ref().ok() }));
+        ticket
+            .done(&res, json!({ "upid": res.as_ref().ok() }))
+            .await;
         res.map(|upid| json!({ "status": "submitted", "upid": upid }))
     }
 
@@ -222,10 +224,12 @@ impl ProxmoxClient {
         old: Value,
         args: Value,
     ) -> Result<Value, McpError> {
-        let change = json!({ "object": target, "old": old, "new": Value::Null, "args": args });
+        let change = json!({ "old": old, "new": Value::Null, "args": args });
         let ticket = self.audit.intent(tool, target, action, change).await?;
         let res = self.request(Method::DELETE, path, query, None).await;
-        ticket.done(&res, json!({ "upid": res.as_ref().ok() }));
+        ticket
+            .done(&res, json!({ "upid": res.as_ref().ok() }))
+            .await;
         res.map(|upid| json!({ "status": "submitted", "upid": upid }))
     }
 }

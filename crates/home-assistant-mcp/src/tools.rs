@@ -3,9 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mcp_core::audit::{old_value, turn, AuditLogger};
+use mcp_core::audit::{old_value, AuditLogger};
 use mcp_core::error::McpError;
-use mcp_core::project::{field_is_secret, names_a_secret, project, secret_values, REDACTED};
+use mcp_core::project::{
+    field_is_secret, in_a_call, names_a_secret, project, secret_values, REDACTED,
+};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use regex::Regex;
 use reqwest::Method;
@@ -32,23 +34,29 @@ const STATE_FIELDS: &[&str] = &[
     "context.{id,parent_id,user_id}",
 ];
 
-/// True for a text field that is in password mode or named after a secret. A field in an unknown
-/// mode counts too.
-fn hides_its_text(entity_id: &str, state: &Value) -> bool {
+/// Whether a helper may hold a code, for the answers and for the log: a text field in password mode,
+/// or a helper whose id or title names a secret. Without its state nobody knows, so it counts too.
+fn may_be_a_code(entity_id: &str, state: &Value) -> bool {
     let (domain, name) = entity_id.split_once('.').unwrap_or_default();
-    matches!(domain, "input_text" | "text")
-        && (state["attributes"]["mode"] != "text" || names_a_secret(name))
+    let about = &state["attributes"];
+    let title = about["friendly_name"].as_str().unwrap_or("");
+    let in_doubt = match domain {
+        "input_text" | "text" => about["mode"] != "text",
+        "input_number" | "input_select" | "number" | "select" => !about.is_object(),
+        _ => return false,
+    };
+    in_doubt || names_a_secret(in_a_call(name)) || names_a_secret(in_a_call(title))
 }
 
-/// Home Assistant does not store the mode with a history or a logbook, so ask for the state now.
-/// Without an answer the text stays hidden.
-async fn text_is_hidden(client: &HomeAssistantClient, entity_id: &str) -> bool {
-    if !hides_its_text(entity_id, &Value::Null) {
-        return false; // not a text field
+/// Home Assistant does not store the mode and the title with a history or a logbook, so ask for the
+/// state now.
+async fn may_be_a_code_now(client: &HomeAssistantClient, entity_id: &str) -> bool {
+    if !may_be_a_code(entity_id, &Value::Null) {
+        return false; // not a helper
     }
     let path = format!("/api/states/{}", encode(entity_id));
     let now = client.request_json(Method::GET, &path, &[], None).await;
-    hides_its_text(entity_id, &now.unwrap_or_default())
+    may_be_a_code(entity_id, &now.unwrap_or_default())
 }
 
 /// That a field has no text is not a secret.
@@ -57,18 +65,21 @@ fn has_text(state: &Value) -> bool {
     !has_none && !state.is_null()
 }
 
-/// Hides `state` in one state, or in all states of a history.
-fn hide_states(value: &mut Value) {
+/// Hides the code in one state, or in all states of a history: what is set and what can be set.
+fn hide_code(value: &mut Value) {
     if let Value::Array(states) = value {
-        states.iter_mut().for_each(hide_states);
-    } else if let Some(state) = value.get_mut("state").filter(|state| has_text(state)) {
-        *state = json!(REDACTED);
+        return states.iter_mut().for_each(hide_code);
+    }
+    for place in ["/state", "/attributes/initial", "/attributes/options"] {
+        if let Some(code) = value.pointer_mut(place).filter(|code| has_text(code)) {
+            *code = json!(REDACTED);
+        }
     }
 }
 
 fn project_ha_state(mut raw: Value) -> Value {
-    if hides_its_text(raw["entity_id"].as_str().unwrap_or(""), &raw) {
-        hide_states(&mut raw);
+    if may_be_a_code(raw["entity_id"].as_str().unwrap_or(""), &raw) {
+        hide_code(&mut raw);
     }
     project(raw, STATE_FIELDS)
 }
@@ -80,20 +91,30 @@ fn project_ha_states(raw: Value) -> Value {
     }
 }
 
-/// What Home Assistant holds as a secret now: tokens in attributes and texts of hidden fields.
+/// What Home Assistant holds as a secret now: tokens in attributes and the codes in helpers.
 /// Shorter texts are left alone, they are part of too many words.
-fn secrets_in(states: &Value) -> Vec<&str> {
-    let mut secrets = secret_values(states);
+fn secrets_in(states: &Value) -> Vec<String> {
+    let mut secrets: Vec<String> = secret_values(states).into_iter().map(Into::into).collect();
     for state in states.as_array().into_iter().flatten() {
         let (id, text) = (state["entity_id"].as_str(), &state["state"]);
-        if hides_its_text(id.unwrap_or(""), state) && has_text(text) {
-            secrets.extend(text.as_str());
+        if may_be_a_code(id.unwrap_or(""), state) && has_text(text) {
+            secrets.extend(texts_in(text));
         }
     }
     secrets.retain(|text| text.len() >= 4);
-    // The longest first, because one secret can be a part of another.
-    secrets.sort_by_key(|text| Reverse(text.len()));
     secrets
+}
+
+/// Every single value inside of a value, as a text. Home Assistant shows the number 4711 as
+/// `4711.0`.
+fn texts_in(value: &Value) -> Vec<String> {
+    let text = |text: &str| vec![text.strip_suffix(".0").unwrap_or(text).to_string()];
+    match value {
+        Value::Object(map) => map.values().flat_map(texts_in).collect(),
+        Value::Array(items) => items.iter().flat_map(texts_in).collect(),
+        Value::String(value) => text(value),
+        other => text(&other.to_string()),
+    }
 }
 
 /// Puts the marker in the place of a secret, also where its signs are quoted or encoded. A PIN
@@ -126,6 +147,26 @@ fn hide_value(text: &str, secret: &str) -> String {
         }
     }
     hidden + &text[done..]
+}
+
+/// Hides all secrets in a text. The longest comes first, because one can be a part of another.
+fn hide_values(mut text: String, secrets: &[String]) -> String {
+    let mut secrets: Vec<&String> = secrets.iter().collect();
+    secrets.sort_by_key(|secret| Reverse(secret.len()));
+    for secret in secrets {
+        text = hide_value(&text, secret);
+    }
+    text
+}
+
+fn hide_in_error(error: McpError, secrets: &[String]) -> McpError {
+    match error {
+        McpError::Upstream { status, message } => McpError::Upstream {
+            status,
+            message: hide_values(message, secrets),
+        },
+        other => other,
+    }
 }
 
 /// `{ "turn_on": {...} }` becomes `[{ "service": "turn_on", ... }]`, and its fields the same way. The
@@ -266,45 +307,15 @@ fn optional_object(args: &Value, field: &str) -> Result<Map<String, Value>, McpE
 
 /// What a service can set, next to the state itself. The log has no other attributes, some of them
 /// hold links and codes.
-const SETTINGS: &[&str] = &[
-    "away_mode",
-    "brightness",
-    "color_mode",
-    "color_temp_kelvin",
-    "current_activity",
-    "current_position",
-    "current_tilt_position",
-    "direction",
-    "effect",
-    "fan_mode",
-    "fan_speed",
-    "group_members",
-    "hs_color",
-    "humidity",
-    "is_volume_muted",
-    "mode",
-    "operation_mode",
-    "oscillating",
-    "percentage",
-    "preset_mode",
-    "repeat",
-    "rgb_color",
-    "rgbw_color",
-    "rgbww_color",
-    "shuffle",
-    "sound_mode",
-    "source",
-    "swing_horizontal_mode",
-    "swing_mode",
-    "target_temp_high",
-    "target_temp_low",
-    "temperature",
-    "volume_level",
-    "xy_color",
-];
+const SETTINGS: &str = "away_mode brightness color_mode color_temp_kelvin current_activity \
+    current_position current_tilt_position direction effect fan_mode fan_speed group_members \
+    hs_color humidity is_volume_muted mode operation_mode options oscillating percentage \
+    preset_mode repeat rgb_color rgbw_color rgbww_color shuffle sound_mode source \
+    swing_horizontal_mode swing_mode target_temp_high target_temp_low temperature volume_level \
+    xy_color";
 
 /// The states that a service call is about to change, read a few at a time. One that does not
-/// come within five seconds is `unknown`, the others are not.
+/// come within five seconds is `unknown`, and `null` means that there is no such entity.
 async fn read_states(client: &HomeAssistantClient, entity_ids: &[String]) -> Vec<Value> {
     let places = Arc::new(Semaphore::new(16));
     let read = |id: &String| {
@@ -312,8 +323,10 @@ async fn read_states(client: &HomeAssistantClient, entity_ids: &[String]) -> Vec
         let path = format!("/api/states/{}", encode(id));
         tokio::spawn(old_value(async move {
             let _place = places.acquire().await.ok()?;
-            let now = client.request_json(Method::GET, &path, &[], None).await;
-            now.ok().filter(|now| now.get("state").is_some())
+            match client.request_json(Method::GET, &path, &[], None).await {
+                Err(McpError::NotFound(_)) => Some(Value::Null),
+                now => now.ok().filter(|now| now.get("state").is_some()),
+            }
         }))
     };
     let reads: Vec<_> = entity_ids.iter().map(read).collect();
@@ -324,47 +337,56 @@ async fn read_states(client: &HomeAssistantClient, entity_ids: &[String]) -> Vec
     states
 }
 
-/// Whether the value of a helper may be a code: an answer would hide it too, or its name or its
-/// title is that of a code.
-fn may_be_a_code(entity_id: &str, now: &Value) -> bool {
-    let (domain, name) = entity_id.split_once('.').unwrap_or_default();
-    let is_helper = matches!(
-        domain,
-        "input_text" | "input_number" | "input_select" | "number" | "select"
-    );
-    let title = now["attributes"]["friendly_name"].as_str().unwrap_or("");
-    let is_named = names_a_secret(name) || names_a_secret(title);
-    hides_its_text(entity_id, now) || is_helper && is_named
-}
-
-/// The states as the log shows them. Of a code it says that there was one.
-fn old_states(entity_ids: &[String], states: &[Value]) -> Value {
-    let entities = entity_ids.iter().zip(states).map(|(id, now)| {
-        let mut settings = now["attributes"].as_object().cloned().unwrap_or_default();
-        settings.retain(|name, _| SETTINGS.contains(&name.as_str()));
-        let state = match now.get("state") {
-            Some(_) if may_be_a_code(id, now) => json!(REDACTED),
-            Some(state) => state.clone(),
-            None => json!("unknown"),
-        };
-        json!({ "entity_id": id, "state": state, "attributes": settings })
-    });
-    let entities: Vec<Value> = entities.collect();
-    if entities.is_empty() {
-        return json!("unknown");
+/// One entity as the log shows it.
+fn logged_state(entity_id: &str, state: &Value) -> Value {
+    let mut state = state.clone();
+    if may_be_a_code(entity_id, &state) {
+        hide_code(&mut state);
     }
-    json!(entities)
+    let mut settings = state["attributes"].as_object().cloned().unwrap_or_default();
+    settings.retain(|name, _| SETTINGS.split(' ').any(|setting| setting == name));
+    let state = state.get("state").unwrap_or(&state);
+    json!({ "entity_id": entity_id, "state": state, "attributes": settings })
 }
 
-/// The entities that Home Assistant names in its answer. A device that reports its new state
-/// after the call is not among them.
-fn changed_during_call(answer: &Value) -> Option<Value> {
-    let states = answer.as_array()?.iter();
-    let changed: BTreeSet<&str> = states.filter_map(|s| s["entity_id"].as_str()).collect();
+/// The entities that Home Assistant names in its answer, each with its last state. A device that
+/// reports its new state after the call is not among them. `hidden` is what the log hides of the
+/// call itself.
+fn changed_during_call(answer: &Value, hidden: &[String]) -> Option<Value> {
+    let codes = [&secrets_in(answer)[..], hidden].concat();
+    let mut changed = BTreeMap::new();
+    for state in answer.as_array()? {
+        if let Some(id) = state["entity_id"].as_str() {
+            let mut state = logged_state(id, state);
+            // A sensor can show the code of a helper, or the one of this call.
+            if let Some(text) = state["state"].as_str() {
+                state["state"] = json!(hide_values(text.to_string(), &codes));
+            }
+            changed.insert(id, state);
+        }
+    }
+    let changed: Vec<Value> = changed.into_values().collect();
     Some(json!({ "changed_during_call": changed }))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What the log shows of the data of a call, and the texts that it hides. The new value of a helper
+/// has an everyday name, so `is_code` says whether it is a code.
+fn logged_data(payload: &Value, is_code: bool) -> (Value, Vec<String>) {
+    let mut shown = AuditLogger::redact_value(payload);
+    for field in ["value", "option", "options"] {
+        let value = shown.get_mut(field).filter(|_| is_code);
+        if let Some(code) = value.filter(|value| has_text(value)) {
+            *code = json!(REDACTED);
+        }
+    }
+    let still_there: BTreeSet<String> = texts_in(&shown).into_iter().collect();
+    let mut hidden = texts_in(payload);
+    hidden.retain(|text| !still_there.contains(text));
+    (shown, hidden)
+}
+
+/// One service call with its two audit lines. `asked` is the value that a helper has to have in the
+/// end, for a tool that sets one.
 async fn audited_write(
     client: &HomeAssistantClient,
     audit: &AuditLogger,
@@ -372,19 +394,59 @@ async fn audited_write(
     target: &str,
     path: &str,
     payload: &Value,
-    old: Value,
-    new: Value,
-    check: impl FnOnce(Value) -> Result<Value, McpError>,
+    asked: Option<&Value>,
 ) -> Result<Value, McpError> {
-    let action = format!("POST {path}");
-    let change = json!({ "object": target, "old": old, "new": new });
+    let ids = collect_entity_ids(None, payload.as_object().unwrap_or(&Map::new()))?;
+    let states = read_states(client, &ids).await;
+    let named = || ids.iter().zip(&states);
+    // An area, a label or a device stands for entities that nobody knows here.
+    let by_group = |field: &&str| payload.get(*field).is_some();
+    let nameless = ids.is_empty() || UNKNOWN_TARGET_FIELDS.iter().any(by_group);
+    let is_code = nameless && may_be_a_code(target, &Value::Null)
+        || named().any(|(id, state)| may_be_a_code(id, state));
+
+    let (mut new, hidden) = logged_data(payload, is_code);
+    if let Some(Value::Bool(on)) = asked {
+        new["value"] = json!(on);
+    }
+    let mut old: Vec<Value> = named().map(|(id, state)| logged_state(id, state)).collect();
+    old.extend(nameless.then(|| json!("unknown")));
+    let (action, change) = (format!("POST {path}"), json!({ "old": old, "new": new }));
     let ticket = audit.intent(tool, target, &action, change).await?;
     let answer = client
         .request_json(Method::POST, path, &[], Some(payload))
         .await;
-    let changed = answer.as_ref().ok().and_then(changed_during_call);
-    let res = answer.and_then(check);
-    ticket.done(&res, changed.unwrap_or_default());
+    let now = answer.as_ref().ok();
+    let changed = now.and_then(|now| changed_during_call(now, &hidden));
+
+    // An empty list alone says nothing, because a device can report later. A helper cannot.
+    let is_gone = |before: &Value| before.is_null() || before["state"] == "unavailable";
+    let unchanged = match asked {
+        _ if now != Some(&json!([])) => false,
+        Some(value) => !has_value(&read_states(client, &ids).await[0]["state"], value),
+        None => !nameless && states.iter().all(is_gone),
+    };
+    let res = match answer.map_err(|e| hide_in_error(e, &hidden)) {
+        Ok(_) if unchanged => Err(McpError::Upstream {
+            status: 200,
+            message:
+                "nothing was changed: it is not there, not available, or does not take this value"
+                    .to_string(),
+        }),
+        // The steps before the one that was refused are done. Setting a helper is a single step.
+        Err(McpError::Upstream {
+            status: 400,
+            message,
+        }) if asked.is_none() => {
+            let message = format!("a step was refused, those before it may be done: {message}");
+            Err(McpError::Upstream {
+                status: 502,
+                message,
+            })
+        }
+        other => other,
+    };
+    ticket.done(&res, changed.unwrap_or_default()).await;
     Ok(json!({
         "status": "ok",
         "tool": tool,
@@ -688,8 +750,8 @@ impl ToolHandler for GetHistoryTool {
             .client
             .request_json(Method::GET, &path, &query, None)
             .await?;
-        if text_is_hidden(&self.client, &entity_id).await {
-            hide_states(&mut raw);
+        if may_be_a_code_now(&self.client, &entity_id).await {
+            hide_code(&mut raw);
         }
         Ok(project(raw, STATE_FIELDS))
     }
@@ -759,7 +821,7 @@ impl ToolHandler for GetLogbookTool {
                     continue;
                 };
                 if !is_hidden.contains_key(&id) {
-                    let hidden = text_is_hidden(&self.client, &id).await;
+                    let hidden = may_be_a_code_now(&self.client, &id).await;
                     is_hidden.insert(id.clone(), hidden);
                 }
                 if is_hidden[&id] && has_text(&entry[state]) {
@@ -918,19 +980,9 @@ impl ToolHandler for RenderTemplateTool {
             .client
             .request_json(Method::GET, "/api/states", &[], None)
             .await?;
-        let hide = |mut text: String| {
-            for secret in secrets_in(&states) {
-                text = hide_value(&text, secret);
-            }
-            text
-        };
         match rendered {
-            Ok(text) => Ok(json!({ "rendered": hide(text) })),
-            Err(McpError::Upstream { status, message }) => Err(McpError::Upstream {
-                status,
-                message: hide(message),
-            }),
-            Err(other) => Err(other),
+            Ok(text) => Ok(json!({ "rendered": hide_values(text, &secrets_in(&states)) })),
+            Err(e) => Err(hide_in_error(e, &secrets_in(&states))),
         }
     }
 }
@@ -1117,37 +1169,7 @@ impl ToolHandler for CallServiceTool {
         let target = entity_id
             .clone()
             .unwrap_or_else(|| format!("{domain}.{service}"));
-        let entity_ids = collect_entity_ids(None, &service_data)?;
-        // They are sorted, so two calls never wait for each other.
-        let mut turns = Vec::new();
-        for id in &entity_ids {
-            turns.push(turn(id).await);
-        }
-        // A scene, an area or a device stands for entities that are not known here.
-        let by_group = |field: &&str| service_data.contains_key(*field);
-        let states = if domain == "scene" || UNKNOWN_TARGET_FIELDS.iter().any(by_group) {
-            vec![Value::Null; entity_ids.len()]
-        } else {
-            read_states(&self.client, &entity_ids).await
-        };
-        let old = old_states(&entity_ids, &states);
         let payload = Value::Object(service_data);
-        let mut new = json!({
-            "domain": domain,
-            "service": service,
-            "entity_id": entity_id,
-            "confirm_sensitive": confirm_sensitive,
-            "service_data": payload,
-        });
-        let mut named = entity_ids.iter().zip(&states);
-        let nameless = entity_ids.is_empty() && domain == "input_text";
-        if nameless || named.any(|(id, now)| may_be_a_code(id, now)) {
-            for field in ["value", "option", "options"] {
-                if let Some(code) = new["service_data"].get_mut(field) {
-                    *code = json!(REDACTED);
-                }
-            }
-        }
 
         audited_write(
             &self.client,
@@ -1156,9 +1178,7 @@ impl ToolHandler for CallServiceTool {
             &target,
             &path,
             &payload,
-            old,
-            new,
-            Ok,
+            None,
         )
         .await
     }
@@ -1218,9 +1238,7 @@ impl ToolHandler for TriggerAutomationTool {
             &entity_id,
             "/api/services/automation/trigger",
             &payload,
-            Value::Null,
-            payload.clone(),
-            Ok,
+            None,
         )
         .await
     }
@@ -1283,9 +1301,7 @@ impl ToolHandler for RunScriptTool {
             &entity_id,
             "/api/services/script/turn_on",
             &payload_val,
-            Value::Null,
-            payload_val.clone(),
-            Ok,
+            None,
         )
         .await
     }
@@ -1293,11 +1309,13 @@ impl ToolHandler for RunScriptTool {
 
 /// Whether a helper is in this state already. Home Assistant shows every state as a text.
 fn has_value(state: &Value, value: &Value) -> bool {
-    let state = state.as_str().unwrap_or("");
     match value {
         Value::Bool(on) => state == if *on { "on" } else { "off" },
-        Value::Number(number) => state.parse().ok() == number.as_f64(),
-        other => other == state,
+        Value::Number(number) => {
+            let state = state.as_str().and_then(|state| state.parse().ok());
+            state.is_some() && state == number.as_f64()
+        }
+        text => state == text,
     }
 }
 
@@ -1390,37 +1408,16 @@ impl ToolHandler for SetInputHelperTool {
             }
         };
 
-        let _turn = turn(&entity_id).await;
-        let entity_ids = [entity_id];
-        let states = read_states(&self.client, &entity_ids).await;
-        let old = old_states(&entity_ids, &states);
-        let mut new = json!({ "entity_id": entity_ids[0], "value": value });
-        if may_be_a_code(&entity_ids[0], &states[0]) {
-            new["value"] = json!(REDACTED);
-        }
-        // A helper takes its value at once, so an empty list means that nothing has changed.
-        let as_asked = has_value(&states[0]["state"], value);
-        let check = |answer: Value| {
-            if as_asked || !answer.as_array().is_some_and(Vec::is_empty) {
-                return Ok(answer);
-            }
-            let message = "nothing was changed: there is no such helper, or it does not allow this value, or it has it already";
-            Err(McpError::Upstream {
-                status: 200,
-                message: message.to_string(),
-            })
-        };
-
+        // An option goes out without the spaces around it.
+        let sent = payload.get("value").or(payload.get("option"));
         audited_write(
             &self.client,
             &self.audit,
             "set_input_helper",
-            &entity_ids[0],
+            &entity_id,
             &path,
             &payload,
-            old,
-            new,
-            check,
+            sent.or(Some(value)),
         )
         .await
     }

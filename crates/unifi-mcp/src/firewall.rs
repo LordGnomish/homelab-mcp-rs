@@ -807,7 +807,7 @@ fn without_effect(write: &Result<Value, McpError>, message: String) -> McpError 
             status: *status,
             message,
         },
-        Err(_) => McpError::NotSent(message),
+        Err(_) => known(message),
     }
 }
 
@@ -875,7 +875,6 @@ pub async fn create(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
     let mut id = None;
     let change = json!({
         "site_id": site,
-        "object": request.name,
         "old": Value::Null,
         "new": wanted,
         "reason": reason,
@@ -885,7 +884,7 @@ pub async fn create(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
         .intent("create_firewall_policy", &request.name, "create", change)
         .await?;
     let res = store_then_enable(&client, &site, &wanted, &mut id).await;
-    ticket.done(&res, json!({ "policy_id": id }));
+    ticket.done(&res, json!({ "policy_id": id })).await;
     res.map(|stored| {
         let notes = notes(&stored, &same_zones);
         with_notes(stored, notes)
@@ -1031,7 +1030,6 @@ pub async fn update(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
     let change = json!({
         "site_id": site,
         "policy_name": before["name"],
-        "object": id,
         "old": old.collect::<Map<String, Value>>(),
         "new": new,
         "reason": reason,
@@ -1041,7 +1039,7 @@ pub async fn update(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
         .intent("update_firewall_policy", &id, "update", change)
         .await?;
     let res = replace(&client, &site, &id, &before, &wanted).await;
-    ticket.done(&res, Value::Null);
+    ticket.done(&res, Value::Null).await;
     res.map(|stored| {
         let notes = notes(&stored, &[]);
         with_notes(stored, notes)
@@ -1086,7 +1084,6 @@ pub async fn delete(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
     only_length(&mut before, "description");
     let change = json!({
         "site_id": site,
-        "object": id,
         "old": before,
         "new": Value::Null,
         "reason": reason,
@@ -1123,13 +1120,21 @@ pub async fn delete(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
             answer_of(&write)
         ))),
     };
-    ticket.done(&res, Value::Null);
+    ticket.done(&res, Value::Null).await;
     res
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The policy is stored, only the request that switches it on did not go out.
+    #[test]
+    fn a_step_that_was_not_sent_does_not_say_that_nothing_was() {
+        let write = Err(McpError::NotSent("example".into()));
+        let error = without_effect(&write, "policy a is stored".into());
+        assert!(error.is_final() && !error.to_string().contains("nothing was sent"));
+    }
 
     #[test]
     fn version_gate_accepts_10_2_and_later() {

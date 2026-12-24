@@ -761,37 +761,27 @@ mod tests {
         assert!(calls.contains(&"POST /api/batterydischargecontrol/true".to_string()));
 
         let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
-        let audit_lines: Vec<&str> = audit_contents.lines().collect();
-        assert_eq!(audit_lines.len(), 30);
-        let mut results = 0;
+        let audit_lines: Vec<&str> = audit_contents.lines().filter(is_result).collect();
+        assert_eq!(audit_lines.len(), 15);
         for line in audit_lines {
             let parsed: Value = serde_json::from_str(line).unwrap();
             assert_eq!(parsed["service"], SERVICE_NAME);
+            assert_eq!(parsed["outcome"], "ok");
             if parsed["tool"] == "set_battery_grid_charge_limit" {
                 assert_eq!(parsed["details"]["old"], 0.15);
             }
-            if parsed["phase"] == "intent" {
-                continue;
-            }
-            assert_eq!(parsed["outcome"], "ok");
-            results += 1;
         }
-        assert_eq!(results, 15);
         let _ = std::fs::remove_file(&audit_path);
     }
 
-    /// The change itself is never sent, so the log is certain about it.
+    /// The `intent` lines belong to one table for all servers.
+    fn is_result(line: &&str) -> bool {
+        !line.contains("\"phase\":\"intent\"")
+    }
+
     #[tokio::test]
-    async fn a_login_that_fails_is_logged_as_an_error() {
-        let app = Router::new().fallback(|| async { StatusCode::INTERNAL_SERVER_ERROR });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let audit_dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-audit");
-        std::fs::create_dir_all(&audit_dir).unwrap();
-        let audit_path = audit_dir.join(format!("evcc-mcp-login-{}.jsonl", std::process::id()));
-        let _ = std::fs::remove_file(&audit_path);
+    async fn a_login_without_an_answer_means_that_nothing_was_sent() {
+        let (base_url, ..) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
         let client = EvccClient::new(EvccConfig {
             base_url,
             api_token: None,
@@ -800,16 +790,10 @@ mod tests {
             timeout_secs: 5,
             read_only: false,
         });
-        let mut reg = ToolRegistry::new();
-        let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
-        register_tools(&mut reg, client.unwrap(), audit);
-        let tool = reg.get("set_battery_priority_soc").unwrap();
-        let error = tool.call(json!({ "soc": 50 })).await.unwrap_err();
-        assert!(error.to_string().contains("nothing was sent"));
-        let lines = std::fs::read_to_string(&audit_path).unwrap();
-        let last: Value = serde_json::from_str(lines.lines().last().unwrap()).unwrap();
-        assert_eq!(last["outcome"], "error");
-        let _ = std::fs::remove_file(&audit_path);
+        let sent = client.unwrap();
+        let sent = sent.request(reqwest::Method::POST, "/api/prioritysoc/50", &[], false);
+        let error = sent.await.unwrap_err();
+        assert!(matches!(error, mcp_core::error::McpError::NotSent(_)));
     }
 
     #[tokio::test]
@@ -1054,21 +1038,15 @@ mod tests {
         assert_eq!(bodies[1].1, json!([]));
 
         let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
-        let audit_lines: Vec<&str> = audit_contents.lines().collect();
-        assert_eq!(audit_lines.len(), 4);
-        let mut results = 0;
+        let audit_lines: Vec<&str> = audit_contents.lines().filter(is_result).collect();
+        assert_eq!(audit_lines.len(), 2);
         for line in audit_lines {
             let parsed: Value = serde_json::from_str(line).unwrap();
             assert_eq!(parsed["service"], SERVICE_NAME);
             assert_eq!(parsed["tool"], "set_vehicle_repeating_plans");
             assert_eq!(parsed["target"], "vehicle:prius_phev");
-            if parsed["phase"] == "intent" {
-                continue;
-            }
             assert_eq!(parsed["outcome"], "ok");
-            results += 1;
         }
-        assert_eq!(results, 2);
         let _ = std::fs::remove_file(&audit_path);
     }
 

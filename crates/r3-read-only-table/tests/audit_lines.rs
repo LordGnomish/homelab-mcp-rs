@@ -72,54 +72,74 @@ const TABLE: &str = r#"[
 ["home-assistant-mcp", "call_service",
     {"domain": "light", "service": "turn_on", "entity_id": "light.kitchen", "service_data": {"brightness_pct": 40}},
     [{"entity_id": "light.kitchen", "state": "on", "attributes": {"brightness": 120}}],
-    {"service": "turn_on", "service_data": {"brightness_pct": 40, "entity_id": "light.kitchen"}}],
+    {"brightness_pct": 40, "entity_id": "light.kitchen"}],
 ["home-assistant-mcp", "call_service",
     {"domain": "light", "service": "turn_off", "service_data": {"entity_id": ["light.missing", "light.kitchen"]}},
     [{"entity_id": "light.kitchen", "state": "on", "attributes": {"brightness": 120}},
-     {"entity_id": "light.missing", "state": "unknown", "attributes": {}}], {"service": "turn_off"}],
+     {"entity_id": "light.missing", "state": null, "attributes": {}}], {"entity_id": ["light.missing", "light.kitchen"]}],
 ["home-assistant-mcp", "call_service",
     {"domain": "light", "service": "turn_off", "entity_id": "light.kitchen", "service_data": {"area_id": "hall"}},
-    [{"entity_id": "light.kitchen", "state": "unknown", "attributes": {}}], {"service_data": {"area_id": "hall", "entity_id": "light.kitchen"}}],
+    [{"entity_id": "light.kitchen", "state": "on", "attributes": {"brightness": 120}}, "unknown"],
+    {"area_id": "hall", "entity_id": "light.kitchen"}],
+["home-assistant-mcp", "call_service", {"domain": "light", "service": "turn_off", "service_data": {"area_id": "hall"}},
+    ["unknown"], {"area_id": "hall"}],
 ["home-assistant-mcp", "call_service",
     {"domain": "scene", "service": "turn_on", "entity_id": "scene.evening", "confirm_sensitive": true},
-    [{"entity_id": "scene.evening", "state": "unknown", "attributes": {}}], {"service": "turn_on"}],
-["home-assistant-mcp", "call_service", {"domain": "light", "service": "turn_off", "service_data": {"area_id": "hall"}},
-    "unknown", {"service_data": {"area_id": "hall"}}],
+    [{"entity_id": "scene.evening", "state": "2026-12-01T10:00:00+00:00", "attributes": {}}], {"entity_id": "scene.evening"}],
+["home-assistant-mcp", "call_service",
+    {"domain": "lock", "service": "unlock", "entity_id": "lock.door", "confirm_sensitive": true, "service_data": {"Code": "example-hidden-2"}},
+    [{"entity_id": "lock.door", "state": "locked", "attributes": {}}], {"Code": "[REDACTED]", "entity_id": "lock.door"}],
 ["home-assistant-mcp", "call_service",
     {"domain": "switch", "service": "turn_off", "entity_id": "switch.gpio_pin_4"},
-    [{"entity_id": "switch.gpio_pin_4", "state": "on", "attributes": {}}], {"service": "turn_off"}],
+    [{"entity_id": "switch.gpio_pin_4", "state": "on", "attributes": {}}], {"entity_id": "switch.gpio_pin_4"}],
+["home-assistant-mcp", "call_service",
+    {"domain": "climate", "service": "set_temperature", "entity_id": "climate.hall", "service_data": {"temperature": 21}},
+    [{"entity_id": "climate.hall", "state": "heat", "attributes": {"fan_mode": "auto", "temperature": 19}}],
+    {"temperature": 21}],
 ["home-assistant-mcp", "call_service",
     {"domain": "media_player", "service": "volume_set", "entity_id": "media_player.kitchen", "service_data": {"volume_level": 0.2}},
     [{"entity_id": "media_player.kitchen", "state": "playing", "attributes": {"source": "HDMI 1", "volume_level": 0.4}}],
-    {"service_data": {"volume_level": 0.2, "entity_id": "media_player.kitchen"}}],
+    {"volume_level": 0.2, "entity_id": "media_player.kitchen"}],
 ["home-assistant-mcp", "set_input_helper", {"entity_id": "input_number.target", "value": 21.5},
     [{"entity_id": "input_number.target", "state": "19.0", "attributes": {}}], "args"],
+["home-assistant-mcp", "set_input_helper", {"entity_id": "input_boolean.guests", "value": true},
+    [{"entity_id": "input_boolean.guests", "state": "off", "attributes": {}}], "args"],
 ["home-assistant-mcp", "set_input_helper", {"entity_id": "input_text.shopping_list", "value": "Bread"},
     [{"entity_id": "input_text.shopping_list", "state": "Milk", "attributes": {"mode": "text"}}], "args"],
-["home-assistant-mcp", "set_input_helper", {"entity_id": "input_text.front_door_code", "value": "example-hidden-2"},
-    [{"entity_id": "input_text.front_door_code", "state": "[REDACTED]", "attributes": {"mode": "text"}}], {"value": "[REDACTED]"}],
-["home-assistant-mcp", "set_input_helper", {"entity_id": "input_text.weather_api_key", "value": "example-hidden-2"},
-    [{"entity_id": "input_text.weather_api_key", "state": "[REDACTED]", "attributes": {"mode": "text"}}], {"value": "[REDACTED]"}],
+["home-assistant-mcp", "set_input_helper", {"entity_id": "input_text.gate_code", "value": "example-hidden-2"},
+    [{"entity_id": "input_text.gate_code", "state": "[REDACTED]", "attributes": {"mode": "text"}}], {"value": "[REDACTED]"}],
+["home-assistant-mcp", "set_input_helper", {"entity_id": "input_text.gate_code", "value": ""},
+    [{"entity_id": "input_text.gate_code", "state": "[REDACTED]", "attributes": {"mode": "text"}}], {"value": ""}],
+["home-assistant-mcp", "set_input_helper", {"entity_id": "input_text.new_pin", "value": "example-hidden-2"},
+    [{"entity_id": "input_text.new_pin", "state": "", "attributes": {"mode": "text"}}], {"value": "[REDACTED]"}],
 ["home-assistant-mcp", "set_input_helper", {"entity_id": "input_text.guest_wifi", "value": "example-hidden-2"},
     [{"entity_id": "input_text.guest_wifi", "state": "[REDACTED]", "attributes": {"mode": "text"}}], {"value": "[REDACTED]"}],
 ["home-assistant-mcp", "call_service",
     {"domain": "input_text", "service": "set_value", "service_data": {"entity_id": ["input_text.guest", "input_text.missing"], "value": "example-hidden-2"}},
     [{"entity_id": "input_text.guest", "state": "[REDACTED]", "attributes": {"mode": "password"}},
-     {"entity_id": "input_text.missing", "state": "unknown", "attributes": {}}], {"service_data": {"value": "[REDACTED]"}}],
-["home-assistant-mcp", "call_service",
-    {"domain": "input_number", "service": "set_value", "service_data": {"entity_id": "input_number.door_pin", "area_id": "hall", "value": "example-hidden-2"}},
-    [{"entity_id": "input_number.door_pin", "state": "unknown", "attributes": {}}], {"service_data": {"value": "[REDACTED]"}}],
+     {"entity_id": "input_text.missing", "state": null, "attributes": {}}], {"value": "[REDACTED]"}],
 ["home-assistant-mcp", "call_service",
     {"domain": "input_text", "service": "set_value", "service_data": {"label_id": "doors", "value": "example-hidden-2"}},
-    "unknown", {"service_data": {"label_id": "doors", "value": "[REDACTED]"}}],
+    ["unknown"], {"label_id": "doors", "value": "[REDACTED]"}],
 ["home-assistant-mcp", "call_service",
-    {"domain": "input_select", "service": "select_option", "entity_id": "input_select.door_code", "service_data": {"option": "example-hidden-2"}},
-    [{"entity_id": "input_select.door_code", "state": "[REDACTED]", "attributes": {}}], {"service_data": {"option": "[REDACTED]"}}],
+    {"domain": "input_number", "service": "set_value", "service_data": {"entity_id": "input_number.target", "floor_id": "ground", "value": "example-hidden-2"}},
+    [{"entity_id": "input_number.target", "state": "19.0", "attributes": {}}, "unknown"], {"floor_id": "ground", "value": "[REDACTED]"}],
+["home-assistant-mcp", "call_service",
+    {"domain": "number", "service": "set_value", "entity_id": "number.door", "service_data": {"value": "example-hidden-2"}},
+    [{"entity_id": "number.door", "state": "[REDACTED]", "attributes": {}}], {"value": "[REDACTED]"}],
+["home-assistant-mcp", "call_service",
+    {"domain": "select", "service": "select_option", "entity_id": "select.door", "service_data": {"option": "example-hidden-2"}},
+    [{"entity_id": "select.door", "state": "[REDACTED]", "attributes": {"options": "[REDACTED]"}}], {"option": "[REDACTED]"}],
 ["home-assistant-mcp", "call_service",
     {"domain": "input_select", "service": "set_options", "entity_id": "input_select.door_code", "service_data": {"options": ["example-hidden-2"]}},
-    [{"entity_id": "input_select.door_code", "state": "[REDACTED]", "attributes": {}}], {"service_data": {"options": "[REDACTED]"}}],
-["home-assistant-mcp", "trigger_automation", {"entity_id": "automation.lights", "skip_condition": false}, null, "args"],
-["home-assistant-mcp", "run_script", {"entity_id": "script.evening", "variables": {"level": 3}}, null, "args"],
+    [{"entity_id": "input_select.door_code", "state": "[REDACTED]", "attributes": {"options": "[REDACTED]"}}], {"options": "[REDACTED]"}],
+["home-assistant-mcp", "call_service",
+    {"domain": "input_select", "service": "set_options", "entity_id": "input_select.house_mode", "service_data": {"options": ["home"]}},
+    [{"entity_id": "input_select.house_mode", "state": "home", "attributes": {"options": ["home", "away"]}}], {"options": ["home"]}],
+["home-assistant-mcp", "trigger_automation", {"entity_id": "automation.lights", "skip_condition": false},
+    [{"entity_id": "automation.lights", "state": "on", "attributes": {}}], "args"],
+["home-assistant-mcp", "run_script", {"entity_id": "script.evening", "variables": {"level": 3, "gate_code": "example-hidden-2"}},
+    [{"entity_id": "script.evening", "state": "off", "attributes": {}}], {"variables": {"level": 3, "gate_code": "[REDACTED]"}}],
 
 ["immich-mcp", "create_album", {"album_name": "Summer"}, null, {"albumName": "Summer"}],
 ["immich-mcp", "add_assets_to_album",
@@ -131,9 +151,11 @@ const TABLE: &str = r#"[
     {"path": "/Projects", "share_type": 3, "permissions": 1, "expire_date": "2030-01-01", "note": "example-hidden"},
     null, {"path": "/Projects", "permissions": "1", "expireDate": "2030-01-01", "note": {"bytes": 14}}],
 ["nextcloud-mcp", "delete_share", {"share_id": 17},
-    {"path": "/Projects", "share_type": 3, "share_with": null, "permissions": 1, "expiration": null}, null],
+    {"path": "/Projects", "share_type": 3, "share_with": "[REDACTED]", "permissions": 1, "expiration": null}, null],
 ["nextcloud-mcp", "delete_share", {"share_id": 18},
-    {"path": "/Projects", "share_type": 0, "share_with": "bob", "permissions": 31, "expiration": null}, null],
+    {"path": "/Projects", "share_type": 1, "share_with": "family", "permissions": 31, "expiration": null}, null],
+["nextcloud-mcp", "delete_share", {"share_id": 19},
+    {"path": "/Projects", "share_type": 3, "share_with": null, "permissions": 1, "expiration": null}, null],
 ["nextcloud-mcp", "move_path", {"source_path": "/a.txt", "destination_path": "/b.txt"},
     {"path": "/a.txt"}, {"path": "/b.txt", "overwrite": false}],
 
@@ -190,21 +212,30 @@ const STORED: &str = r#"{
 "/api/states/light.kitchen": {"state": "on", "attributes":
     {"brightness": 120, "effect_list": ["rainbow"], "entity_picture": "/a?token=example-hidden"}},
 "/api/states/scene.evening": {"state": "2026-12-01T10:00:00+00:00", "attributes": {}},
+"/api/states/automation.lights": {"state": "on", "attributes": {}},
+"/api/states/script.evening": {"state": "off", "attributes": {}},
+"/api/states/lock.door": {"state": "locked", "attributes": {}},
 "/api/states/switch.gpio_pin_4": {"state": "on", "attributes": {}},
+"/api/states/climate.hall": {"state": "heat", "attributes": {"temperature": 19, "fan_mode": "auto", "hvac_modes": ["heat"]}},
 "/api/states/media_player.kitchen": {"state": "playing", "attributes": {"volume_level": 0.4, "source": "HDMI 1",
     "media_content_id": "http://192.0.2.5/example-hidden/a.m3u8", "media_title": "http://192.0.2.5/a?s=example-hidden"}},
+"/api/states/number.door": {"state": "example-hidden", "attributes": {"friendly_name": "Door PIN"}},
+"/api/states/select.door": {"state": "example-hidden", "attributes": {"friendly_name": "Door PIN", "options": ["example-hidden"]}},
+"/api/states/input_boolean.guests": {"state": "off", "attributes": {}},
 "/api/states/input_number.target": {"state": "19.0", "attributes": {}},
-"/api/states/input_number.door_pin": {"state": "example-hidden", "attributes": {}},
 "/api/states/input_select.door_code": {"state": "example-hidden", "attributes": {"options": ["example-hidden"]}},
+"/api/states/input_select.house_mode": {"state": "home", "attributes": {"options": ["home", "away"]}},
 "/api/states/input_text.shopping_list": {"state": "Milk", "attributes": {"mode": "text", "friendly_name": "Shopping"}},
-"/api/states/input_text.front_door_code": {"state": "example-hidden", "attributes": {"mode": "text"}},
-"/api/states/input_text.weather_api_key": {"state": "example-hidden", "attributes": {"mode": "text"}},
+"/api/states/input_text.gate_code": {"state": "example-hidden", "attributes": {"mode": "text"}},
+"/api/states/input_text.new_pin": {"state": "", "attributes": {"mode": "text"}},
 "/api/states/input_text.guest_wifi": {"state": "example-hidden", "attributes": {"mode": "text", "friendly_name": "WiFi password"}},
 "/api/states/input_text.guest": {"state": "example-hidden", "attributes": {"mode": "password"}},
 "/ocs/v2.php/apps/files_sharing/api/v1/shares/17": {"ocs": {"data": [{"path": "/Projects", "share_type": 3,
     "permissions": 1, "expiration": null, "url": "https://cloud.example.com/s/example-hidden", "share_with": "example-hidden"}]}},
-"/ocs/v2.php/apps/files_sharing/api/v1/shares/18": {"ocs": {"data": [{"path": "/Projects", "share_type": 0,
-    "permissions": 31, "expiration": null, "share_with": "bob"}]}},
+"/ocs/v2.php/apps/files_sharing/api/v1/shares/18": {"ocs": {"data": [{"path": "/Projects", "share_type": 1,
+    "permissions": 31, "expiration": null, "share_with": "family"}]}},
+"/ocs/v2.php/apps/files_sharing/api/v1/shares/19": {"ocs": {"data": [{"path": "/Projects", "share_type": 3,
+    "permissions": 1, "expiration": null, "share_with": null}]}},
 "/api/documents/7/": {"title": "Old title", "correspondent": 3, "tags": [1, 2]},
 "/api2/json/nodes/pve01/qemu/100/status/current": {"data": {"status": "running"}},
 "/api2/json/nodes/pve01/lxc/101/status/current": {"data": {"status": "stopped"}},
@@ -257,7 +288,7 @@ impl Row {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mood {
     Normal,
-    /// A write gets HTTP 400.
+    /// A write gets HTTP 400. Home Assistant repeats the request in it.
     Refuses,
     /// A write gets HTTP 200 with a no inside.
     RefusesInside,
@@ -341,6 +372,9 @@ async fn answer(State(up): State<Upstream>, method: Method, uri: Uri, body: Byte
         let lines = lines(&up.audit_file);
         up.writes.lock().unwrap().push(lines);
         match up.mood {
+            Mood::Refuses if path.starts_with("/api/services/") => {
+                return (StatusCode::BAD_REQUEST, body).into_response()
+            }
             Mood::Refuses => return (StatusCode::BAD_REQUEST, "refused").into_response(),
             Mood::RefusesInside if path.starts_with("/api/services/") => {
                 return Json(json!([])).into_response()
@@ -371,10 +405,23 @@ async fn answer(State(up): State<Upstream>, method: Method, uri: Uri, body: Byte
         let stored: Value = serde_json::from_str(STORED).unwrap();
         stored.get(path).cloned()
     } else if path.starts_with("/api/services/") {
-        let changed = json!({ "entity_id": "light.kitchen", "state": "example" });
-        Some(json!([changed, changed]))
+        let light = |state| json!({ "entity_id": "light.kitchen", "state": state, "attributes": { "entity_picture": HIDDEN } });
+        let state = |id, state: &str| json!({ "entity_id": id, "state": state, "attributes": {} });
+        // The sensor shows the code of the request, or else the one of the helper.
+        let (request, code) = (String::from_utf8_lossy(&body), format!("{HIDDEN}-1"));
+        let shown: &str = if request.contains(HIDDEN) {
+            &request
+        } else {
+            &code
+        };
+        let codes = [
+            state("number.code", &code),
+            state("sensor.shows_the_code", shown),
+        ];
+        Some(json!([light("on"), codes[0], codes[1], light("off")]))
     } else {
-        Some(json!({ "data": "example" }))
+        let action = json!({ "id": 7, "status": "running" });
+        Some(json!({ "data": "example", "action": action, "image": { "id": 8 } }))
     };
     match up.mood {
         Mood::Fails if method != Method::GET => {
@@ -501,9 +548,7 @@ async fn call(row: &Row, base: &str, audit_file: &Path) -> Result<String, String
     let reg = registry(&row.server, base, audit_file);
     let request: JsonRpcRequest = serde_json::from_value(request(row)).unwrap();
     let answer = reg.dispatch(&row.server, "0.1.0", request).await.unwrap();
-    let result = answer
-        .result
-        .unwrap_or_else(|| panic!("{:?}", answer.error));
+    let result = answer.result.expect("a result");
     let text = result["content"][0]["text"].as_str().unwrap().to_string();
     match result["isError"] == true {
         true => Err(text),
@@ -524,13 +569,13 @@ async fn run(row: &Row, mood: Mood) -> (Result<String, String>, Upstream, Vec<Va
 
 /// One `intent` line and one `result` line with the same id, about the same thing.
 fn assert_pair(tool: &str, events: &[Value], outcome: &str) {
-    assert_eq!(events.len(), 2, "{tool}: {events:?}");
+    assert_eq!(events.len(), 2, "{tool}");
     for (event, phase, outcome) in [
         (&events[0], "intent", "intent"),
         (&events[1], "result", outcome),
     ] {
-        assert_eq!(event["phase"], phase, "{tool}: {event}");
-        assert_eq!(event["outcome"], outcome, "{tool}: {event}");
+        assert_eq!(event["phase"], phase, "{tool}");
+        assert_eq!(event["outcome"], outcome, "{tool}");
     }
     assert!(events[0]["id"].is_string(), "{tool}");
     for same in ["id", "tool", "target", "action"] {
@@ -566,7 +611,7 @@ async fn every_write_logs_old_and_new_before_the_upstream_gets_it() {
     let mut ids = HashSet::new();
     for row in table() {
         let (tool, (answer, up, events)) = (&row.tool, run(&row, Mood::Normal).await);
-        answer.unwrap_or_else(|error| panic!("{tool}: {error}"));
+        assert!(answer.is_ok(), "{tool}");
         assert!(!up.writes().is_empty(), "{tool}: nothing was sent");
         for lines in &up.writes() {
             assert_eq!(lines[..], events[..1], "{tool}: before the write");
@@ -591,18 +636,23 @@ async fn a_refused_write_is_logged_as_an_error() {
         "set_client_fixed_ip",
         "set_input_helper",
     ];
+    // A service of Home Assistant can have several steps, and one of them was refused.
+    let in_steps = ["call_service", "run_script", "trigger_automation"];
     for row in table() {
+        let tool = row.tool.as_str();
         let mut moods = vec![Mood::Refuses];
-        moods.extend(
-            inside
-                .contains(&row.tool.as_str())
-                .then_some(Mood::RefusesInside),
-        );
+        moods.extend(inside.contains(&tool).then_some(Mood::RefusesInside));
         for mood in moods {
-            let (tool, (answer, _, events)) = (&row.tool, run(&row, mood).await);
-            assert_pair(tool, &events, "error");
-            assert_eq!(events[1]["details"]["error"], answer.unwrap_err(), "{tool}");
+            let (answer, _, events) = run(&row, mood).await;
+            let certain = !in_steps.contains(&tool);
+            assert_pair(tool, &events, if certain { "error" } else { "unknown" });
+            let error = answer.unwrap_err();
+            assert_eq!(events[1]["details"]["error"], error, "{tool}");
             assert_eq!(events[1]["details"]["old"], row.old, "{tool}: old");
+            assert!(!error.contains(HIDDEN), "{tool}: a secret");
+            // The rest of the answer stays.
+            let has_rest = tool != "run_script" || error.contains("script.evening");
+            assert!(has_rest, "{tool}: the entity");
         }
     }
 }
@@ -614,7 +664,7 @@ async fn nothing_is_sent_if_the_intent_line_cannot_be_stored() {
     for row in table() {
         let (up, base) = Upstream::start(Mood::Normal, &folder.join("none")).await;
         let error = call(&row, &base, &folder).await.unwrap_err();
-        assert!(error.contains("nothing was sent"), "{}: {error}", row.tool);
+        assert!(error.contains("nothing was sent"), "{}", row.tool);
         assert!(up.writes().is_empty(), "{}: it was sent", row.tool);
     }
     let _ = std::fs::remove_dir(&folder);
@@ -644,17 +694,31 @@ async fn a_change_that_was_made_is_never_logged_as_an_error() {
     }
 }
 
-/// Some upstreams say in their answer which part of the change was one.
+/// What an upstream says in its answer, and what the old and the new value do not say.
 #[tokio::test]
 async fn the_result_line_has_what_the_answer_says() {
+    let changed = json!([
+        { "entity_id": "light.kitchen", "state": "off", "attributes": {} },
+        { "entity_id": "number.code", "state": "[REDACTED]", "attributes": {} },
+        { "entity_id": "sensor.shows_the_code", "state": "[REDACTED]", "attributes": {} }
+    ]);
+    let rewrite = json!({ "domain": "nas.example.com", "answer": "192.0.2.5" });
     for (tool, field, said) in [
-        ("add_assets_to_album", "already_there", "example"),
-        ("call_service", "changed_during_call", "light.kitchen"),
+        ("add_assets_to_album", "already_there", json!(["example"])),
+        ("call_service", "changed_during_call", changed),
+        ("power_action_server", "action_id", json!(7)),
+        ("power_action_server", "action_status", json!("running")),
+        ("create_server_snapshot", "image_id", json!(8)),
+        ("proxmox_vm_power", "upid", json!("example")),
+        ("proxmox_delete_snapshot", "upid", json!("example")),
+        ("create_folder", "status", json!(200)),
+        ("move_path", "status", json!(200)),
+        ("delete_rewrite", "args", rewrite),
+        ("update_firewall_policy", "policy_name", json!("Printer")),
     ] {
         let row = table().into_iter().find(|row| row.tool == tool).unwrap();
         let (_, _, events) = run(&row, Mood::Normal).await;
-        assert!(events[0]["details"].get(field).is_none(), "{tool}");
-        assert_eq!(events[1]["details"][field], json!([said]), "{tool}");
+        assert_eq!(events[1]["details"][field], said, "{tool}");
     }
 }
 
@@ -663,7 +727,7 @@ async fn the_result_line_has_what_the_answer_says() {
 async fn a_write_shows_no_secret_of_the_upstream() {
     for row in table() {
         let (answer, _, events) = run(&row, Mood::Marked).await;
-        let answer = answer.unwrap_or_else(|error| panic!("{}: {error}", row.tool));
+        assert!(answer.is_ok(), "{}", row.tool);
         for shown in [json!(answer), json!(events)] {
             let shown = shown.to_string();
             assert!(!shown.contains(R5_SECRET_MARKER), "{}: a secret", row.tool);
@@ -686,10 +750,12 @@ async fn an_old_value_that_cannot_be_read_is_unknown() {
         let mut expected = row.old;
         if tool == "assign_document_tags" {
             expected = json!({ "tags": "unknown" });
-        } else if row.server == "home-assistant-mcp" && expected.is_array() {
-            for entity in expected.as_array_mut().unwrap() {
-                entity["state"] = json!("unknown");
-                entity["attributes"] = json!({});
+        } else if row.server == "home-assistant-mcp" {
+            for entity in expected.as_array_mut().unwrap().iter_mut() {
+                if entity != "unknown" {
+                    entity["state"] = json!("unknown");
+                    entity["attributes"] = json!({});
+                }
             }
         } else if !up.reads().is_empty() {
             expected = json!("unknown");
@@ -699,19 +765,32 @@ async fn an_old_value_that_cannot_be_read_is_unknown() {
     }
 }
 
-/// Two calls change the same object at the same moment. What the second one reads as the old
-/// value is what the first one has left.
+/// A stop must not wait for the movement that it stops, so two calls go out side by side. Only what
+/// replaces a whole list waits, and then the second call reads what the first one has written.
 #[tokio::test]
-async fn calls_that_change_the_same_object_take_turns() {
+async fn only_a_write_that_replaces_a_list_waits_for_the_one_before() {
+    let lists = [
+        "update_switch_port",
+        "add_custom_rule",
+        "assign_document_tags",
+    ];
     for row in table().iter().filter(|row| !row.runs_to_the_end()) {
-        let file = new_audit_file();
-        let (up, base) = Upstream::start(Mood::Slow(20), &file).await;
-        let (one, two) = tokio::join!(call(row, &base, &file), call(row, &base, &file));
-        assert!(one.is_ok() && two.is_ok(), "{}", row.tool);
-        let reads = up.reads();
-        let (first, second) = reads.split_at(reads.len() / 2);
-        assert!(first.iter().all(|lines| *lines == 0), "{}", row.tool);
-        assert!(second.iter().all(|lines| *lines == 2), "{}", row.tool);
+        let (tool, file) = (&row.tool, new_audit_file());
+        let waits = lists.contains(&tool.as_str());
+        let slow = Mood::Slow(if waits { 50 } else { 60_000 });
+        let (up, base) = Upstream::start(slow, &file).await;
+        tokio::select! {
+            _ = async { tokio::join!(call(row, &base, &file), call(row, &base, &file)) } => {}
+            () = wait_for(tool, || up.writes().len() == 2) => {}
+        }
+        let before = &up.writes()[1];
+        let results = before.iter().filter(|line| line["phase"] == "result");
+        assert_eq!(results.count(), usize::from(waits), "{tool}");
+        let read_again = up.reads().last() == Some(&2);
+        assert_eq!(
+            read_again, waits,
+            "{tool}: the read before the second write"
+        );
         let _ = std::fs::remove_file(&file);
     }
 }
@@ -740,17 +819,22 @@ impl HealthProbe for NoProbe {
     }
 }
 
-/// The client leaves while the upstream still works on the write.
+/// The client leaves while the upstream still works on the write. In the first row the time limit
+/// of the server is over.
 #[tokio::test]
 async fn a_cut_connection_leaves_the_intent_line_and_an_unknown_result() {
-    for row in table() {
+    for (number, row) in table().into_iter().enumerate() {
         let (tool, file) = (&row.tool, new_audit_file());
         let goes_on = row.runs_to_the_end();
         let slow = Mood::Slow(if goes_on { 300 } else { 60_000 });
         let (up, base) = Upstream::start(slow, &file).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let config = ServerConfig::with_defaults(&row.server, "0.1.0", address, "example-token");
+        let mut config =
+            ServerConfig::with_defaults(&row.server, "0.1.0", address, "example-token");
+        if number == 0 {
+            config.request_timeout = Duration::from_secs(2);
+        }
         let reg = registry(&row.server, &base, &file);
         let app = build_router(config, reg, Arc::new(NoProbe));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -764,7 +848,7 @@ async fn a_cut_connection_leaves_the_intent_line_and_an_unknown_result() {
         let mut client = TcpStream::connect(address).await.unwrap();
         client.write_all((head + &body).as_bytes()).await.unwrap();
         wait_for(tool, || !up.writes().is_empty()).await;
-        drop(client);
+        let _stays = (number == 0).then_some(client);
 
         wait_for(tool, || lines(&file).len() == 2).await;
         assert_pair(tool, &lines(&file), if goes_on { "ok" } else { "unknown" });

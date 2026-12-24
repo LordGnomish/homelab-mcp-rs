@@ -6,6 +6,7 @@ pub mod validate;
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use axum::body::Body;
@@ -97,7 +98,8 @@ mod tests {
                             { "entity_id": "text.quoted", "state": "a\"b\\c", "attributes": { "mode": "password" } },
                             { "entity_id": "text.door", "state": "8152", "attributes": { "mode": "password" } },
                             { "entity_id": "text.empty", "state": "unknown", "attributes": { "mode": "password" } },
-                            { "entity_id": "sensor.cloud", "state": "ok", "attributes": { "token_type": "home", "api_key": "summer" } }
+                            { "entity_id": "input_number.alarm_pin", "state": "4711.0", "attributes": {} },
+                            { "entity_id": "sensor.cloud", "state": "ok", "attributes": { "token_type": "home", "status_code": "unknown", "api_key": "summer" } }
                         ])),
                     )
                 }),
@@ -536,8 +538,8 @@ mod tests {
                 "rendered:at home, 18152.7 kWh, 81520 h, midsummer, summers, unknown",
             ),
             (
-                "PIN8152, 8152 h, a summer",
-                "rendered:PIN[REDACTED], [REDACTED] h, a [REDACTED]",
+                "PIN8152, 8152 h, a summer, 4711",
+                "rendered:PIN[REDACTED], [REDACTED] h, a [REDACTED], [REDACTED]",
             ),
             // The signs of a secret as a list, `to_json`, `tojson`, `urlencode` and `escape` write them.
             (
@@ -700,13 +702,8 @@ mod tests {
             .iter()
             .filter(|line| serde_json::from_str::<Value>(line).unwrap()["outcome"] == "ok")
             .count();
-        let intents = audit_lines
-            .iter()
-            .filter(|line| serde_json::from_str::<Value>(line).unwrap()["phase"] == "intent")
-            .count();
         assert_eq!(refused, 1);
         assert_eq!(ok, 6);
-        assert_eq!(intents, 6);
         for line in audit_lines {
             let parsed: Value = serde_json::from_str(line).unwrap();
             assert_eq!(parsed["service"], SERVICE_NAME);
@@ -714,15 +711,20 @@ mod tests {
         let _ = std::fs::remove_file(&audit_path);
     }
 
-    /// Home Assistant answers 200 with an empty list if there is no such helper, if the text is too
-    /// long, and also if nothing had to change.
+    /// Home Assistant answers 200 with an empty list if nothing had to change, if a device reports
+    /// later, and also if it has left out what is not there, not available, or not allowed.
     #[tokio::test]
-    async fn a_helper_that_did_not_change_is_ok_only_if_it_has_the_value() {
+    async fn an_empty_answer_is_an_error_only_if_nothing_can_have_changed() {
+        static SET_BY_ANOTHER_CALL: AtomicBool = AtomicBool::new(false);
         let states = get(|Path(entity_id): Path<String>| async move {
             let state = match entity_id.as_str() {
-                "input_text.note" => "Welcome",
+                "input_text.late" if !SET_BY_ANOTHER_CALL.swap(true, Ordering::Relaxed) => "",
+                "input_text.late" | "input_text.note" => "Welcome",
                 "input_number.target" => "21.5",
-                "input_boolean.guests" => "on",
+                "input_select.mode" => "home",
+                "input_boolean.guests" | "light.hall" => "on",
+                "lock.cellar" => "unavailable",
+                "light.slow" => return Err(StatusCode::BAD_GATEWAY),
                 _ => return Err(StatusCode::NOT_FOUND),
             };
             Ok(Json(
@@ -737,19 +739,32 @@ mod tests {
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let audit = AuditLogger::new(SERVICE_NAME);
-        let (reg, _) = build_test_registry(base_url, MOCK_HA_TOKEN, audit);
-        for (entity_id, value, as_asked) in [
-            ("input_text.note", json!("Welcome"), true),
-            ("input_text.note", json!("x".repeat(120)), false),
-            ("input_text.missing", json!("Welcome"), false),
-            ("input_number.target", json!(21.5), true),
-            ("input_number.target", json!(22), false),
-            ("input_boolean.guests", json!(true), true),
-            ("input_boolean.guests", json!(false), false),
-        ] {
-            let args = json!({ "entity_id": entity_id, "value": value });
-            let answer = reg.get("set_input_helper").unwrap().call(args).await;
-            assert_eq!(answer.is_ok(), as_asked, "{entity_id} {value}");
+        let scripts = vec!["script.gone".to_string()];
+        let (reg, _) =
+            build_test_registry_with_lists(base_url, MOCK_HA_TOKEN, audit, vec![], scripts);
+        let table = r#"[
+            [true, "set_input_helper", {"entity_id": "input_text.note", "value": "Welcome"}],
+            [true, "set_input_helper", {"entity_id": "input_text.late", "value": "Welcome"}],
+            [false, "set_input_helper", {"entity_id": "input_text.note", "value": "too long"}],
+            [false, "set_input_helper", {"entity_id": "input_text.gone", "value": ""}],
+            [true, "set_input_helper", {"entity_id": "input_number.target", "value": 21.5}],
+            [false, "set_input_helper", {"entity_id": "input_number.target", "value": 22}],
+            [true, "set_input_helper", {"entity_id": "input_select.mode", "value": " home "}],
+            [true, "set_input_helper", {"entity_id": "input_boolean.guests", "value": true}],
+            [false, "set_input_helper", {"entity_id": "input_boolean.guests", "value": false}],
+            [true, "call_service", {"domain": "light", "service": "toggle", "entity_id": "light.hall"}],
+            [true, "call_service", {"domain": "light", "service": "toggle", "entity_id": "light.slow"}],
+            [false, "call_service", {"domain": "light", "service": "toggle", "entity_id": "light.gone"}],
+            [true, "call_service", {"domain": "light", "service": "toggle", "service_data": {"entity_id": ["light.gone", "light.hall"]}}],
+            [true, "call_service", {"domain": "light", "service": "toggle", "entity_id": "light.gone", "service_data": {"area_id": "hall"}}],
+            [true, "call_service", {"domain": "light", "service": "toggle", "service_data": {"area_id": "hall"}}],
+            [false, "call_service", {"domain": "lock", "service": "lock", "entity_id": "lock.cellar", "confirm_sensitive": true}],
+            [false, "run_script", {"entity_id": "script.gone"}]
+        ]"#;
+        let table: Vec<(bool, String, Value)> = serde_json::from_str(table).unwrap();
+        for (is_ok, tool, args) in table {
+            let answer = reg.get(&tool).unwrap().call(args.clone()).await;
+            assert_eq!(answer.is_ok(), is_ok, "{tool} {args}");
         }
     }
 
@@ -1256,6 +1271,10 @@ mod tests {
         let named = json!({
             "entity_id": "text.guest_wifi_password", "state": MARKER, "attributes": { "mode": "text" }
         });
+        let choice = json!({
+            "entity_id": "input_select.door", "state": MARKER,
+            "attributes": { "friendly_name": "Door PIN", "options": [MARKER], "initial": MARKER }
+        });
         match path.trim_start_matches("/api/") {
             "config" => json!({
                 "location_name": "Example Home", "version": "2026.12.0", "unit_system": { "length": "km" }
@@ -1291,7 +1310,7 @@ mod tests {
                  2026-12-21 10:00:02 ERROR (MainThread) [homeassistant.components.shell_command] \
                  Error running command: `curl -o a\n  -u me:{MARKER}\n`, return code: 7"
             )),
-            _ => json!([camera, player, password, named]),
+            _ => json!([camera, player, password, named, choice]),
         }
     }
 
@@ -1313,10 +1332,12 @@ mod tests {
                     { "entity_id": "automation.a", "context_entity_id": "text.door", "context_state": "typed" },
                     entry("text.door"), entry("text.label"), entry("input_text.door_pin"),
                     entry("text.gone"), entry("sensor.door"),
-                    { "entity_id": "text.door", "message": "was renamed" }
+                    { "entity_id": "text.door", "message": "was renamed" },
+                    entry("number.door")
                 ]),
                 "states/text.door" => mode("password"),
                 "states/text.label" | "states/input_text.door_pin" => mode("text"),
+                "states/number.door" => json!({ "attributes": { "friendly_name": "Door PIN" } }),
                 _ => json!({ "message": "Entity not found." }),
             }
         }
@@ -1333,6 +1354,7 @@ mod tests {
             (3, "input_text.door_pin", "[REDACTED]"),
             (4, "text.gone", "[REDACTED]"),
             (5, "sensor.door", "typed"),
+            (7, "number.door", "[REDACTED]"),
         ] {
             assert_eq!(logbook[i]["state"], shown, "logbook: {id}");
             let args = json!({ "entity_id": id });

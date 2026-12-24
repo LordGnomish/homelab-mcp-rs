@@ -521,7 +521,7 @@ impl ToolHandler for CreateAlbumTool {
         }
 
         let payload = Value::Object(body);
-        let change = json!({ "object": name, "old": Value::Null, "new": payload });
+        let change = json!({ "old": Value::Null, "new": payload });
         let ticket = self
             .0
             .audit()
@@ -531,7 +531,7 @@ impl ToolHandler for CreateAlbumTool {
             .0
             .request(Method::POST, "/api/albums", &[], Some(&payload))
             .await;
-        ticket.done(&res, Value::Null);
+        ticket.done(&res, Value::Null).await;
         res
     }
 }
@@ -563,7 +563,7 @@ impl ToolHandler for AddAssetsToAlbumTool {
         let payload = json!({ "ids": asset_ids });
         let path = format!("/api/albums/{album_id}/assets");
         // Only the answer says which of them were in the album before.
-        let change = json!({ "object": album_id, "old": "unknown", "new": payload });
+        let change = json!({ "old": "unknown", "new": payload });
         let ticket = self
             .0
             .audit()
@@ -575,7 +575,7 @@ impl ToolHandler for AddAssetsToAlbumTool {
             .await;
         let there = answer.as_ref().ok().and_then(already_there);
         let res = answer.and_then(all_added);
-        ticket.done(&res, there.unwrap_or_default());
+        ticket.done(&res, there.unwrap_or_default()).await;
         res
     }
 }

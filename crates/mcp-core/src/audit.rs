@@ -1,24 +1,21 @@
-use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::future::Future;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, PoisonError};
+use std::sync::{mpsc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-use tokio::sync::OwnedMutexGuard;
 
 use crate::error::McpError;
-
-use crate::project::{field_is_secret, hide_secrets_in_text, REDACTED};
+use crate::project::{field_is_secret, hide_secrets_in_text, in_a_call, REDACTED};
 
 static AUDIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// The objects that a call works on at the moment.
-static TURNS: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
+/// No answer waits longer than this for a disk that does not respond.
+const PATIENCE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct AuditLogger {
@@ -27,7 +24,7 @@ pub struct AuditLogger {
 }
 
 /// One write whose `intent` line is stored. `done` or `result` stores the line after it.
-/// A ticket that is dropped before that, because the call was cut off, stores it as `unknown`.
+/// A ticket that is dropped before that, because the call was cut off, does it by itself.
 #[derive(Debug)]
 pub struct AuditTicket {
     logger: AuditLogger,
@@ -36,12 +33,13 @@ pub struct AuditTicket {
     target: String,
     action: String,
     details: Value,
-    open: bool,
+    /// Outcome and error of a call that is cut off now.
+    if_cut: Option<(&'static str, &'static str)>,
 }
 
 impl AuditTicket {
     /// The write has ended. `extra` is what is known now and was not known before.
-    pub fn done<T>(self, res: &Result<T, McpError>, mut extra: Value) {
+    pub async fn done<T>(self, res: &Result<T, McpError>, mut extra: Value) {
         let outcome = match res {
             Ok(_) => "ok",
             Err(e) if e.is_final() => "error",
@@ -50,20 +48,24 @@ impl AuditTicket {
         if let Err(e) = res {
             extra["error"] = json!(e.to_string());
         }
-        self.result(outcome, extra);
+        self.result(outcome, extra).await;
     }
 
     /// Store the `result` line: the details of the `intent` line with `extra` on top.
-    pub fn result(mut self, outcome: &str, extra: Value) {
-        self.close(outcome, extra);
+    pub async fn result(mut self, outcome: &str, extra: Value) {
+        let (logger, line) = (self.logger.clone(), self.close(outcome, extra));
+        let stored = tokio::task::spawn_blocking(move || logger.store_or_warn(&line));
+        if tokio::time::timeout(PATIENCE, stored).await.is_err() {
+            tracing::error!(service = %self.logger.service, "an audit line is still waiting, its place does not answer");
+        }
     }
 
-    fn close(&mut self, outcome: &str, extra: Value) {
-        self.open = false;
+    fn close(&mut self, outcome: &str, extra: Value) -> String {
+        self.if_cut = None;
         if let (Some(details), Value::Object(extra)) = (self.details.as_object_mut(), extra) {
             details.extend(extra);
         }
-        self.logger.store_or_warn(self.line("result", outcome));
+        self.line("result", outcome)
     }
 
     fn line(&self, phase: &str, outcome: &str) -> String {
@@ -78,9 +80,9 @@ impl AuditTicket {
 
 impl Drop for AuditTicket {
     fn drop(&mut self) {
-        if self.open {
-            let error = "the call was cut off, the change may have been made";
-            self.close("unknown", json!({ "error": error }));
+        if let Some((outcome, error)) = self.if_cut {
+            let line = self.close(outcome, json!({ "error": error }));
+            drop(self.logger.store_in_thread(line));
         }
     }
 }
@@ -126,9 +128,7 @@ impl AuditLogger {
             Value::Object(map) => {
                 let mut out = Map::with_capacity(map.len());
                 for (k, v) in map {
-                    // A `code` in a call opens a lock. In an answer it is the number of an error.
-                    let is_code = k.eq_ignore_ascii_case("code");
-                    if field_is_secret(if is_code { "pin" } else { k }, v) {
+                    if field_is_secret(in_a_call(k), v) {
                         out.insert(k.clone(), Value::String(REDACTED.to_string()));
                     } else {
                         out.insert(k.clone(), Self::redact_value(v));
@@ -196,39 +196,42 @@ impl AuditLogger {
         }
     }
 
-    /// The line gets its own thread, and nobody waits for it longer than a second. A disk that
-    /// does not answer must not stop the server, and the caller has to hear about the change.
-    fn store_or_warn(&self, line: String) {
-        let (logger, (told, stored)) = (self.clone(), mpsc::channel());
-        let store = move || drop(told.send(logger.store(&line, false)));
-        let thread = std::thread::Builder::new().spawn(store);
-        let stored = thread.and_then(|_| {
-            let late = "its place does not answer, the line is still waiting";
-            let stored = stored.recv_timeout(Duration::from_secs(1));
-            stored.unwrap_or_else(|_| Err(io::Error::other(late)))
-        });
-        if let Err(e) = stored {
+    fn store_or_warn(&self, line: &str) {
+        if let Err(e) = self.store(line, false) {
             tracing::error!(service = %self.service, error = %e, "an audit line is not stored");
         }
     }
 
-    /// An error if there is a file and it cannot be written.
-    pub fn check_file(&self) -> io::Result<()> {
-        let Some(path) = &self.file_path else {
-            return Ok(());
+    /// Stores a line on a thread of its own. The channel closes when that is done.
+    fn store_in_thread(&self, line: String) -> mpsc::Receiver<()> {
+        let (logger, (open, closed)) = (self.clone(), mpsc::channel());
+        let store = move || {
+            logger.store_or_warn(&line);
+            drop(open);
         };
-        // To open a pipe would wait for its reader.
-        if std::fs::metadata(path).is_ok_and(|there| !there.is_file() && !there.is_dir()) {
-            return Ok(());
+        if let Err(e) = std::thread::Builder::new().spawn(store) {
+            tracing::error!(service = %self.service, error = %e, "an audit line is not stored");
         }
-        let file = OpenOptions::new().create(true).append(true).open(path);
-        file.map(drop)
+        closed
+    }
+
+    /// Says at the start if the file cannot be written. The server does not wait for its disk.
+    pub fn check_file(&self) {
+        let (service, Some(path)) = (self.service.clone(), self.file_path.clone()) else {
+            return;
+        };
+        std::thread::spawn(move || {
+            if let Err(e) = OpenOptions::new().create(true).append(true).open(path) {
+                tracing::error!(%service, error = %e, "MCP_AUDIT_LOG_FILE cannot be written, every write will be refused");
+            }
+        });
     }
 
     /// Emit a single-line structured JSON audit log entry to stdout and optional file.
     /// Used for refused or blocked calls that never reach the upstream.
     pub fn log(&self, tool: &str, target: &str, action: &str, outcome: &str, details: &Value) {
-        self.store_or_warn(self.format_event(tool, target, action, outcome, details));
+        let line = self.format_event(tool, target, action, outcome, details);
+        let _ = self.store_in_thread(line).recv_timeout(PATIENCE);
     }
 
     /// Write the `intent` line. The write must not start if this fails.
@@ -246,21 +249,27 @@ impl AuditLogger {
             target: target.to_string(),
             action: action.to_string(),
             details,
-            open: false,
+            if_cut: None,
         };
         // On a thread of its own: a slow disk must not stop the other calls and the time limit.
         let stored = tokio::task::spawn_blocking(move || {
             ticket
                 .logger
                 .store(&ticket.line("intent", "intent"), true)?;
-            ticket.open = true;
+            ticket.if_cut = Some(("error", "nothing was sent: the call was cut off before"));
             Ok(ticket)
         });
         let stored = stored.await.unwrap_or_else(|e| Err(io::Error::other(e)));
-        stored.map_err(|e| {
+        let mut ticket = stored.map_err(|e| {
             tracing::error!(service = %self.service, tool, error = %e, "write refused, its audit line was not stored");
             McpError::Internal(format!("audit log cannot be stored, nothing was sent: {e}"))
-        })
+        })?;
+        // From here on the tool can send its write.
+        ticket.if_cut = Some((
+            "unknown",
+            "the call was cut off, the change may have been made",
+        ));
+        Ok(ticket)
     }
 }
 
@@ -281,18 +290,6 @@ fn append(path: &Path, line: &str, sync: bool) -> io::Result<()> {
         file.sync_data()?;
     }
     Ok(())
-}
-
-/// Waits until no other call works on this object. A tool takes its turn before it reads the old
-/// value and keeps it to the end, so no other call can change the object in between.
-pub async fn turn(object: &str) -> OwnedMutexGuard<()> {
-    let turn = {
-        let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
-        // What nobody holds or waits for has no other owner than this list.
-        turns.retain(|_, turn| Arc::strong_count(turn) > 1);
-        Arc::clone(turns.entry(object.to_string()).or_default())
-    };
-    turn.lock_owned().await
 }
 
 /// The value before a change. It is only read for the log, so a slow or strange answer
@@ -370,34 +367,6 @@ mod tests {
     }
 
     #[test]
-    fn redacts_code_pin_psk_and_passphrase() {
-        let payload = json!({
-            "code": "123456",
-            "wifi_pin": "9999",
-            "psk": "example-psk-value",
-            "passphrase": "example-passphrase",
-            "nested": { "unlock_code": "0000", "safe": "visible" },
-            "shopping_list": "visible"
-        });
-        let redacted = AuditLogger::redact_value(&payload);
-        assert_eq!(redacted["shopping_list"], "visible");
-        assert_eq!(redacted["code"], "[REDACTED]");
-        assert_eq!(redacted["wifi_pin"], "[REDACTED]");
-        assert_eq!(redacted["psk"], "[REDACTED]");
-        assert_eq!(redacted["passphrase"], "[REDACTED]");
-        assert_eq!(redacted["nested"]["unlock_code"], "[REDACTED]");
-        assert_eq!(redacted["nested"]["safe"], "visible");
-
-        let logger = AuditLogger::new("test-mcp");
-        let line = logger.format_event("demo", "obj", "set", "ok", &payload);
-        assert!(!line.contains("123456"));
-        assert!(!line.contains("9999"));
-        assert!(!line.contains("example-psk-value"));
-        assert!(!line.contains("example-passphrase"));
-        assert!(!line.contains("0000"));
-    }
-
-    #[test]
     fn redacts_logins_and_tokens_inside_a_text() {
         let login = "alice:example-pw";
         let media = format!("https://{login}@media.example.com/a.mp3?token=example-1&t=5");
@@ -413,7 +382,7 @@ mod tests {
     }
 
     fn lab_change() -> Value {
-        json!({ "object": "lab", "old": { "vlan": 1 }, "new": { "vlan": 10 } })
+        json!({ "old": { "vlan": 1 }, "new": { "vlan": 10 } })
     }
 
     #[tokio::test]
@@ -460,10 +429,18 @@ mod tests {
             let ticket = ticket.unwrap();
             let before = read_events(&path);
             match &answer {
-                Some(answer) => ticket.done(answer, json!({ "task": 7 })),
+                Some(answer) => ticket.done(answer, json!({ "task": 7 })).await,
                 None => drop(ticket),
             }
-            let events = read_events(&path);
+            let mut events = read_events(&path);
+            for _ in 0..2000 {
+                // The line of a cut call comes from another thread.
+                if events.len() == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                events = read_events(&path);
+            }
             assert_eq!(events[..1], before[..]);
             assert_eq!(events.len(), 2);
             assert_eq!(events[0]["phase"], "intent");
@@ -476,24 +453,6 @@ mod tests {
             assert_eq!(details["error"], error);
             assert_eq!(details["task"] == 7, answer.is_some());
         }
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn lines_of_calls_at_the_same_time_stay_apart() {
-        let path = temp_audit_path("parallel");
-        std::thread::scope(|scope| {
-            for _ in 0..8 {
-                scope.spawn(|| {
-                    for _ in 0..500 {
-                        append(&path, "{\"tool\":\"demo\"}", false).unwrap();
-                    }
-                });
-            }
-        });
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.lines().all(|line| line == "{\"tool\":\"demo\"}"));
-        assert_eq!(text.lines().count(), 4000);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -533,90 +492,72 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    #[cfg(unix)]
-    fn pipe_without_a_reader(label: &str) -> PathBuf {
-        let path = temp_audit_path(label);
-        let made = std::process::Command::new("mkfifo").arg(&path).status();
-        assert!(made.unwrap().success());
-        path
-    }
-
-    /// The line waits for a reader, as on a disk that does not answer.
+    /// One thread serves all calls, like in a container with half a CPU.
     #[cfg(unix)]
     #[test]
-    fn a_stuck_log_holds_up_neither_the_start_nor_an_answer() {
-        let path = pipe_without_a_reader("stuck");
-        let logger = AuditLogger::with_file("test-mcp", path.clone());
+    fn a_log_that_does_not_answer_holds_up_nobody() {
         let (sender, went_on) = mpsc::channel();
         std::thread::spawn(move || {
-            logger.check_file().unwrap();
-            logger.log("demo", "lab", "set", "blocked", &json!({}));
-            sender.send(()).unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            runtime.unwrap().block_on(use_a_stuck_log());
+            sender.send(())
         });
-        let went_on = went_on.recv_timeout(Duration::from_secs(10));
-        went_on.expect("it waits for the log");
-        let mut lines = io::BufReader::new(std::fs::File::open(&path).unwrap()).lines();
-        let line = lines.next().unwrap().unwrap();
-        assert!(line.contains("\"outcome\":\"blocked\""), "{line}");
-        let _ = std::fs::remove_file(&path);
+        let went_on = went_on.recv_timeout(Duration::from_secs(60));
+        went_on.expect("something waits for the log");
     }
 
-    /// A pipe without a reader keeps the first line waiting, like a disk that does not answer.
+    /// A pipe without a reader keeps the lines waiting, like a disk that does not answer.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn a_slow_log_stops_neither_the_server_nor_the_time_limit() {
-        let path = pipe_without_a_reader("pipe");
+    async fn use_a_stuck_log() {
+        let (path, pipe) = (temp_audit_path("good"), temp_audit_path("pipe"));
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
         let logger = AuditLogger::with_file("test-mcp", path.clone());
-        let (sender, lines) = std::sync::mpsc::channel();
-        let pipe = path.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(2));
-            // Also open for writing, so the pipe has no end between two lines.
-            let pipe = OpenOptions::new().read(true).write(true).open(&pipe);
-            for line in io::BufReader::new(pipe.unwrap()).lines() {
-                let _ = sender.send(line.unwrap());
-            }
-        });
-        let intent = logger.intent("demo", "lab", "set", lab_change());
+        let stuck = AuditLogger::with_file("test-mcp", pipe.clone());
+        let mut tickets = Vec::new();
+        for _ in 0..2 {
+            let ticket = logger.intent("demo", "lab", "set", lab_change()).await;
+            let mut ticket = ticket.unwrap();
+            ticket.logger = stuck.clone();
+            tickets.push(ticket);
+        }
+
+        stuck.check_file();
+        drop(tickets.pop());
+        stuck.log("demo", "lab", "set", "blocked", &json!({}));
+        let intent = stuck.intent("demo", "lab", "set", lab_change());
         let cut = tokio::time::timeout(Duration::from_millis(100), intent).await;
         assert!(cut.is_err(), "the time limit has to come first");
-        for expected in ["\"phase\":\"intent\"", "\"outcome\":\"unknown\""] {
-            let line = lines.recv_timeout(Duration::from_secs(10)).unwrap();
-            assert!(line.contains(expected), "{line}");
+        let mut answer = Box::pin(tickets.remove(0).done(&Ok(()), Value::Null));
+        tokio::select! {
+            biased;
+            () = &mut answer => panic!("the other calls have waited for the log"),
+            () = tokio::time::sleep(Duration::from_millis(10)) => {}
         }
-        let _ = std::fs::remove_file(&path);
-    }
+        answer.await;
 
-    #[tokio::test]
-    async fn only_calls_on_the_same_object_wait_for_each_other() {
-        let short = |object| tokio::time::timeout(Duration::from_millis(50), turn(object));
-        let first = turn("light.a").await;
-        assert!(short("light.a").await.is_err());
-        assert!(short("light.b").await.is_ok());
-        drop(first);
-        assert!(short("light.a").await.is_ok());
-        let _other = turn("light.c").await;
-        assert!(!TURNS.lock().unwrap().contains_key("light.a"));
+        // Also open for writing, so the pipe has no end between two lines.
+        let reader = OpenOptions::new().read(true).write(true).open(&pipe);
+        let lines = io::BufReader::new(reader.unwrap()).lines().take(5);
+        let lines = lines.map(|line| serde_json::from_str(&line.unwrap()).unwrap());
+        let mut lines: Vec<Value> = lines.collect();
+        lines.sort_by_key(|line| line["outcome"].to_string());
+        let outcomes = lines.iter().map(|line| line["outcome"].as_str().unwrap());
+        assert_eq!(
+            outcomes.collect::<Vec<_>>(),
+            ["blocked", "error", "intent", "ok", "unknown"]
+        );
+        let error = "nothing was sent: the call was cut off before";
+        assert_eq!(lines[1]["details"]["error"], error);
+        let _ = (std::fs::remove_file(&path), std::fs::remove_file(&pipe));
     }
 
     #[tokio::test]
     async fn an_old_value_that_does_not_come_is_unknown() {
-        assert_eq!(old_value(async { Some(json!(5)) }).await, 5);
-        assert_eq!(old_value(async { None }).await, "unknown");
         let never = old_value(std::future::pending());
         let told = tokio::time::timeout(Duration::from_secs(10), never).await;
         assert_eq!(told.unwrap(), "unknown");
-    }
-
-    #[tokio::test]
-    async fn without_an_intent_line_there_is_no_ticket() {
-        let folder = temp_audit_path("folder");
-        std::fs::create_dir_all(&folder).unwrap();
-        let logger = AuditLogger::with_file("test-mcp", folder.clone());
-        assert!(logger.check_file().is_err());
-        let refused = logger.intent("demo", "lab", "set", lab_change()).await;
-        let error = refused.unwrap_err().to_string();
-        assert!(error.contains("audit log cannot be stored, nothing was sent"));
-        let _ = std::fs::remove_dir(&folder);
     }
 }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mcp_core::audit::{old_value, turn, AuditLogger, AuditTicket};
+use mcp_core::audit::{old_value, AuditLogger, AuditTicket};
 use mcp_core::error::McpError;
 use mcp_core::server::HealthProbe;
 use rustls::ClientConfig;
@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::config::{build_tls_client_config, ProtonConfig};
 use crate::imap::{
     DraftResult, FlagsResult, FullMessage, ImapSession, ListedMessages, MailboxInfo,
-    MoveManyResult, MoveResult, SearchCriteria,
+    MoveManyResult, SearchCriteria,
 };
 use crate::validate::build_rfc5322_draft;
 
@@ -120,7 +120,6 @@ impl ProtonClient {
 
         let rfc5322 = build_rfc5322_draft(from, to, cc, subject, body, in_reply_to)?;
         let change = json!({
-            "object": drafts_mailbox,
             "old": Value::Null,
             "new": {
                 "mailbox": drafts_mailbox,
@@ -144,68 +143,24 @@ impl ProtonClient {
 
         let mut session = match self.connect().await {
             Ok(s) => s,
-            Err(e) => return not_sent(ticket, e),
+            Err(e) => return not_sent(ticket, e).await,
         };
         let res = session.append_draft(drafts_mailbox, &rfc5322).await;
         match &res {
-            Ok(r) => ticket.result(
-                "success",
-                json!({ "uid": r.uid, "uid_validity": r.uid_validity }),
-            ),
-            Err(_) => ticket.done(&res, Value::Null),
-        }
-        session.logout().await;
-        res
-    }
-
-    pub async fn move_message(
-        &self,
-        source_mailbox: &str,
-        uid: u32,
-        uid_validity: u32,
-        destination_mailbox: &str,
-    ) -> Result<MoveResult, McpError> {
-        if self.config.read_only {
-            return Err(McpError::Forbidden(
-                "Write tools are disabled while the server is read-only".to_string(),
-            ));
-        }
-
-        let target = format!("{source_mailbox}:{uid}");
-        let change = json!({
-            "object": target,
-            "old": { "mailbox": source_mailbox, "uid": uid, "uid_validity": uid_validity },
-            // The message gets a new UID there.
-            "new": { "mailbox": destination_mailbox },
-        });
-        let ticket = self
-            .audit
-            .intent("proton_move_message", &target, "uid_move", change)
-            .await?;
-
-        let mut session = match self.connect().await {
-            Ok(s) => s,
-            Err(e) => return not_sent(ticket, e),
-        };
-        let res = session
-            .move_message(source_mailbox, uid, uid_validity, destination_mailbox)
-            .await;
-        match &res {
-            Ok(r) if r.moved => ticket.result("success", Value::Null),
             Ok(r) => {
-                let still = "the message is still in the source mailbox";
-                let error = r.error.as_deref().unwrap_or(still);
-                ticket.result(not_moved(&r.error), json!({ "error": error }));
+                let stored = json!({ "uid": r.uid, "uid_validity": r.uid_validity });
+                ticket.result("success", stored).await;
             }
-            // Only before the move command.
-            Err(e) => ticket.result("error", json!({ "error": e.to_string() })),
+            Err(_) => ticket.done(&res, Value::Null).await,
         }
         session.logout().await;
         res
     }
 
+    /// Moves one message or many. `tool` is the name for the log.
     pub async fn move_messages(
         &self,
+        tool: &str,
         source_mailbox: &str,
         uids: &[u32],
         uid_validity: u32,
@@ -217,41 +172,42 @@ impl ProtonClient {
             ));
         }
 
-        let target = format!("{source_mailbox}:{}uids", uids.len());
+        let target = match uids {
+            [uid] => format!("{source_mailbox}:{uid}"),
+            _ => format!("{source_mailbox}:{}uids", uids.len()),
+        };
         let change = json!({
-            "object": target,
             "old": { "mailbox": source_mailbox, "uids": uids, "uid_validity": uid_validity },
             // The messages get new UIDs there.
             "new": { "mailbox": destination_mailbox },
         });
-        let ticket = self
-            .audit
-            .intent("proton_move_messages", &target, "uid_move_batch", change)
-            .await?;
+        let ticket = self.audit.intent(tool, &target, "uid_move", change).await?;
 
         let mut session = match self.connect().await {
             Ok(s) => s,
-            Err(e) => return not_sent(ticket, e),
+            Err(e) => return not_sent(ticket, e).await,
         };
         let res = session
             .move_messages(source_mailbox, uids, uid_validity, destination_mailbox)
             .await;
+        // An error comes only from the steps before the first move command.
+        let res = res.map_err(McpError::before_write);
         match &res {
-            Ok(r) => ticket.result(
-                if r.moved {
-                    "success"
-                } else {
-                    not_moved(&r.error)
-                },
-                json!({
+            Ok(r) => {
+                let outcome = match r.unknown_uids.is_empty() {
+                    true if r.moved => "success",
+                    true => "error",
+                    false => "unknown",
+                };
+                let extra = json!({
                     "moved_uids": r.moved_uids,
                     "unmoved_uids": r.unmoved_uids,
                     "unknown_uids": r.unknown_uids,
                     "error": r.error,
-                }),
-            ),
-            // Only before the first move command.
-            Err(e) => ticket.result("error", json!({ "error": e.to_string() })),
+                });
+                ticket.result(outcome, extra).await;
+            }
+            Err(_) => ticket.done(&res, Value::Null).await,
         }
         session.logout().await;
         res
@@ -272,7 +228,6 @@ impl ProtonClient {
         }
 
         let target = format!("{mailbox}:{uid}");
-        let _turn = turn(&target).await;
         let mut session = self.connect().await;
         let old = old_value(async {
             let session = session.as_mut().ok()?;
@@ -282,10 +237,11 @@ impl ProtonClient {
         })
         .await;
         let change = json!({
-            "object": target,
+            "mailbox": mailbox,
+            "uid": uid,
+            "uid_validity": uid_validity,
             "old": old,
             "new": { "seen": seen, "flagged": flagged },
-            "uid_validity": uid_validity,
         });
         let ticket = self
             .audit
@@ -294,33 +250,28 @@ impl ProtonClient {
 
         let mut session = match session {
             Ok(s) => s,
-            Err(e) => return not_sent(ticket, e),
+            Err(e) => return not_sent(ticket, e).await,
         };
         let res = session
             .set_flags(mailbox, uid, uid_validity, seen, flagged)
             .await;
         match &res {
-            Ok(r) => ticket.result(
-                "success",
-                json!({ "new": { "seen": r.seen, "flagged": r.flagged } }),
-            ),
-            Err(_) => ticket.done(&res, Value::Null),
+            Ok(r) => {
+                let new = json!({ "new": { "seen": r.seen, "flagged": r.flagged } });
+                ticket.result("success", new).await;
+            }
+            Err(_) => ticket.done(&res, Value::Null).await,
         }
         session.logout().await;
         res
     }
 }
 
-/// A move with an error is one that nobody can be certain about. Without it Bridge shows what
-/// is still in the source mailbox.
-fn not_moved(error: &Option<String>) -> &'static str {
-    error.as_ref().map_or("error", |_| "unknown")
-}
-
 /// There is no session, so nothing has changed.
-fn not_sent<T>(ticket: AuditTicket, e: McpError) -> Result<T, McpError> {
-    ticket.result("error", json!({ "error": e.to_string() }));
-    Err(e)
+async fn not_sent<T>(ticket: AuditTicket, e: McpError) -> Result<T, McpError> {
+    let res = Err(e.before_write());
+    ticket.done(&res, Value::Null).await;
+    res
 }
 
 #[async_trait]

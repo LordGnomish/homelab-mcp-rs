@@ -432,9 +432,7 @@ where
 
     registry.set_read_only(read_only);
 
-    if let Err(err) = AuditLogger::new(service_name).check_file() {
-        tracing::error!(service = service_name, error = %err, "MCP_AUDIT_LOG_FILE cannot be written, every write will be refused");
-    }
+    AuditLogger::new(service_name).check_file();
 
     let bind = config.bind_addr;
     if let Err(err) = serve(config, registry, health_probe).await {

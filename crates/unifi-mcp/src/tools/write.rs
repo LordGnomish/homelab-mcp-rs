@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
-use mcp_core::audit::turn;
 use mcp_core::error::McpError;
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
 use mcp_core::validate::{validate_id, validate_ipv4, validate_mac, validate_no_control_chars};
@@ -18,6 +17,9 @@ use crate::firewall;
 
 /// Each firewall write reads, compares and replaces a whole policy, so they run one after the other.
 static FIREWALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A change of one port replaces the settings of all ports of the switch.
+static SWITCH_PORTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Before the server cuts a request off with an empty answer, after 30 seconds by default.
 const ANSWER_WITHIN: Duration = Duration::from_secs(27);
@@ -192,8 +194,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let sref = site_ref_param(&c, &args)?;
                 let s = encode(&sref);
 
-                // The call below replaces the settings of all ports of the switch.
-                let _turn = turn("switch ports").await;
+                let _turn = SWITCH_PORTS.lock().await;
                 let devices_res = c
                     .local_request(Method::GET, &format!("/proxy/network/api/s/{s}/stat/device"), None, None)
                     .await?;
@@ -284,7 +285,6 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     entry["poe_mode"] = json!(poe);
                 }
                 let change = json!({
-                    "object": target_label,
                     "old": old_entry,
                     "new": entry,
                     "confirm_uplink": confirm_uplink,
@@ -305,7 +305,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         Some(&json!({ "port_overrides": overrides })),
                     )
                     .await;
-                ticket.done(&res, Value::Null);
+                ticket.done(&res, Value::Null).await;
                 res
             })
         },
@@ -352,7 +352,6 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let sref = site_ref_param(&c, &args)?;
                 let s = encode(&sref);
 
-                let _turn = turn(&mac).await;
                 let users_res = c
                     .local_request(Method::GET, &format!("/proxy/network/api/s/{s}/rest/user"), None, None)
                     .await?;
@@ -395,7 +394,6 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let put_path = format!("/proxy/network/api/s/{s}/rest/user/{}", encode(user_id));
                 let body = Value::Object(payload);
                 let change = json!({
-                    "object": mac,
                     "old": {
                         "use_fixedip": user.get("use_fixedip"),
                         "fixed_ip": user.get("fixed_ip"),
@@ -410,7 +408,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let action = if clear { "clear_fixed_ip" } else { "set_fixed_ip" };
                 let ticket = c.audit().intent("set_client_fixed_ip", &mac, action, change).await?;
                 let res = c.local_request(Method::PUT, &put_path, None, Some(&body)).await;
-                ticket.done(&res, Value::Null);
+                ticket.done(&res, Value::Null).await;
                 res
             })
         },

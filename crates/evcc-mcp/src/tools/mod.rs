@@ -1,7 +1,7 @@
 mod read;
 mod write;
 
-use mcp_core::audit::{old_value, turn, AuditLogger};
+use mcp_core::audit::{old_value, AuditLogger};
 use mcp_core::error::McpError;
 use mcp_core::protocol::ToolRegistry;
 use reqwest::Method;
@@ -84,7 +84,6 @@ pub(super) async fn audited_control_with_body(
         return Err(err);
     }
 
-    let _turn = turn(old_at).await;
     let old = old_value(async {
         let state = client.request(Method::GET, "/api/state", &[], false).await;
         setting(&state.ok()??, old_at)
@@ -94,12 +93,12 @@ pub(super) async fn audited_control_with_body(
         Method::DELETE => &Value::Null,
         _ => &args_summary,
     };
-    let change = json!({ "object": target, "old": old, "new": new });
+    let change = json!({ "old": old, "new": new });
     let ticket = audit.intent(tool, target, &action, change).await?;
     let res = client
         .request_with_json(method, path, &[], body, false)
         .await;
-    ticket.done(&res, Value::Null);
+    ticket.done(&res, Value::Null).await;
     Ok(json!({
         "status": "ok",
         "tool": tool,

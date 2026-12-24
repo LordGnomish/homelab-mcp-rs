@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mcp_core::args::{opt_i64, opt_str, req_str};
-use mcp_core::audit::{old_value, turn};
+use mcp_core::audit::old_value;
 use mcp_core::error::McpError;
 use mcp_core::project::{project, project_results_page};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
@@ -468,7 +468,6 @@ impl ToolHandler for UpdateDocumentMetadataTool {
 
         let path = format!("/api/documents/{doc_id}/");
         let target = doc_id.to_string();
-        let _turn = turn(&path).await;
         let old = old_value(async {
             let now = self.0.request(Method::GET, &path, &[], None).await.ok()?;
             let field = |key: &String| Some((key.clone(), now.get(key)?.clone()));
@@ -480,7 +479,7 @@ impl ToolHandler for UpdateDocumentMetadataTool {
         })
         .await;
         let payload = Value::Object(patch);
-        let change = json!({ "object": doc_id, "old": old, "new": payload });
+        let change = json!({ "old": old, "new": payload });
         let ticket = self
             .0
             .audit()
@@ -495,12 +494,15 @@ impl ToolHandler for UpdateDocumentMetadataTool {
             .0
             .request(Method::PATCH, &path, &[], Some(&payload))
             .await;
-        ticket.done(&res, Value::Null);
+        ticket.done(&res, Value::Null).await;
         res
     }
 }
 
 // 10. assign_document_tags (write, idempotent)
+/// A new tag goes out with all others, so a call must not read the tags while another writes them.
+static TAGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct AssignDocumentTagsTool(Arc<PaperlessClient>);
 
 #[async_trait]
@@ -534,7 +536,7 @@ impl ToolHandler for AssignDocumentTagsTool {
         }
 
         let path = format!("/api/documents/{doc_id}/");
-        let _turn = turn(&path).await;
+        let _turn = TAGS.lock().await;
         let old_tags: Value;
         let final_tags: Vec<i64> = if mode == "set" {
             old_tags = old_value(async {
@@ -566,7 +568,6 @@ impl ToolHandler for AssignDocumentTagsTool {
         let payload = json!({ "tags": final_tags });
         let target = doc_id.to_string();
         let change = json!({
-            "object": doc_id,
             "old": { "tags": old_tags },
             "new": payload,
             "mode": mode,
@@ -585,7 +586,7 @@ impl ToolHandler for AssignDocumentTagsTool {
             .0
             .request(Method::PATCH, &path, &[], Some(&payload))
             .await;
-        ticket.done(&res, Value::Null);
+        ticket.done(&res, Value::Null).await;
         res
     }
 }
@@ -634,7 +635,7 @@ impl ToolHandler for CreateTagTool {
         }
 
         let payload = Value::Object(body);
-        let change = json!({ "object": name, "old": Value::Null, "new": payload });
+        let change = json!({ "old": Value::Null, "new": payload });
         let ticket = self
             .0
             .audit()
@@ -644,7 +645,7 @@ impl ToolHandler for CreateTagTool {
             .0
             .request(Method::POST, "/api/tags/", &[], Some(&payload))
             .await;
-        ticket.done(&res, Value::Null);
+        ticket.done(&res, Value::Null).await;
         res
     }
 }

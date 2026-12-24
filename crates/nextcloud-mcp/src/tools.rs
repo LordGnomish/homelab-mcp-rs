@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
-use mcp_core::audit::{old_value, only_length, turn};
+use mcp_core::audit::{old_value, only_length};
 use mcp_core::error::McpError;
-use mcp_core::project::{project, project_named_list};
+use mcp_core::project::{project, project_named_list, REDACTED};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::{validate_no_control_chars, validate_positive_i64};
 use reqwest::Method;
@@ -465,14 +465,16 @@ impl ToolHandler for CreateFolderTool {
 
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let path = normalize_webdav_path(req_str(&args, "path")?)?;
-        let change = json!({ "object": path, "old": Value::Null, "new": { "path": path } });
+        let change = json!({ "old": Value::Null, "new": { "path": path } });
         let ticket = self
             .0
             .audit()
             .intent("create_folder", &path, "webdav_mkcol", change)
             .await?;
         let res = self.0.mkcol(&path).await;
-        ticket.done(&res, json!({ "status": res.as_ref().ok() }));
+        ticket
+            .done(&res, json!({ "status": res.as_ref().ok() }))
+            .await;
         res.map(|status| json!({ "created": true, "path": path, "status": status }))
     }
 }
@@ -572,7 +574,7 @@ impl ToolHandler for CreateShareTool {
         let mut new = Value::Object(fields.collect());
         // Text for whoever opens the link.
         only_length(&mut new, "note");
-        let change = json!({ "object": path, "old": Value::Null, "new": new });
+        let change = json!({ "old": Value::Null, "new": new });
         let ticket = self
             .0
             .audit()
@@ -587,7 +589,7 @@ impl ToolHandler for CreateShareTool {
                 Some(&form),
             )
             .await;
-        ticket.done(&res, Value::Null);
+        ticket.done(&res, Value::Null).await;
         res
     }
 }
@@ -618,7 +620,6 @@ impl ToolHandler for DeleteShareTool {
         let share_id = validate_positive_i64(share_id, "share_id")?;
         let path = format!("/ocs/v2.php/apps/files_sharing/api/v1/shares/{share_id}");
         let target = share_id.to_string();
-        let _turn = turn(&path).await;
         let old = old_value(async {
             let answer = self
                 .0
@@ -628,24 +629,28 @@ impl ToolHandler for DeleteShareTool {
             let share = answer.pointer("/ocs/data/0")?;
             // The link and its password stay out of the log. `share_with` is a name only for a
             // user, a group, an e-mail address, another cloud or a team.
-            let person = matches!(share["share_type"].as_i64(), Some(0 | 1 | 4 | 6 | 7));
+            let mut share_with = share["share_with"].clone();
+            let is_name = matches!(share["share_type"].as_i64(), Some(0 | 1 | 4 | 6 | 7));
+            if !is_name && !share_with.is_null() {
+                share_with = json!(REDACTED);
+            }
             Some(json!({
                 "path": share.get("path")?,
                 "share_type": share.get("share_type"),
-                "share_with": person.then(|| &share["share_with"]),
+                "share_with": share_with,
                 "permissions": share.get("permissions"),
                 "expiration": share.get("expiration"),
             }))
         })
         .await;
-        let change = json!({ "object": share_id, "old": old, "new": Value::Null });
+        let change = json!({ "old": old, "new": Value::Null });
         let ticket = self
             .0
             .audit()
             .intent("delete_share", &target, "ocs_delete_share", change)
             .await?;
         let res = self.0.ocs_request(Method::DELETE, &path, &[], None).await;
-        ticket.done(&res, Value::Null);
+        ticket.done(&res, Value::Null).await;
         res
     }
 }
@@ -678,7 +683,6 @@ impl ToolHandler for MovePathTool {
         let dst = normalize_webdav_path(req_str(&args, "destination_path")?)?;
         let overwrite = opt_bool_or(&args, "overwrite", false)?;
         let change = json!({
-            "object": src,
             "old": { "path": src },
             "new": { "path": dst, "overwrite": overwrite },
         });
@@ -688,7 +692,9 @@ impl ToolHandler for MovePathTool {
             .intent("move_path", &src, "webdav_move", change)
             .await?;
         let res = self.0.move_path(&src, &dst, overwrite).await;
-        ticket.done(&res, json!({ "status": res.as_ref().ok() }));
+        ticket
+            .done(&res, json!({ "status": res.as_ref().ok() }))
+            .await;
         res.map(|status| {
             json!({
                 "moved": true,

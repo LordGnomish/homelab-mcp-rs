@@ -138,7 +138,7 @@ pub struct MoveResult {
     pub uid_validity: u32,
     /// True only if the message is no longer in the source mailbox.
     pub moved: bool,
-    /// What the server answered if it refused the move.
+    /// What the server answered if the move failed, or why the message is still there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -149,7 +149,7 @@ pub struct MoveManyResult {
     pub destination_mailbox: String,
     pub uid_validity: u32,
     pub requested_uids: Vec<u32>,
-    /// No longer in the source mailbox.
+    /// No longer in the source mailbox, because of this call.
     pub moved_uids: Vec<u32>,
     /// Still in the source mailbox, or never sent because an earlier part failed.
     pub unmoved_uids: Vec<u32>,
@@ -892,27 +892,6 @@ impl ImapSession {
         })
     }
 
-    /// Moves one message with the same check afterwards as the batch move.
-    pub async fn move_message(
-        &mut self,
-        source_mailbox: &str,
-        uid: u32,
-        uid_validity: u32,
-        destination_mailbox: &str,
-    ) -> Result<MoveResult, McpError> {
-        let result = self
-            .move_messages(source_mailbox, &[uid], uid_validity, destination_mailbox)
-            .await?;
-        Ok(MoveResult {
-            source_mailbox: result.source_mailbox,
-            destination_mailbox: result.destination_mailbox,
-            uid,
-            uid_validity,
-            moved: result.moved,
-            error: result.error,
-        })
-    }
-
     pub async fn move_messages(
         &mut self,
         source_mailbox: &str,
@@ -985,6 +964,13 @@ impl ImapSession {
                 }
             }
         }
+        if error.is_none() && !unmoved_uids.is_empty() {
+            error = Some(format!(
+                "Bridge said OK, but {} is still in '{source_mailbox}'. \
+                 A target under Labels/ only adds the label",
+                format_uid_set(&unmoved_uids)
+            ));
+        }
 
         Ok(MoveManyResult {
             source_mailbox: source_mailbox.to_string(),
@@ -1008,15 +994,21 @@ impl ImapSession {
         destination_mailbox: &str,
     ) -> Result<Vec<u32>, McpError> {
         let uid_set = format_uid_set(chunk);
-        if let Ok(dest_quoted) = Self::encode_mailbox_arg(destination_mailbox) {
+        let answer = if let Ok(dest_quoted) = Self::encode_mailbox_arg(destination_mailbox) {
             self.command(&format!("UID MOVE {uid_set} {dest_quoted}"))
-                .await?;
+                .await?
         } else {
             self.command_with_literals(
                 &[format!("UID MOVE {uid_set} "), String::new()],
                 &[destination_mailbox.as_bytes()],
             )
-            .await?;
+            .await?
+        };
+        let (copied, all) = (copied_count(&answer), chunk.len());
+        if copied < all {
+            return Err(upstream_err(format!(
+                "only {copied} of {all} messages were still there"
+            )));
         }
         let after = self.command(&format!("UID FETCH {uid_set} (UID)")).await?;
         Ok(fetched_uids(&after, chunk))
@@ -1228,6 +1220,21 @@ fn fetched_uids(resp: &CommandResponse, requested: &[u32]) -> Vec<u32> {
     uids.sort_unstable();
     uids.dedup();
     uids
+}
+
+/// How many messages a `UID MOVE` has put into the target, from `* OK [COPYUID 1 101:103 7:9]`.
+/// Bridge answers OK also if somebody else has moved them before, and then they are missing there.
+fn copied_count(resp: &CommandResponse) -> usize {
+    let lines = resp.untagged.iter().flat_map(|item| &item.lines);
+    let codes = lines.filter_map(|line| Some(line.split_once("[COPYUID ")?.1));
+    let targets = codes.filter_map(|code| code.split([' ', ']']).nth(2));
+    let ranges = targets.flat_map(|set| set.split(','));
+    let count = |range: &str| {
+        let (first, last) = range.split_once(':').unwrap_or((range, range));
+        let ends = first.parse::<usize>().ok().zip(last.parse::<usize>().ok());
+        ends.map_or(0, |(first, last)| last.abs_diff(first) + 1)
+    };
+    ranges.map(count).sum()
 }
 
 /// Reads the response code of `* OK [UIDVALIDITY n]` or `<tag> OK [UIDVALIDITY n]`.

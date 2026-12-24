@@ -71,7 +71,14 @@ mod tests {
         path
     }
 
+    /// Without the `intent` lines, one table looks at them for all tools.
     fn read_audit_events(path: &PathBuf) -> Vec<Value> {
+        let mut events = audit_lines(path);
+        events.retain(|event| event["phase"] != "intent");
+        events
+    }
+
+    fn audit_lines(path: &PathBuf) -> Vec<Value> {
         let content = std::fs::read_to_string(path).unwrap_or_default();
         content
             .lines()
@@ -99,8 +106,8 @@ mod tests {
         /// The audit file. Its lines at the moment of each write go into `lines_at_write`.
         audit_file: Option<PathBuf>,
         lines_at_write: Vec<Vec<Value>>,
-        /// A command with this text in it gets a NO.
-        refused: Option<&'static str>,
+        /// A command with this text in it does nothing. It gets a NO, or the connection ends.
+        refused: Option<(&'static str, bool)>,
         /// LOGOUT gets no answer.
         silent_logout: bool,
     }
@@ -116,6 +123,8 @@ mod tests {
         /// Bridge does this for a target under `Labels/`: it adds the label and
         /// answers OK, and the message stays in the source.
         OnlyLabelled,
+        /// Somebody else moves this message shortly before. Bridge answers OK all the same.
+        TakenBefore(u32),
     }
 
     fn parse_imap_id_set(spec: &str) -> Vec<u32> {
@@ -378,15 +387,19 @@ mod tests {
                         let writes = ["APPEND ", "UID MOVE ", "UID STORE "];
                         if writes.iter().any(|w| upper.starts_with(w)) {
                             let mut st = state.lock().await;
-                            let lines = st.audit_file.as_ref().map(read_audit_events);
+                            let lines = st.audit_file.as_ref().map(audit_lines);
                             st.lines_at_write.extend(lines);
                         }
 
                         let refused = state.lock().await.refused;
-                        if refused.is_some_and(|text| upper.contains(text)) {
+                        if let Some((_, no)) = refused.filter(|(text, _)| upper.contains(text)) {
                             let line = format!("{tag} NO refused\r\n");
-                            let _ = reader.get_mut().write_all(line.as_bytes()).await;
-                        } else if upper.starts_with("LOGIN ") {
+                            if !no || reader.get_mut().write_all(line.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        if upper.starts_with("LOGIN ") {
                             let _ = reader
                                 .get_mut()
                                 .write_all(format!("{tag} OK LOGIN completed\r\n").as_bytes())
@@ -581,7 +594,7 @@ mod tests {
                             let dest = rest.split('"').nth(1).unwrap_or("Archive").to_string();
                             let src = selected.clone().unwrap_or_else(|| "INBOX".to_string());
                             let mut st = state.lock().await;
-                            let mut moved_any = false;
+                            let mut copied = Vec::new();
                             let partial = st.partial_move;
                             let answer = st.move_answer;
                             let moves = st.commands.iter();
@@ -592,11 +605,13 @@ mod tests {
                                 continue;
                             }
                             if let Some(src_msgs) = st.mailboxes.get_mut(&src) {
+                                src_msgs.retain(|m| answer != MoveAnswer::TakenBefore(m.uid));
                                 let mut kept = Vec::new();
                                 let mut moved = Vec::new();
                                 let mut skipped_partial = false;
                                 for m in src_msgs.drain(..) {
                                     if wanted.contains(&m.uid) {
+                                        copied.push(m.uid);
                                         if answer == MoveAnswer::OnlyLabelled {
                                             kept.push(m);
                                         } else if partial && !skipped_partial {
@@ -610,23 +625,17 @@ mod tests {
                                     }
                                 }
                                 *src_msgs = kept;
-                                moved_any = !moved.is_empty();
                                 st.mailboxes.entry(dest).or_default().extend(moved);
                             }
                             if answer == MoveAnswer::ConnectionLost {
                                 return;
                             }
-                            if answer == MoveAnswer::OnlyLabelled || moved_any {
-                                let _ = reader
-                                    .get_mut()
-                                    .write_all(format!("{tag} OK MOVE completed\r\n").as_bytes())
-                                    .await;
-                            } else {
-                                let _ = reader
-                                    .get_mut()
-                                    .write_all(format!("{tag} NO Message not found\r\n").as_bytes())
-                                    .await;
+                            let mut out = format!("{tag} OK MOVE completed\r\n");
+                            if !copied.is_empty() {
+                                let set = format_uid_set(&copied);
+                                out = format!("* OK [COPYUID 1 {set} {set}]\r\n{out}");
                             }
+                            let _ = reader.get_mut().write_all(out.as_bytes()).await;
                         } else if upper.starts_with("UID STORE ") {
                             let uid: u32 = rest
                                 .split_whitespace()
@@ -1092,22 +1101,21 @@ mod tests {
 
         // Verify structured JSON audit log captured write operations + failed moves
         let events = read_audit_events(&audit_path);
-        let done: Vec<_> = events.iter().filter(|e| e["phase"] != "intent").collect();
-        assert_eq!(done.len(), 5);
-        assert_eq!(done[0]["tool"], "proton_create_draft");
-        assert_eq!(done[0]["outcome"], "success");
-        assert_eq!(done[1]["tool"], "proton_set_flags");
-        assert_eq!(done[1]["outcome"], "success");
-        assert_eq!(done[2]["tool"], "proton_move_message");
-        assert_eq!(done[2]["outcome"], "success");
-        assert_eq!(done[3]["tool"], "proton_move_messages");
-        assert_eq!(done[3]["outcome"], "success");
-        assert_eq!(done[3]["details"]["moved_uids"], json!([102]));
-        assert_eq!(done[3]["details"]["old"]["mailbox"], "INBOX");
-        assert_eq!(done[3]["details"]["new"]["mailbox"], "Trash");
-        assert_eq!(done[4]["tool"], "proton_move_message");
-        assert_eq!(done[4]["outcome"], "error");
-        assert_eq!(events.iter().filter(|e| e["phase"] == "intent").count(), 5);
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0]["tool"], "proton_create_draft");
+        assert_eq!(events[0]["outcome"], "success");
+        assert_eq!(events[1]["tool"], "proton_set_flags");
+        assert_eq!(events[1]["outcome"], "success");
+        assert_eq!(events[2]["tool"], "proton_move_message");
+        assert_eq!(events[2]["outcome"], "success");
+        assert_eq!(events[3]["tool"], "proton_move_messages");
+        assert_eq!(events[3]["outcome"], "success");
+        assert_eq!(events[3]["details"]["moved_uids"], json!([102]));
+        assert_eq!(events[3]["details"]["old"]["mailbox"], "INBOX");
+        assert_eq!(events[3]["details"]["new"]["mailbox"], "Trash");
+        assert_eq!(events[4]["tool"], "proton_move_message");
+        assert_eq!(events[4]["target"], "INBOX:102");
+        assert_eq!(events[4]["outcome"], "error");
 
         let _ = std::fs::remove_file(&audit_path);
     }
@@ -1296,23 +1304,17 @@ mod tests {
         assert_eq!(batch_res["unmoved_uids"], json!([101]));
 
         let events = read_audit_events(&audit_path);
-        let done: Vec<_> = events.iter().filter(|e| e["phase"] != "intent").collect();
-        assert_eq!(done.len(), 1);
-        assert_eq!(done[0]["tool"], "proton_move_messages");
-        assert_eq!(done[0]["outcome"], "error");
-        assert_eq!(done[0]["details"]["moved_uids"], json!([102]));
-        assert_eq!(done[0]["details"]["unmoved_uids"], json!([101]));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["tool"], "proton_move_messages");
+        assert_eq!(events[0]["outcome"], "error");
+        assert_eq!(events[0]["details"]["moved_uids"], json!([102]));
+        assert_eq!(events[0]["details"]["unmoved_uids"], json!([101]));
         let _ = std::fs::remove_file(&audit_path);
     }
 
     /// Moves `uids` to Trash with a Bridge that behaves as `state` says.
-    /// Returns the answer and the details of the audit line, which has this outcome.
-    async fn move_with(
-        state: MockBridgeState,
-        uids: &[u32],
-        name: &str,
-        outcome: &str,
-    ) -> (Value, Value) {
+    /// Returns the answer and the details of the audit line.
+    async fn move_with(state: MockBridgeState, uids: &[u32], name: &str) -> (Value, Value) {
         let bridge = spawn_mock_starttls_bridge(Arc::new(Mutex::new(state))).await;
         let audit_path = test_audit_path(name);
         let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
@@ -1324,10 +1326,11 @@ mod tests {
         let result = reg.get("proton_move_messages").unwrap().call(args).await;
         let events = read_audit_events(&audit_path);
         let _ = std::fs::remove_file(&audit_path);
-        let done: Vec<_> = events.iter().filter(|e| e["phase"] != "intent").collect();
-        assert_eq!(done.len(), 1);
-        assert_eq!(done[0]["outcome"], outcome);
-        (result.unwrap(), done[0]["details"].clone())
+        assert_eq!(events.len(), 1);
+        let is_certain = events[0]["details"]["unknown_uids"] == json!([]);
+        let outcome = if is_certain { "error" } else { "unknown" };
+        assert_eq!(events[0]["outcome"], outcome);
+        (result.unwrap(), events[0]["details"].clone())
     }
 
     #[tokio::test]
@@ -1335,7 +1338,7 @@ mod tests {
         for answer in [MoveAnswer::NoFrom(1), MoveAnswer::ConnectionLost] {
             let mut state = MockBridgeState::sample();
             state.move_answer = answer;
-            let (result, audit) = move_with(state, &[101, 102], "failed-move", "unknown").await;
+            let (result, audit) = move_with(state, &[101, 102], "failed-move").await;
             assert_eq!(result["moved"], false);
             assert!(result["error"].as_str().unwrap().contains("not certain"));
             for told in [result, audit] {
@@ -1351,7 +1354,7 @@ mod tests {
         let mut state = MockBridgeState::with_inbox_count(400);
         state.move_answer = MoveAnswer::NoFrom(2);
         let uids: Vec<u32> = (1..=400).collect();
-        let (result, audit) = move_with(state, &uids, "failed-second", "unknown").await;
+        let (result, audit) = move_with(state, &uids, "failed-second").await;
         for told in [result, audit] {
             assert_eq!(told["moved_uids"], json!(uids[..150]));
             assert_eq!(told["unknown_uids"], json!(uids[150..300]));
@@ -1363,9 +1366,11 @@ mod tests {
     async fn message_that_stays_is_never_reported_as_moved() {
         let mut state = MockBridgeState::sample();
         state.move_answer = MoveAnswer::OnlyLabelled;
-        let (batch, _) = move_with(state, &[101, 102], "label-batch", "error").await;
+        let (batch, audit) = move_with(state, &[101, 102], "label-batch").await;
         assert_eq!(batch["moved"], false);
         assert_eq!(batch["unmoved_uids"], json!([101, 102]));
+        let label = |told: &Value| told["error"].as_str().unwrap().contains("adds the label");
+        assert!(label(&batch) && label(&audit));
 
         let state = Arc::new(Mutex::new(MockBridgeState::sample()));
         state.lock().await.move_answer = MoveAnswer::OnlyLabelled;
@@ -1383,15 +1388,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(single["moved"], false);
+        assert!(label(&single));
         let events = read_audit_events(&audit_path);
-        let done: Vec<_> = events.iter().filter(|e| e["phase"] != "intent").collect();
-        assert_eq!(done.len(), 1);
-        assert_eq!(done[0]["outcome"], "error");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["outcome"], "error");
         let _ = std::fs::remove_file(&audit_path);
     }
 
-    /// Runs one tool against a Bridge that behaves as `state` says. Returns the answer,
-    /// `None` if it takes more than three seconds, the state afterwards and the audit lines.
+    #[tokio::test]
+    async fn a_message_that_somebody_else_has_moved_is_not_a_success() {
+        for uids in [&[101][..], &[101, 102]] {
+            let mut state = MockBridgeState::sample();
+            state.move_answer = MoveAnswer::TakenBefore(101);
+            let (result, audit) = move_with(state, uids, "taken-before").await;
+            for told in [result, audit] {
+                assert_eq!(told["moved_uids"], json!([]));
+                assert_eq!(told["unknown_uids"], json!(uids));
+            }
+        }
+    }
+
+    /// Runs one tool against a Bridge that behaves as `state` says. Returns the answer, `None` if a
+    /// Bridge without a goodbye keeps it waiting, the state afterwards and the audit lines.
     async fn write_with(
         mut state: MockBridgeState,
         tool: &str,
@@ -1401,6 +1419,7 @@ mod tests {
         let run = RUNS.fetch_add(1, Ordering::Relaxed);
         let own_file = || test_audit_path(&format!("write-{run}"));
         let audit_path = state.audit_file.get_or_insert_with(own_file).clone();
+        let limit = Duration::from_secs(if state.silent_logout { 3 } else { 30 });
         let state = Arc::new(Mutex::new(state));
         let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
         let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
@@ -1409,9 +1428,9 @@ mod tests {
         let client = ProtonClient::from_config(cfg, audit).unwrap();
         tools::register_all(&mut reg, Arc::new(client));
         let tool = reg.get(tool).unwrap();
-        let answer = tokio::time::timeout(Duration::from_secs(3), tool.call(args)).await;
+        let answer = tokio::time::timeout(limit, tool.call(args)).await;
         let answer = answer.ok().map(|a| a.map_err(|e| e.to_string()));
-        let events = read_audit_events(&audit_path);
+        let events = audit_lines(&audit_path);
         let _ = std::fs::remove_file(&audit_path);
         let after = std::mem::replace(&mut *state.lock().await, MockBridgeState::sample());
         (answer, after, events)
@@ -1432,7 +1451,7 @@ mod tests {
             (
                 "proton_move_message",
                 json!({ "uid": 101, "uid_validity": 1, "destination_mailbox": "Archive" }),
-                json!({ "mailbox": "INBOX", "uid": 101, "uid_validity": 1 }),
+                json!({ "mailbox": "INBOX", "uids": [101], "uid_validity": 1 }),
                 json!({ "mailbox": "Archive" }),
             ),
             (
@@ -1459,19 +1478,19 @@ mod tests {
             for lines in &bridge.lines_at_write {
                 assert_eq!(lines[..], events[..1], "{tool}: before the write");
             }
-            assert_eq!(events.len(), 2, "{tool}: {events:?}");
+            assert_eq!(events.len(), 2, "{tool}");
             assert_eq!(events[0]["phase"], "intent", "{tool}");
             assert_eq!(events[1]["phase"], "result", "{tool}");
             assert_eq!(events[1]["outcome"], "success", "{tool}");
             assert_eq!(events[0]["id"], events[1]["id"], "{tool}");
+            // The target hides the number if the mailbox has the name of a secret.
+            let has_uid = events[0]["details"]["uid"] == 102;
+            assert_eq!(has_uid, tool == "proton_set_flags");
             for event in &events {
                 assert_eq!(event["details"]["old"], old, "{tool}: old");
                 assert_eq!(event["details"]["new"], new, "{tool}: new");
                 let line = event.to_string();
-                assert!(
-                    !line.contains("SUBJECT") && !line.contains("BODY"),
-                    "{line}"
-                );
+                assert!(!line.contains("SUBJECT") && !line.contains("BODY"));
             }
         }
     }
@@ -1484,7 +1503,7 @@ mod tests {
             state.audit_file = Some(test_artifact_dir());
             let (answer, bridge, _) = write_with(state, tool, args).await;
             let error = answer.unwrap().unwrap_err();
-            assert!(error.contains("nothing was sent"), "{tool}: {error}");
+            assert!(error.contains("nothing was sent"), "{tool}");
             assert!(bridge.lines_at_write.is_empty(), "{tool}: it was sent");
         }
     }
@@ -1515,15 +1534,18 @@ mod tests {
         }
     }
 
-    /// Bridge says no, or the call ends before it changes anything. If only the look afterwards
-    /// fails, nobody knows.
+    /// Bridge says no or is gone before the change itself. If only the look afterwards fails, nobody
+    /// knows.
     #[tokio::test]
     async fn only_a_clear_no_is_logged_as_an_error() {
         let [draft, single, batch, flags] = write_table();
         for (refused, uid_validity, (tool, args, ..), outcome) in [
-            (Some("APPEND"), 1, draft, "error"),
-            (Some("STORE"), 1, flags.clone(), "error"),
-            (Some("(UID FLAGS)"), 1, flags.clone(), "unknown"),
+            (Some(("APPEND", true)), 1, draft.clone(), "error"),
+            (Some(("LOGIN", false)), 1, draft, "error"),
+            (Some(("STORE", true)), 1, flags.clone(), "error"),
+            (Some(("SELECT", false)), 1, flags.clone(), "error"),
+            (Some(("(UID FLAGS)", true)), 1, flags.clone(), "unknown"),
+            (Some(("SELECT", false)), 1, single.clone(), "error"),
             (None, 0, single, "error"),
             (None, 0, batch, "error"),
             (None, 0, flags, "error"),
@@ -1531,32 +1553,11 @@ mod tests {
             let mut state = MockBridgeState::sample();
             (state.refused, state.uid_validity) = (refused, uid_validity);
             let (answer, _, events) = write_with(state, tool, args).await;
-            assert!(answer.unwrap().is_err(), "{tool} {refused:?}");
+            let error = answer.unwrap().unwrap_err();
             assert_eq!(events[1]["outcome"], outcome, "{tool} {refused:?}");
+            let is_gone = refused.is_some_and(|(_, no)| !no);
+            assert!(!is_gone || error.contains("nothing was sent"), "{tool}");
         }
-    }
-
-    /// What the second one reads as the old value is what the first one has left.
-    #[tokio::test]
-    async fn two_flag_changes_at_the_same_time_take_turns() {
-        let state = Arc::new(Mutex::new(MockBridgeState::sample()));
-        let bridge = spawn_mock_starttls_bridge(state).await;
-        let audit_path = test_audit_path("two-flags");
-        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
-        let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
-        let mut reg = ToolRegistry::new();
-        let client = ProtonClient::from_config(cfg, audit).unwrap();
-        tools::register_all(&mut reg, Arc::new(client));
-        let tool = reg.get("proton_set_flags").unwrap();
-        let set = |seen| tool.call(json!({ "uid": 102, "uid_validity": 1, "seen": seen }));
-        let (one, two) = tokio::join!(set(true), set(false));
-        assert!(one.is_ok() && two.is_ok());
-        let events = read_audit_events(&audit_path);
-        let _ = std::fs::remove_file(&audit_path);
-        let phases: Vec<&Value> = events.iter().map(|e| &e["phase"]).collect();
-        assert_eq!(phases, ["intent", "result", "intent", "result"]);
-        assert_eq!(events[1]["details"]["new"]["seen"], true);
-        assert_eq!(events[2]["details"]["old"]["seen"], true);
     }
 
     #[tokio::test]
@@ -1567,7 +1568,7 @@ mod tests {
             state.silent_logout = true;
             let (answer, _, events) = write_with(state, tool, args).await;
             assert!(answer.is_none(), "{tool}: Bridge does not say goodbye");
-            assert_eq!(events.len(), 2, "{tool}: {events:?}");
+            assert_eq!(events.len(), 2, "{tool}");
             assert_eq!(events[1]["outcome"], "success", "{tool}");
         };
         tokio::join!(check(0), check(1), check(2), check(3));
@@ -1576,7 +1577,7 @@ mod tests {
     #[tokio::test]
     async fn a_half_done_flag_change_says_what_was_done() {
         let mut state = MockBridgeState::sample();
-        state.refused = Some("\\FLAGGED");
+        state.refused = Some(("\\FLAGGED", true));
         let args = json!({ "uid": 102, "uid_validity": 1, "seen": true, "flagged": true });
         let (answer, _, events) = write_with(state, "proton_set_flags", args).await;
         let error = answer.unwrap().unwrap_err();

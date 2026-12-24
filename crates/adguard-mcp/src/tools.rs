@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use mcp_core::args::{opt_i64, opt_str, req_str};
-use mcp_core::audit::{old_value, turn};
+use mcp_core::audit::old_value;
 use mcp_core::error::McpError;
 use mcp_core::project::{project, project_named_list};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
@@ -368,7 +368,6 @@ impl ToolHandler for AddRewriteTool {
         let domain = validate_rewrite_domain(req_str(&args, "domain")?)?;
         let answer = validate_rewrite_answer(req_str(&args, "answer")?)?;
         let payload = json!({ "domain": domain, "answer": answer });
-        let _turn = turn(&domain).await;
         // One domain can have several entries, the new one comes on top.
         let old = old_value(async {
             let list = self
@@ -384,7 +383,7 @@ impl ToolHandler for AddRewriteTool {
             Some(json!((!there.is_empty()).then_some(there)))
         })
         .await;
-        let change = json!({ "object": domain, "old": old, "new": payload });
+        let change = json!({ "old": old, "new": payload });
         let ticket = self
             .0
             .audit()
@@ -394,7 +393,7 @@ impl ToolHandler for AddRewriteTool {
             .0
             .request(Method::POST, "/control/rewrite/add", &[], Some(&payload))
             .await;
-        ticket.done(&res, Value::Null);
+        ticket.done(&res, Value::Null).await;
         res
     }
 }
@@ -424,7 +423,6 @@ impl ToolHandler for DeleteRewriteTool {
         let domain = validate_rewrite_domain(req_str(&args, "domain")?)?;
         let answer = validate_rewrite_answer(req_str(&args, "answer")?)?;
         let payload = json!({ "domain": domain, "answer": answer });
-        let _turn = turn(&domain).await;
         // AdGuard Home answers OK also if there is no such rule, then `old` is null.
         let old = old_value(async {
             let list = self
@@ -436,7 +434,7 @@ impl ToolHandler for DeleteRewriteTool {
             Some(json!(list.as_array()?.iter().find(same)))
         })
         .await;
-        let change = json!({ "object": domain, "old": old, "new": Value::Null, "args": payload });
+        let change = json!({ "old": old, "new": Value::Null, "args": payload });
         let ticket = self
             .0
             .audit()
@@ -446,7 +444,7 @@ impl ToolHandler for DeleteRewriteTool {
             .0
             .request(Method::POST, "/control/rewrite/delete", &[], Some(&payload))
             .await;
-        ticket.done(&res, Value::Null);
+        ticket.done(&res, Value::Null).await;
         res
     }
 }
@@ -489,7 +487,6 @@ impl ToolHandler for ToggleProtectionTool {
             json!({ "enabled": false })
         };
 
-        let _turn = turn("protection").await;
         let old = old_value(async {
             let now = self
                 .0
@@ -502,7 +499,7 @@ impl ToolHandler for ToggleProtectionTool {
             }))
         })
         .await;
-        let change = json!({ "object": "global", "old": old, "new": payload });
+        let change = json!({ "old": old, "new": payload });
         let ticket = self
             .0
             .audit()
@@ -512,7 +509,7 @@ impl ToolHandler for ToggleProtectionTool {
             .0
             .request(Method::POST, "/control/protection", &[], Some(&payload))
             .await;
-        ticket.done(&res, Value::Null);
+        ticket.done(&res, Value::Null).await;
         res
     }
 }
@@ -548,7 +545,6 @@ impl ToolHandler for ToggleFilteringTool {
             ));
         }
         let payload = json!({ "enabled": enabled, "interval": interval });
-        let _turn = turn("filtering").await;
         let old = old_value(async {
             let now = self
                 .0
@@ -558,7 +554,7 @@ impl ToolHandler for ToggleFilteringTool {
             Some(json!({ "enabled": now.get("enabled")?, "interval": now.get("interval") }))
         })
         .await;
-        let change = json!({ "object": "filtering", "old": old, "new": payload });
+        let change = json!({ "old": old, "new": payload });
         let ticket = self
             .0
             .audit()
@@ -578,12 +574,15 @@ impl ToolHandler for ToggleFilteringTool {
                 Some(&payload),
             )
             .await;
-        ticket.done(&res, Value::Null);
+        ticket.done(&res, Value::Null).await;
         res
     }
 }
 
 // 11. add_custom_rule (write, control)
+/// A new rule goes out with the whole list, so a call must not read the list while another writes it.
+static USER_RULES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct AddCustomRuleTool(Arc<AdGuardClient>);
 
 #[async_trait]
@@ -611,7 +610,7 @@ impl ToolHandler for AddCustomRuleTool {
             return Err(McpError::Validation("rule must not be empty".to_string()));
         }
 
-        let _turn = turn("user rules").await;
+        let _turn = USER_RULES.lock().await;
         let status = self
             .0
             .request(Method::GET, "/control/filtering/status", &[], None)
@@ -633,7 +632,6 @@ impl ToolHandler for AddCustomRuleTool {
 
         let payload = json!({ "rules": rules });
         let change = json!({
-            "object": rule,
             "old": { "already_present": already_present, "total_rules": total_before },
             "new": { "rule": rule, "total_rules": rules.len() },
         });
@@ -652,7 +650,7 @@ impl ToolHandler for AddCustomRuleTool {
             )
             .await;
 
-        ticket.done(&res, Value::Null);
+        ticket.done(&res, Value::Null).await;
         res.map(|_| {
             json!({
                 "ok": true,
