@@ -1514,15 +1514,20 @@ mod tests {
                             "state": "scening",
                             "attributes": {}
                         }),
-                        "group.locks" => json!({
+                        "lock.doors" => json!({
                             "entity_id": entity_id,
                             "state": "locked",
                             "attributes": { "entity_id": ["lock.front_door"] }
                         }),
-                        "group.lights" => json!({
+                        "light.hallway" => json!({
                             "entity_id": entity_id,
                             "state": "on",
                             "attributes": { "entity_id": ["light.living_room"] }
+                        }),
+                        "light.entry" => json!({
+                            "entity_id": entity_id,
+                            "state": "on",
+                            "attributes": { "entity_id": ["light.living_room", "lock.front_door"] }
                         }),
                         "script.unlock_door" | "automation.unlock_door" => json!({
                             "entity_id": entity_id,
@@ -1730,15 +1735,22 @@ mod tests {
             &reg,
             &mock.writes,
             "call_service",
-            json!({ "domain": "group", "service": "turn_on", "entity_id": "group.locks" }),
+            json!({ "domain": "light", "service": "turn_on", "entity_id": "light.entry" }),
+        )
+        .await;
+        r6_refused(
+            &reg,
+            &mock.writes,
+            "call_service",
+            json!({ "domain": "group", "service": "turn_on", "entity_id": "group.lights" }),
         )
         .await;
         reg.get("call_service")
             .unwrap()
             .call(json!({
-                "domain": "group",
+                "domain": "light",
                 "service": "turn_on",
-                "entity_id": "group.lights"
+                "entity_id": "light.hallway"
             }))
             .await
             .unwrap();
@@ -1768,13 +1780,6 @@ mod tests {
             &mock.writes,
             "trigger_automation",
             json!({ "entity_id": "automation.unknown" }),
-        )
-        .await;
-        r6_refused(
-            &reg,
-            &mock.writes,
-            "call_service",
-            json!({ "domain": "homeassistant", "service": "turn_on" }),
         )
         .await;
     }
@@ -1818,6 +1823,17 @@ mod tests {
                 "domain": "light",
                 "service": "turn_on",
                 "entity_id": "light.kitchen"
+            }),
+        )
+        .await;
+        r6_refused(
+            &reg,
+            &mock.writes,
+            "call_service",
+            json!({
+                "domain": "light",
+                "service": "turn_on",
+                "entity_id": "light.hallway"
             }),
         )
         .await;

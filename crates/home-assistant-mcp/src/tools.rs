@@ -474,7 +474,7 @@ async fn expand_entity(client: &HomeAssistantClient, entity_id: &str) -> Option<
         return Some(members);
     }
     match entity_domain(entity_id) {
-        "scene" | "group" => None,
+        "scene" => None,
         "script" => {
             let path = format!("/api/config/script/config/{}", encode(object_id(entity_id)));
             members_from_config(&read_json(client, &path).await?)
@@ -503,16 +503,12 @@ async fn resolve_affected_entities(
         .any(|field| service_data.contains_key(*field));
     if named.is_empty() {
         if by_selector {
-            if is_sensitive_domain(domain)
-                || domain == "homeassistant"
-                || is_expandable_domain(domain)
-            {
+            if is_sensitive_domain(domain) || is_expandable_domain(domain) {
                 return None;
             }
             return Some(Vec::new());
         }
-        if domain == "homeassistant" || is_expandable_domain(domain) || is_sensitive_domain(domain)
-        {
+        if is_expandable_domain(domain) || is_sensitive_domain(domain) {
             return None;
         }
         return Some(Vec::new());
@@ -525,21 +521,20 @@ async fn resolve_affected_entities(
         if !seen.insert(entity_id.clone()) {
             continue;
         }
-        if !is_expandable_domain(entity_domain(&entity_id)) {
-            affected.push(entity_id);
-            continue;
-        }
         if depth >= EXPAND_DEPTH {
             return None;
         }
         let members = expand_entity(client, &entity_id).await?;
+        if members.len() == 1 && members[0] == entity_id {
+            affected.push(entity_id);
+            continue;
+        }
         for member in members {
             stack.push((member, depth + 1));
         }
     }
     if by_selector
-        && (domain == "homeassistant"
-            || is_expandable_domain(domain)
+        && (is_expandable_domain(domain)
             || named
                 .iter()
                 .any(|id| is_expandable_domain(entity_domain(id))))
@@ -1260,7 +1255,7 @@ impl ToolHandler for CallServiceTool {
         ToolDefinition {
             name: "call_service".to_string(),
             description: format!(
-                "Call a Home Assistant service (/api/services/<domain>/<service>) on an allow-listed domain ({}). Sensitive domains ({}) and any call whose affected devices are sensitive or unknown require confirm_sensitive=true. Scenes and groups are checked against the devices they change. Notify is allowed only for entity IDs listed in HOME_ASSISTANT_OWNER_DEVICES, which is empty by default. HOME_ASSISTANT_ALLOWED_ENTITIES, if set, limits which entities a write may change.",
+                "Call a Home Assistant service (/api/services/<domain>/<service>) on an allow-listed domain ({}). Sensitive domains ({}) and any call whose affected devices are sensitive or unknown require confirm_sensitive=true. Scenes and groups that keep the domain of their members are checked against the devices they change. Notify is allowed only for entity IDs listed in HOME_ASSISTANT_OWNER_DEVICES, which is empty by default. HOME_ASSISTANT_ALLOWED_ENTITIES, if set, limits which entities a write may change.",
                 ALLOWED_CALL_SERVICE_DOMAINS.join(", "),
                 SENSITIVE_DOMAINS.join(", ")
             ),

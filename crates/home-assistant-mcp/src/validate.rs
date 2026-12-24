@@ -23,8 +23,6 @@ pub const ALLOWED_CALL_SERVICE_DOMAINS: &[&str] = &[
     "input_select",
     "input_text",
     "lawn_mower",
-    "group",
-    "homeassistant",
     "light",
     "lock",
     "media_player",
@@ -56,7 +54,10 @@ pub const SENSITIVE_DOMAINS: &[&str] = &[
 pub const INDIRECT_CALL_DOMAINS: &[&str] = &["automation", "script"];
 
 /// Domains whose members or actions decide which devices change.
-pub const EXPANDABLE_DOMAINS: &[&str] = &["automation", "group", "scene", "script"];
+/// A settings group keeps the domain of its members, so it is found from the
+/// entity state rather than from this list. Old `group.` entities stay off
+/// `call_service`.
+pub const EXPANDABLE_DOMAINS: &[&str] = &["automation", "scene", "script"];
 
 pub const INPUT_HELPER_DOMAINS: &[&str] = &[
     "input_boolean",
@@ -399,15 +400,12 @@ pub fn authorize_call_service(
 
     for eid in &entity_ids {
         let target_domain = entity_domain(eid);
-        if domain != "homeassistant" && target_domain != domain {
+        if target_domain != domain {
             return Err(McpError::Forbidden(format!(
                 "entity '{eid}' does not belong to allowed domain '{domain}'"
             )));
         }
-        if domain != "homeassistant"
-            && !is_allowed_call_service_domain(target_domain)
-            && !is_expandable_domain(target_domain)
-        {
+        if !is_allowed_call_service_domain(target_domain) && !is_expandable_domain(target_domain) {
             return Err(McpError::Forbidden(format!(
                 "entity '{eid}' is not on the call_service allow-list"
             )));
@@ -441,10 +439,10 @@ pub fn authorize_call_service(
             "only scene.turn_on is allowed".to_string(),
         ));
     }
-    if (domain == "scene" || domain == "group") && entity_ids.is_empty() {
-        return Err(McpError::Forbidden(format!(
-            "domain '{domain}' requires the exact entity_id"
-        )));
+    if domain == "scene" && entity_ids.is_empty() {
+        return Err(McpError::Forbidden(
+            "domain 'scene' requires the exact entity_id".to_string(),
+        ));
     }
     if service_data.values().any(asks_for_speech) {
         return Err(McpError::Forbidden(
