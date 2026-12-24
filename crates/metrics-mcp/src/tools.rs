@@ -3,12 +3,28 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use mcp_core::args::{opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
+use mcp_core::project::project_named_list;
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::validate_no_control_chars;
 use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::client::{parse_uptime_kuma_exposition, MetricsClient};
+
+/// The `data` of an answer, with the status and the messages around it.
+fn project_prom(raw: Value, data_fields: &[&str]) -> Value {
+    let around = ["status", "errorType", "error", "warnings", "infos"];
+    project_named_list(raw, "data", data_fields, &around)
+}
+
+const QUERY_FIELDS: &[&str] = &[
+    "resultType",
+    "result",
+    "result.metric.*",
+    "result.{value,values}",
+    "result.{histogram,histograms}",
+    "result.{histogram,histograms}.{count,sum,buckets}",
+];
 
 fn re_step() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -90,7 +106,8 @@ impl ToolHandler for PromqlInstantQueryTool {
                 validate_no_control_chars(t.trim(), "time", 64)?,
             ));
         }
-        self.0.prometheus_get("/api/v1/query", &params).await
+        let raw = self.0.prometheus_get("/api/v1/query", &params).await?;
+        Ok(project_prom(raw, QUERY_FIELDS))
     }
 }
 
@@ -157,7 +174,11 @@ impl ToolHandler for PromqlRangeQueryTool {
             ("step".to_string(), step),
             ("timeout".to_string(), format!("{timeout_secs}s")),
         ];
-        self.0.prometheus_get("/api/v1/query_range", &params).await
+        let raw = self
+            .0
+            .prometheus_get("/api/v1/query_range", &params)
+            .await?;
+        Ok(project_prom(raw, QUERY_FIELDS))
     }
 }
 
@@ -177,7 +198,14 @@ impl ToolHandler for ListActiveAlertsTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        self.0.prometheus_get("/api/v1/alerts", &[]).await
+        let raw = self.0.prometheus_get("/api/v1/alerts", &[]).await?;
+        Ok(project_prom(
+            raw,
+            &[
+                "alerts.{state,activeAt,keepFiringSince,value}",
+                "alerts.{labels,annotations}.*",
+            ],
+        ))
     }
 }
 
@@ -212,7 +240,18 @@ impl ToolHandler for ListAlertRulesTool {
             }
             params.push(("type".to_string(), rt.to_string()));
         }
-        self.0.prometheus_get("/api/v1/rules", &params).await
+        let raw = self.0.prometheus_get("/api/v1/rules", &params).await?;
+        Ok(project_prom(
+            raw,
+            &[
+                "groups.{name,file,interval,limit,evaluationTime,lastEvaluation}",
+                "groups.rules.{name,type,query,duration,keepFiringFor,state,health,lastError}",
+                "groups.rules.{evaluationTime,lastEvaluation}",
+                "groups.rules.{labels,annotations}.*",
+                "groups.rules.alerts.{state,activeAt,keepFiringSince,value}",
+                "groups.rules.alerts.{labels,annotations}.*",
+            ],
+        ))
     }
 }
 
@@ -245,7 +284,18 @@ impl ToolHandler for ListTargetsTool {
             }
             params.push(("state".to_string(), st.to_string()));
         }
-        self.0.prometheus_get("/api/v1/targets", &params).await
+        let raw = self.0.prometheus_get("/api/v1/targets", &params).await?;
+        Ok(project_prom(
+            raw,
+            &[
+                "{activeTargets,droppedTargets}.{scrapePool,scrapeUrl,globalUrl,health,lastError}",
+                "{activeTargets,droppedTargets}.{lastScrape,lastScrapeDuration}",
+                "{activeTargets,droppedTargets}.{scrapeInterval,scrapeTimeout}",
+                "{activeTargets,droppedTargets}.labels.*",
+                "{activeTargets,droppedTargets}.discoveredLabels.{__address__,__metrics_path__,job}",
+                "droppedTargetCounts.*",
+            ],
+        ))
     }
 }
 

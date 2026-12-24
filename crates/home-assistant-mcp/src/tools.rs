@@ -1,18 +1,153 @@
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use mcp_core::audit::AuditLogger;
 use mcp_core::error::McpError;
+use mcp_core::project::{field_is_secret, names_a_secret, project, secret_values, REDACTED};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
+use regex::Regex;
 use reqwest::Method;
 use serde_json::{json, Map, Value};
 use urlencoding::encode;
 
 use crate::client::HomeAssistantClient;
 use crate::validate::{
-    allowed_actions_for_domain, authorize_call_service, sanitize_log_line, validate_domain,
-    validate_entity_id, validate_entity_with_domain, validate_iso_timestamp, validate_prefix,
-    validate_service, validate_template, ALLOWED_CALL_SERVICE_DOMAINS, INPUT_HELPER_DOMAINS,
-    SENSITIVE_DOMAINS,
+    allowed_actions_for_domain, authorize_call_service, hide_logged_secrets, sanitize_log_line,
+    validate_domain, validate_entity_id, validate_entity_with_domain, validate_iso_timestamp,
+    validate_prefix, validate_service, validate_template, ALLOWED_CALL_SERVICE_DOMAINS,
+    INPUT_HELPER_DOMAINS, SENSITIVE_DOMAINS,
 };
+
+/// The names of attributes come from the integrations, so any name passes with a single value.
+const STATE_FIELDS: &[&str] = &[
+    "entity_id",
+    "state",
+    "last_changed",
+    "last_updated",
+    "last_reported",
+    "attributes.*",
+    "context.{id,parent_id,user_id}",
+];
+
+/// True for a text field that is in password mode or named after a secret. A field in an unknown
+/// mode counts too.
+fn hides_its_text(entity_id: &str, state: &Value) -> bool {
+    let (domain, name) = entity_id.split_once('.').unwrap_or_default();
+    matches!(domain, "input_text" | "text")
+        && (state["attributes"]["mode"] != "text" || names_a_secret(name))
+}
+
+/// Home Assistant does not store the mode with a history or a logbook, so ask for the state now.
+/// Without an answer the text stays hidden.
+async fn text_is_hidden(client: &HomeAssistantClient, entity_id: &str) -> bool {
+    if !hides_its_text(entity_id, &Value::Null) {
+        return false; // not a text field
+    }
+    let path = format!("/api/states/{}", encode(entity_id));
+    let now = client.request_json(Method::GET, &path, &[], None).await;
+    hides_its_text(entity_id, &now.unwrap_or_default())
+}
+
+/// That a field has no text is not a secret.
+fn has_text(state: &Value) -> bool {
+    let has_none = matches!(state.as_str(), Some("" | "unknown" | "unavailable"));
+    !has_none && !state.is_null()
+}
+
+/// Hides `state` in one state, or in all states of a history.
+fn hide_states(value: &mut Value) {
+    if let Value::Array(states) = value {
+        states.iter_mut().for_each(hide_states);
+    } else if let Some(state) = value.get_mut("state").filter(|state| has_text(state)) {
+        *state = json!(REDACTED);
+    }
+}
+
+fn project_ha_state(mut raw: Value) -> Value {
+    if hides_its_text(raw["entity_id"].as_str().unwrap_or(""), &raw) {
+        hide_states(&mut raw);
+    }
+    project(raw, STATE_FIELDS)
+}
+
+fn project_ha_states(raw: Value) -> Value {
+    match raw {
+        Value::Array(entities) => entities.into_iter().map(project_ha_state).collect(),
+        other => project_ha_state(other),
+    }
+}
+
+/// What Home Assistant holds as a secret now: tokens in attributes and texts of hidden fields.
+/// Shorter texts are left alone, they are part of too many words.
+fn secrets_in(states: &Value) -> Vec<&str> {
+    let mut secrets = secret_values(states);
+    for state in states.as_array().into_iter().flatten() {
+        let (id, text) = (state["entity_id"].as_str(), &state["state"]);
+        if hides_its_text(id.unwrap_or(""), state) && has_text(text) {
+            secrets.extend(text.as_str());
+        }
+    }
+    secrets.retain(|text| text.len() >= 4);
+    // The longest first, because one secret can be a part of another.
+    secrets.sort_by_key(|text| Reverse(text.len()));
+    secrets
+}
+
+/// Puts the marker in the place of a secret, also where its signs are quoted or encoded. A PIN
+/// inside a longer number, or a word inside a longer word, is something else.
+fn hide_value(text: &str, secret: &str) -> String {
+    let in_all_forms = |sign: char| {
+        let plain = regex::escape(sign.encode_utf8(&mut [0; 4]));
+        if sign.is_ascii_alphanumeric() {
+            return plain;
+        }
+        format!(
+            r"(?:\\*{plain}|(?:\\u[[:xdigit:]]{{4}})+|(?:%[[:xdigit:]]{{2}})+|&#?[[:alnum:]]+;)"
+        )
+    };
+    let Ok(pattern) = Regex::new(&secret.chars().map(in_all_forms).collect::<String>()) else {
+        return text.replace(secret, REDACTED);
+    };
+    let is_number = secret.chars().all(|c| c.is_ascii_digit());
+    let is_word = secret.chars().all(char::is_alphabetic);
+    let goes_on = |next: Option<char>| {
+        next.is_some_and(|c| is_number && c.is_ascii_digit() || is_word && c.is_alphabetic())
+    };
+    let (mut hidden, mut done) = (String::new(), 0);
+    for found in pattern.find_iter(text) {
+        let (before, after) = (&text[..found.start()], &text[found.end()..]);
+        if !goes_on(before.chars().next_back()) && !goes_on(after.chars().next()) {
+            hidden += &text[done..found.start()];
+            hidden += REDACTED;
+            done = found.end();
+        }
+    }
+    hidden + &text[done..]
+}
+
+/// `{ "turn_on": {...} }` becomes `[{ "service": "turn_on", ... }]`, and its fields the same way. The
+/// name of a service is not the name of a field, so the rules for field names do not apply.
+fn list_by_name(map: &Value, kind: &str) -> Value {
+    let entries = map.as_object().into_iter().flatten();
+    entries
+        .filter(|(_, entry)| entry.is_object())
+        .map(|(name, entry)| {
+            let mut entry = entry.clone();
+            if let Some(fields) = entry.get("fields") {
+                entry["fields"] = list_by_name(fields, "field");
+            }
+            // The name is a value now, so the core cannot see that these belong to a `password`.
+            for text in ["default", "example"] {
+                if field_is_secret(name, &entry[text]) {
+                    entry[text] = json!(REDACTED);
+                }
+            }
+            entry[kind] = json!(name);
+            entry
+        })
+        .collect()
+}
 
 /// Tool count with writes on when `HOME_ASSISTANT_ALLOWED_ACTIONS` is empty:
 /// 11 read-only tools plus `call_service` and `set_input_helper`.
@@ -147,7 +282,7 @@ async fn audited_write(
                 "status": "ok",
                 "tool": tool,
                 "target": target,
-                "result": result,
+                "result": project_ha_states(result),
             }))
         }
         Err(err) => {
@@ -186,9 +321,33 @@ impl ToolHandler for GetConfigTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        self.client
+        let raw = self
+            .client
             .request_json(Method::GET, "/api/config", &[], None)
-            .await
+            .await?;
+        Ok(project(
+            raw,
+            &[
+                "location_name",
+                "version",
+                "time_zone",
+                "latitude",
+                "longitude",
+                "elevation",
+                "unit_system.*",
+                "language",
+                "country",
+                "currency",
+                "state",
+                "safe_mode",
+                "recovery_mode",
+                "components",
+                "whitelist_external_dirs",
+                "allowlist_external_dirs",
+                "config_dir",
+                "config_source",
+            ],
+        ))
     }
 }
 
@@ -261,7 +420,11 @@ impl ToolHandler for ListStatesTool {
             .collect();
 
         let total = filtered.len();
-        let states: Vec<Value> = filtered.into_iter().take(limit).collect();
+        let states: Vec<Value> = filtered
+            .into_iter()
+            .take(limit)
+            .map(project_ha_state)
+            .collect();
 
         Ok(json!({
             "total": total,
@@ -280,7 +443,7 @@ impl ToolHandler for GetStateTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "get_state".to_string(),
-            description: "Get the current state and attributes of a single Home Assistant entity."
+            description: "Get the current state and attributes of a single Home Assistant entity. An attribute with nested data is only named, render_template can read it."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -297,9 +460,11 @@ impl ToolHandler for GetStateTool {
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let entity_id = validate_entity_id(require_str(&args, "entity_id")?)?;
         let path = format!("/api/states/{}", encode(&entity_id));
-        self.client
+        let raw = self
+            .client
             .request_json(Method::GET, &path, &[], None)
-            .await
+            .await?;
+        Ok(project_ha_state(raw))
     }
 }
 
@@ -344,9 +509,26 @@ impl ToolHandler for ListServicesTool {
             None => all,
         };
 
+        let services: Vec<Value> = filtered
+            .iter()
+            .map(|item| {
+                let item = json!({
+                    "domain": item.get("domain"),
+                    "services": list_by_name(&item["services"], "service"),
+                });
+                project(
+                    item,
+                    &[
+                        "domain",
+                        "services.{service,name,description}",
+                        "services.{fields,target,response}.**",
+                    ],
+                )
+            })
+            .collect();
         Ok(json!({
-            "count": filtered.len(),
-            "services": filtered,
+            "count": services.len(),
+            "services": services,
         }))
     }
 }
@@ -394,7 +576,7 @@ impl ToolHandler for GetHistoryTool {
             None => "/api/history/period".to_string(),
         };
 
-        let mut query = vec![("filter_entity_id", entity_id)];
+        let mut query = vec![("filter_entity_id", entity_id.clone())];
         if let Some(et) = end_time {
             query.push(("end_time", et));
         }
@@ -405,9 +587,14 @@ impl ToolHandler for GetHistoryTool {
             query.push(("significant_changes_only", "1".to_string()));
         }
 
-        self.client
+        let mut raw = self
+            .client
             .request_json(Method::GET, &path, &query, None)
-            .await
+            .await?;
+        if text_is_hidden(&self.client, &entity_id).await {
+            hide_states(&mut raw);
+        }
+        Ok(project(raw, STATE_FIELDS))
     }
 }
 
@@ -460,9 +647,52 @@ impl ToolHandler for GetLogbookTool {
             query.push(("entity", eid));
         }
 
-        self.client
+        let mut raw = self
+            .client
             .request_json(Method::GET, &path, &query, None)
-            .await
+            .await?;
+        // An entry has the state of its entity, and of the entity that was the reason for it.
+        let mut is_hidden = BTreeMap::new();
+        for entry in raw.as_array_mut().into_iter().flatten() {
+            for (id, state) in [
+                ("entity_id", "state"),
+                ("context_entity_id", "context_state"),
+            ] {
+                let Some(id) = entry[id].as_str().map(str::to_string) else {
+                    continue;
+                };
+                if !is_hidden.contains_key(&id) {
+                    let hidden = text_is_hidden(&self.client, &id).await;
+                    is_hidden.insert(id.clone(), hidden);
+                }
+                if is_hidden[&id] && has_text(&entry[state]) {
+                    entry[state] = json!(REDACTED);
+                }
+            }
+        }
+        Ok(project(
+            raw,
+            &[
+                "entity_id",
+                "state",
+                "when",
+                "name",
+                "message",
+                "domain",
+                "source",
+                "context_id",
+                "context_user_id",
+                "context_event_type",
+                "context_domain",
+                "context_service",
+                "context_entity_id",
+                "context_entity_id_name",
+                "context_name",
+                "context_message",
+                "context_state",
+                "context_source",
+            ],
+        ))
     }
 }
 
@@ -490,9 +720,9 @@ impl ToolHandler for ListCalendarsTool {
             .client
             .request_json(Method::GET, "/api/calendars", &[], None)
             .await?;
-        let calendars = raw.as_array().cloned().unwrap_or_default();
+        let calendars = project(raw, &["entity_id", "name"]);
         Ok(json!({
-            "count": calendars.len(),
+            "count": calendars.as_array().map(|a| a.len()).unwrap_or(0),
             "calendars": calendars,
         }))
     }
@@ -533,10 +763,24 @@ impl ToolHandler for GetCalendarEventsTool {
             .client
             .request_json(Method::GET, &path, &query, None)
             .await?;
-        let events = raw.as_array().cloned().unwrap_or_default();
+        let events = project(
+            raw,
+            &[
+                "summary",
+                "description",
+                "start",
+                "end",
+                "{start,end}.{date,dateTime}",
+                "location",
+                "uid",
+                "recurrence_id",
+                "rrule",
+                "calendar",
+            ],
+        );
         Ok(json!({
             "entity_id": entity_id,
-            "count": events.len(),
+            "count": events.as_array().map(|a| a.len()).unwrap_or(0),
             "events": events,
         }))
     }
@@ -571,8 +815,26 @@ impl ToolHandler for RenderTemplateTool {
         let rendered = self
             .client
             .request_text(Method::POST, "/api/template", Some(&payload))
+            .await;
+        // The text has no field names, so compare it with what is secret now. An error quotes values.
+        let states = self
+            .client
+            .request_json(Method::GET, "/api/states", &[], None)
             .await?;
-        Ok(json!({ "rendered": rendered }))
+        let hide = |mut text: String| {
+            for secret in secrets_in(&states) {
+                text = hide_value(&text, secret);
+            }
+            text
+        };
+        match rendered {
+            Ok(text) => Ok(json!({ "rendered": hide(text) })),
+            Err(McpError::Upstream { status, message }) => Err(McpError::Upstream {
+                status,
+                message: hide(message),
+            }),
+            Err(other) => Err(other),
+        }
     }
 }
 
@@ -598,9 +860,11 @@ impl ToolHandler for CheckConfigTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        self.client
+        let raw = self
+            .client
             .request_json(Method::POST, "/api/config/core/check_config", &[], None)
-            .await
+            .await?;
+        Ok(project(raw, &["result", "{errors,warnings}.~"]))
     }
 }
 
@@ -657,8 +921,11 @@ impl ToolHandler for ListErrorLogSummaryTool {
             }
         }
 
-        let start = all_lines.len().saturating_sub(max_lines);
-        let tail: Vec<String> = all_lines[start..]
+        // An entry can have several lines and can begin before the tail.
+        let start = all_lines.len().saturating_sub(max_lines + 50);
+        let entries = hide_logged_secrets(&all_lines[start..].join("\n"));
+        let lines: Vec<&str> = entries.lines().collect();
+        let tail: Vec<String> = lines[lines.len().saturating_sub(max_lines)..]
             .iter()
             .map(|l| sanitize_log_line(l))
             .collect();

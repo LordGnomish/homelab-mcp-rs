@@ -3,6 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use mcp_core::args::{opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
+use mcp_core::project::{project, project_results_page};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::{validate_no_control_chars, validate_positive_i64};
 use reqwest::Method;
@@ -136,9 +137,34 @@ impl ToolHandler for SearchDocumentsTool {
         query.push(("page".to_string(), page.to_string()));
         query.push(("page_size".to_string(), page_size.to_string()));
 
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/api/documents/", &query, None)
-            .await
+            .await?;
+        Ok(project_results_page(
+            raw,
+            &[
+                "id",
+                "title",
+                "correspondent",
+                "document_type",
+                "storage_path",
+                "tags",
+                "created",
+                "created_date",
+                "modified",
+                "added",
+                "archive_serial_number",
+                "original_file_name",
+                "archived_file_name",
+                "page_count",
+                "mime_type",
+                "owner",
+                "notes.{note,created}",
+                "custom_fields.{field,value}",
+                "__search_hit__.{score,rank,highlights,note_highlights}",
+            ],
+        ))
     }
 }
 
@@ -167,13 +193,38 @@ impl ToolHandler for GetDocumentTool {
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let id = req_pos_id(&args, "document_id")?;
         let path = format!("/api/documents/{id}/");
-        self.0.request(Method::GET, &path, &[], None).await
+        let raw = self.0.request(Method::GET, &path, &[], None).await?;
+        Ok(project(
+            raw,
+            &[
+                "id",
+                "title",
+                "content",
+                "correspondent",
+                "document_type",
+                "storage_path",
+                "tags",
+                "created",
+                "created_date",
+                "modified",
+                "added",
+                "archive_serial_number",
+                "original_file_name",
+                "archived_file_name",
+                "page_count",
+                "mime_type",
+                "owner",
+                "notes.{id,note,created}",
+                "notes.user.{id,username}",
+                "custom_fields.{field,value}",
+            ],
+        ))
     }
 }
 
 // Simple paginated list helper macro for tags/correspondents/document_types/storage_paths/saved_views
 macro_rules! paperless_list_tool {
-    ($struct_name:ident, $tool_name:literal, $desc:literal, $endpoint:literal) => {
+    ($struct_name:ident, $tool_name:literal, $desc:literal, $endpoint:literal, $fields:expr) => {
         struct $struct_name(Arc<PaperlessClient>);
 
         #[async_trait]
@@ -206,7 +257,8 @@ macro_rules! paperless_list_tool {
                     ("page".to_string(), page.to_string()),
                     ("page_size".to_string(), page_size.to_string()),
                 ];
-                self.0.request(Method::GET, $endpoint, &query, None).await
+                let raw = self.0.request(Method::GET, $endpoint, &query, None).await?;
+                Ok(project_results_page(raw, $fields))
             }
         }
     };
@@ -217,31 +269,91 @@ paperless_list_tool!(
     ListTagsTool,
     "list_tags",
     "List Paperless-ngx tags with document counts and colors.",
-    "/api/tags/"
+    "/api/tags/",
+    &[
+        "id",
+        "name",
+        "slug",
+        "color",
+        "text_color",
+        "match",
+        "matching_algorithm",
+        "is_insensitive",
+        "is_inbox_tag",
+        "document_count",
+        "owner",
+        "parent",
+        "children.**",
+    ]
 );
 paperless_list_tool!(
     ListCorrespondentsTool,
     "list_correspondents",
     "List Paperless-ngx correspondents.",
-    "/api/correspondents/"
+    "/api/correspondents/",
+    &[
+        "id",
+        "name",
+        "slug",
+        "match",
+        "matching_algorithm",
+        "is_insensitive",
+        "document_count",
+        "last_correspondence",
+        "owner",
+    ]
 );
 paperless_list_tool!(
     ListDocumentTypesTool,
     "list_document_types",
     "List Paperless-ngx document types.",
-    "/api/document_types/"
+    "/api/document_types/",
+    &[
+        "id",
+        "name",
+        "slug",
+        "match",
+        "matching_algorithm",
+        "is_insensitive",
+        "document_count",
+        "owner",
+    ]
 );
 paperless_list_tool!(
     ListStoragePathsTool,
     "list_storage_paths",
     "List Paperless-ngx storage paths.",
-    "/api/storage_paths/"
+    "/api/storage_paths/",
+    &[
+        "id",
+        "name",
+        "slug",
+        "path",
+        "match",
+        "matching_algorithm",
+        "is_insensitive",
+        "document_count",
+        "owner",
+    ]
 );
 paperless_list_tool!(
     ListSavedViewsTool,
     "list_saved_views",
     "List Paperless-ngx saved views.",
-    "/api/saved_views/"
+    "/api/saved_views/",
+    &[
+        "id",
+        "name",
+        "show_on_dashboard",
+        "show_in_sidebar",
+        "sort_field",
+        "sort_reverse",
+        "filter_rules.{rule_type,value}",
+        "page_size",
+        "display_mode",
+        "display_fields",
+        "owner",
+    ]
 );
 
 // 8. get_statistics
@@ -260,9 +372,26 @@ impl ToolHandler for GetStatisticsTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        self.0
+        let raw = self
+            .0
             .request(Method::GET, "/api/statistics/", &[], None)
-            .await
+            .await?;
+        Ok(project(
+            raw,
+            &[
+                "documents_total",
+                "documents_inbox",
+                "inbox_tag",
+                "inbox_tags",
+                "document_file_type_counts.{mime_type,mime_type_count}",
+                "correspondent_count",
+                "tag_count",
+                "document_type_count",
+                "storage_path_count",
+                "character_count",
+                "current_asn",
+            ],
+        ))
     }
 }
 

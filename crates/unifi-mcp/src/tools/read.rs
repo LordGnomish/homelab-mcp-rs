@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
+use mcp_core::project::{project, project_page};
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
 use mcp_core::validate::{validate_id, validate_no_control_chars};
 use reqwest::Method;
@@ -11,6 +12,259 @@ use urlencoding::encode;
 use super::{find_device, page_params, paged_site_schema, site_ref_param};
 use crate::client::UniFiClient;
 use crate::firewall::all_policies;
+
+// The lists of the Integration API follow its published answers, see `openapi/`.
+const INFO_FIELDS: &[&str] = &["applicationVersion"];
+const SITE_FIELDS: &[&str] = &["id", "name", "internalReference"];
+const DEVICE_FIELDS: &[&str] = &[
+    "id",
+    "name",
+    "model",
+    "macAddress",
+    "ipAddress",
+    "state",
+    "firmwareVersion",
+    "firmwareUpdatable",
+    "supported",
+    "features",
+    "interfaces",
+    "adoptedAt",
+    "provisionedAt",
+    "configurationId",
+    "features.{accessPoint,switching}",
+    "features.switching.lags.{id,portIdxs}",
+    "features.switching.lags.metadata.{origin,source}",
+    "interfaces.ports.{idx,state,connector,speedMbps,maxSpeedMbps}",
+    "interfaces.ports.poe.{enabled,state,standard,type}",
+    "interfaces.radios.{frequencyGHz,channel,channelWidthMHz}",
+    "interfaces.radios.{wlanStandard,txPowerMode}",
+    "uplink.deviceId",
+];
+const DEVICE_STATS_FIELDS: &[&str] = &[
+    "cpuUtilizationPct",
+    "memoryUtilizationPct",
+    "uptimeSec",
+    "loadAverage1Min",
+    "loadAverage5Min",
+    "loadAverage15Min",
+    "lastHeartbeatAt",
+    "nextHeartbeatAt",
+    "uplink.{txRateBps,rxRateBps}",
+    "interfaces.radios.{frequencyGHz,txRetriesPct}",
+];
+const CLIENT_FIELDS: &[&str] = &[
+    "id",
+    "name",
+    "macAddress",
+    "ipAddress",
+    "type",
+    "uplinkDeviceId",
+    "connectedAt",
+    "access.{type,authorized}",
+    "access.authorization.{authorizationMethod,authorizedAt,expiresAt,voucherId}",
+    "access.authorization.{dataUsageLimitMBytes,rxRateLimitKbps,txRateLimitKbps}",
+    "access.authorization.usage.{durationSec,bytes,rxBytes,txBytes}",
+];
+const NETWORK_FIELDS: &[&str] = &[
+    "id",
+    "name",
+    "enabled",
+    "vlanId",
+    "default",
+    "management",
+    "zoneId",
+    "deviceId",
+    "metadata.{origin,source}",
+];
+const WIFI_FIELDS: &[&str] = &[
+    "id",
+    "name",
+    "enabled",
+    "type",
+    "broadcastingFrequenciesGHz",
+    "broadcastingDeviceFilter.{type,deviceIds,deviceTagIds}",
+    "network.{type,networkId}",
+    "securityConfiguration.type",
+    "hotspotConfiguration.type",
+    "metadata.{origin,source}",
+];
+const ZONE_FIELDS: &[&str] = &["id", "name", "networkIds", "metadata.{origin,source}"];
+// A rule passes with all its parts. Without one of its limits it reads as a wider rule.
+const POLICY_FIELDS: &[&str] = &[
+    "id",
+    "index",
+    "name",
+    "description",
+    "enabled",
+    "loggingEnabled",
+    "reportFlowEnabled",
+    "{action,source,destination,ipProtocolScope,schedule}.**",
+    "connectionStateFilter",
+    "ipsecFilter",
+    "metadata.{origin,source}",
+];
+const ACL_FIELDS: &[&str] = &[
+    "id",
+    "name",
+    "enabled",
+    "type",
+    "action",
+    "index",
+    "description",
+    "{sourceFilter,destinationFilter,enforcingDeviceFilter}.**",
+    "networkIdFilter",
+    "protocolFilter",
+    "metadata.{origin,source}",
+];
+const DNS_FIELDS: &[&str] = &[
+    "id",
+    "enabled",
+    "type",
+    "domain",
+    "ipv4Address",
+    "ipv6Address",
+    "ttlSeconds",
+    "ipAddress",
+    "targetDomain",
+    "mailServerDomain",
+    "serverDomain",
+    "service",
+    "protocol",
+    "port",
+    "priority",
+    "weight",
+    "text",
+    "metadata.{origin,source}",
+];
+const TRAFFIC_LIST_FIELDS: &[&str] = &["id", "name", "type", "items.{type,value,start,stop}"];
+const WAN_AND_VPN_FIELDS: &[&str] = &["id", "name", "enabled", "type", "metadata.{origin,source}"];
+// The older API has no published format.
+const PORT_FIELDS: &[&str] = &[
+    "port_idx",
+    "name",
+    "media",
+    "speed",
+    "full_duplex",
+    "up",
+    "enable",
+    "poe_mode",
+    "poe_enable",
+    "poe_power",
+    "portconf_id",
+    "is_uplink",
+    "rx_bytes",
+    "tx_bytes",
+    "rx_errors",
+    "tx_errors",
+    "stp_state",
+    "native_networkconf_id",
+    "tagged_vlan_mgmt",
+    "forward",
+    "excluded_networkconf_ids",
+    "network_name",
+    "op_mode",
+    "isolation",
+    "port_security_enabled",
+    "port_security_mac_address",
+    "last_connection.{mac,ip,connected,last_seen}",
+];
+const PORT_OVERRIDE_FIELDS: &[&str] = &[
+    "port_idx",
+    "name",
+    "portconf_id",
+    "poe_mode",
+    "forward",
+    "native_networkconf_id",
+    "tagged_networkconf_ids",
+    "tagged_vlan_mgmt",
+    "excluded_networkconf_ids",
+    "op_mode",
+    "mirror_port_idx",
+    "isolation",
+    "autoneg",
+    "speed",
+    "full_duplex",
+    "port_security_enabled",
+    "port_security_mac_address",
+];
+const PORT_PROFILE_FIELDS: &[&str] = &[
+    "_id",
+    "name",
+    "forward",
+    "native_networkconf_id",
+    "tagged_networkconf_ids",
+    "poe_mode",
+    "isolation",
+    "stormctrl_bcast_enabled",
+    "stormctrl_mcast_enabled",
+    "stormctrl_ucast_enabled",
+    "tagged_vlan_mgmt",
+    "excluded_networkconf_ids",
+    "op_mode",
+    "autoneg",
+    "speed",
+    "full_duplex",
+    "dot1x_ctrl",
+    "port_security_enabled",
+    "port_security_mac_address",
+];
+const NETWORKCONF_FIELDS: &[&str] = &[
+    "_id",
+    "name",
+    "purpose",
+    "vlan",
+    "vlan_enabled",
+    "enabled",
+    "ip_subnet",
+    "dhcpd_enabled",
+    "networkgroup",
+    "is_nat",
+    "vpn_type",
+    "domain_name",
+    "firewall_zone_id",
+    "internet_access_enabled",
+    "network_isolation_enabled",
+];
+const KNOWN_CLIENT_FIELDS: &[&str] = &[
+    "_id",
+    "mac",
+    "name",
+    "hostname",
+    "use_fixedip",
+    "fixed_ip",
+    "network_id",
+    "local_dns_record",
+    "noted",
+    "last_seen",
+    "oui",
+    "note",
+    "blocked",
+    "is_wired",
+    "is_guest",
+    "virtual_network_override_enabled",
+    "virtual_network_override_id",
+    "local_dns_record_enabled",
+    "last_ip",
+];
+const HOST_FIELDS: &[&str] = &[
+    "id",
+    "hardwareId",
+    "type",
+    "ipAddress",
+    "owner",
+    "isBlocked",
+    "registrationTime",
+    "lastConnectionStateChange",
+    "latestBackupTime",
+    "reportedState.{hostname,name,state,version,ip}",
+];
+const ISP_FIELDS: &[&str] = &[
+    "metricType",
+    "hostId",
+    "siteId",
+    "periods.{metricTime,version}",
+    "periods.data.wan.*",
+];
 
 pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
     // 1. list_consoles
@@ -25,10 +279,10 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             Box::pin(async move {
                 if c.has_cloud() {
                     let payload = c.cloud_get("/hosts", None).await?;
-                    return Ok(payload);
+                    return Ok(project_page(payload, HOST_FIELDS));
                 }
                 let info = c.integration_get("/info", None).await?;
-                Ok(json!({ "mode": "local", "info": info }))
+                Ok(json!({ "mode": "local", "info": project(info, INFO_FIELDS) }))
             })
         },
     );
@@ -47,9 +301,10 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     c.integration_get("/sites", None),
                     c.integration_get("/info", None)
                 )?;
+                let site_list = sites.get("data").cloned().unwrap_or(sites);
                 Ok(json!({
                     "applicationVersion": info.get("applicationVersion"),
-                    "sites": sites.get("data").cloned().unwrap_or(sites)
+                    "sites": project(site_list, SITE_FIELDS)
                 }))
             })
         },
@@ -67,8 +322,10 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             Box::pin(async move {
                 let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
                 let params = page_params(&args)?;
-                c.integration_get(&format!("/sites/{}/devices", encode(&sid)), Some(&params))
-                    .await
+                let raw = c
+                    .integration_get(&format!("/sites/{}/devices", encode(&sid)), Some(&params))
+                    .await?;
+                Ok(project_page(raw, DEVICE_FIELDS))
             })
         },
     );
@@ -93,11 +350,13 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             Box::pin(async move {
                 let did = validate_id(req_str(&args, "device_id")?, "device_id")?;
                 let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
-                c.integration_get(
-                    &format!("/sites/{}/devices/{}", encode(&sid), encode(&did)),
-                    None,
-                )
-                .await
+                let raw = c
+                    .integration_get(
+                        &format!("/sites/{}/devices/{}", encode(&sid), encode(&did)),
+                        None,
+                    )
+                    .await?;
+                Ok(project_page(raw, DEVICE_FIELDS))
             })
         },
     );
@@ -122,15 +381,17 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             Box::pin(async move {
                 let did = validate_id(req_str(&args, "device_id")?, "device_id")?;
                 let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
-                c.integration_get(
-                    &format!(
-                        "/sites/{}/devices/{}/statistics/latest",
-                        encode(&sid),
-                        encode(&did)
-                    ),
-                    None,
-                )
-                .await
+                let raw = c
+                    .integration_get(
+                        &format!(
+                            "/sites/{}/devices/{}/statistics/latest",
+                            encode(&sid),
+                            encode(&did)
+                        ),
+                        None,
+                    )
+                    .await?;
+                Ok(project_page(raw, DEVICE_STATS_FIELDS))
             })
         },
     );
@@ -147,8 +408,10 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             Box::pin(async move {
                 let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
                 let params = page_params(&args)?;
-                c.integration_get(&format!("/sites/{}/clients", encode(&sid)), Some(&params))
-                    .await
+                let raw = c
+                    .integration_get(&format!("/sites/{}/clients", encode(&sid)), Some(&params))
+                    .await?;
+                Ok(project_page(raw, CLIENT_FIELDS))
             })
         },
     );
@@ -173,11 +436,13 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             Box::pin(async move {
                 let clid = validate_id(req_str(&args, "client_id")?, "client_id")?;
                 let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
-                c.integration_get(
-                    &format!("/sites/{}/clients/{}", encode(&sid), encode(&clid)),
-                    None,
-                )
-                .await
+                let raw = c
+                    .integration_get(
+                        &format!("/sites/{}/clients/{}", encode(&sid), encode(&clid)),
+                        None,
+                    )
+                    .await?;
+                Ok(project_page(raw, CLIENT_FIELDS))
             })
         },
     );
@@ -194,8 +459,10 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             Box::pin(async move {
                 let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
                 let params = page_params(&args)?;
-                c.integration_get(&format!("/sites/{}/networks", encode(&sid)), Some(&params))
-                    .await
+                let raw = c
+                    .integration_get(&format!("/sites/{}/networks", encode(&sid)), Some(&params))
+                    .await?;
+                Ok(project_page(raw, NETWORK_FIELDS))
             })
         },
     );
@@ -212,11 +479,13 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             Box::pin(async move {
                 let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
                 let params = page_params(&args)?;
-                c.integration_get(
-                    &format!("/sites/{}/wifi/broadcasts", encode(&sid)),
-                    Some(&params),
-                )
-                .await
+                let raw = c
+                    .integration_get(
+                        &format!("/sites/{}/wifi/broadcasts", encode(&sid)),
+                        Some(&params),
+                    )
+                    .await?;
+                Ok(project_page(raw, WIFI_FIELDS))
             })
         },
     );
@@ -233,11 +502,13 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             Box::pin(async move {
                 let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
                 let params = page_params(&args)?;
-                c.integration_get(
-                    &format!("/sites/{}/firewall/zones", encode(&sid)),
-                    Some(&params),
-                )
-                .await
+                let raw = c
+                    .integration_get(
+                        &format!("/sites/{}/firewall/zones", encode(&sid)),
+                        Some(&params),
+                    )
+                    .await?;
+                Ok(project_page(raw, ZONE_FIELDS))
             })
         },
     );
@@ -264,12 +535,13 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
                 let params = page_params(&args)?;
                 if !opt_bool_or(&args, "user_defined_only", false)? {
-                    return c
+                    let raw = c
                         .integration_get(
                             &format!("/sites/{}/firewall/policies", encode(&sid)),
                             Some(&params),
                         )
-                        .await;
+                        .await?;
+                    return Ok(project_page(raw, POLICY_FIELDS));
                 }
                 // Filter first, then cut the page. Otherwise a policy on a later page looks missing.
                 let own = |p: &Value| p["metadata"]["origin"] == "USER_DEFINED";
@@ -278,7 +550,12 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     Ok(opt_i64(&args, key)?.unwrap_or(default) as usize)
                 };
                 let (offset, limit) = (number("offset", 0)?, number("limit", 100)?);
-                let data: Vec<&Value> = all.iter().skip(offset).take(limit).collect();
+                let data: Vec<Value> = all
+                    .iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|p| project(p.clone(), POLICY_FIELDS))
+                    .collect();
                 Ok(json!({
                     "offset": offset,
                     "limit": limit,
@@ -310,11 +587,13 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             Box::pin(async move {
                 let pid = validate_id(req_str(&args, "policy_id")?, "policy_id")?;
                 let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
-                c.integration_get(
-                    &format!("/sites/{}/firewall/policies/{}", encode(&sid), encode(&pid)),
-                    None,
-                )
-                .await
+                let raw = c
+                    .integration_get(
+                        &format!("/sites/{}/firewall/policies/{}", encode(&sid), encode(&pid)),
+                        None,
+                    )
+                    .await?;
+                Ok(project_page(raw, POLICY_FIELDS))
             })
         },
     );
@@ -331,8 +610,10 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             Box::pin(async move {
                 let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
                 let params = page_params(&args)?;
-                c.integration_get(&format!("/sites/{}/acl-rules", encode(&sid)), Some(&params))
-                    .await
+                let raw = c
+                    .integration_get(&format!("/sites/{}/acl-rules", encode(&sid)), Some(&params))
+                    .await?;
+                Ok(project_page(raw, ACL_FIELDS))
             })
         },
     );
@@ -349,11 +630,13 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             Box::pin(async move {
                 let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
                 let params = page_params(&args)?;
-                c.integration_get(
-                    &format!("/sites/{}/dns/policies", encode(&sid)),
-                    Some(&params),
-                )
-                .await
+                let raw = c
+                    .integration_get(
+                        &format!("/sites/{}/dns/policies", encode(&sid)),
+                        Some(&params),
+                    )
+                    .await?;
+                Ok(project_page(raw, DNS_FIELDS))
             })
         },
     );
@@ -370,11 +653,13 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             Box::pin(async move {
                 let sid = c.resolve_site_id(opt_str(&args, "site_id")?).await?;
                 let params = page_params(&args)?;
-                c.integration_get(
-                    &format!("/sites/{}/traffic-matching-lists", encode(&sid)),
-                    Some(&params),
-                )
-                .await
+                let raw = c
+                    .integration_get(
+                        &format!("/sites/{}/traffic-matching-lists", encode(&sid)),
+                        Some(&params),
+                    )
+                    .await?;
+                Ok(project_page(raw, TRAFFIC_LIST_FIELDS))
             })
         },
     );
@@ -405,7 +690,11 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     c.integration_get(&p_srv, None),
                     c.integration_get(&p_tun, None)
                 )?;
-                Ok(json!({ "wans": wans, "vpnServers": servers, "siteToSiteTunnels": tunnels }))
+                Ok(json!({
+                    "wans": project_page(wans, WAN_AND_VPN_FIELDS),
+                    "vpnServers": project_page(servers, WAN_AND_VPN_FIELDS),
+                    "siteToSiteTunnels": project_page(tunnels, WAN_AND_VPN_FIELDS)
+                }))
             })
         },
     );
@@ -458,7 +747,8 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 } else {
                     Some(params.as_slice())
                 };
-                c.cloud_get(&format!("/ea/isp-metrics/{mt}"), q).await
+                let raw = c.cloud_get(&format!("/ea/isp-metrics/{mt}"), q).await?;
+                Ok(project_page(raw, ISP_FIELDS))
             })
         },
     );
@@ -502,12 +792,14 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let Some(dev) = find_device(devices, &target) else {
                     return Err(McpError::NotFound(format!("Switch not found: {target}")));
                 };
+                let ports = dev.get("port_table").cloned().unwrap_or(json!([]));
+                let overrides = dev.get("port_overrides").cloned().unwrap_or(json!([]));
                 Ok(json!({
                     "device": dev.get("name"),
                     "mac": dev.get("mac"),
                     "model": dev.get("model"),
-                    "port_table": dev.get("port_table").cloned().unwrap_or(json!([])),
-                    "port_overrides": dev.get("port_overrides").cloned().unwrap_or(json!([]))
+                    "port_table": project(ports, PORT_FIELDS),
+                    "port_overrides": project(overrides, PORT_OVERRIDE_FIELDS)
                 }))
             })
         },
@@ -534,9 +826,11 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     c.local_request(Method::GET, &p_prof, None, None),
                     c.local_request(Method::GET, &p_net, None, None)
                 )?;
+                let profile_list = profiles.get("data").cloned().unwrap_or(profiles);
+                let network_list = networks.get("data").cloned().unwrap_or(networks);
                 Ok(json!({
-                    "port_profiles": profiles.get("data").cloned().unwrap_or(profiles),
-                    "networks": networks.get("data").cloned().unwrap_or(networks)
+                    "port_profiles": project(profile_list, PORT_PROFILE_FIELDS),
+                    "networks": project(network_list, NETWORKCONF_FIELDS)
                 }))
             })
         },
@@ -576,10 +870,12 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let filtered: Vec<Value> = if fixed_only {
                     list.iter()
                         .filter(|u| u.get("use_fixedip").and_then(|b| b.as_bool()) == Some(true))
-                        .cloned()
+                        .map(|u| project(u.clone(), KNOWN_CLIENT_FIELDS))
                         .collect()
                 } else {
-                    list.clone()
+                    list.iter()
+                        .map(|u| project(u.clone(), KNOWN_CLIENT_FIELDS))
+                        .collect()
                 };
                 Ok(json!({ "count": filtered.len(), "clients": filtered }))
             })

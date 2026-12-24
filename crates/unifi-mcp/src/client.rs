@@ -20,6 +20,7 @@ const DEFAULT_PROTECTED_KEYWORDS: &[&str] = &[
 pub struct UniFiClient {
     local_base_url: Option<String>,
     local_api_key: Option<String>,
+    cloud_base_url: String,
     cloud_api_key: Option<String>,
     default_site_id: Option<String>,
     default_site_ref: String,
@@ -72,6 +73,7 @@ impl UniFiClient {
         Ok(Self {
             local_base_url,
             local_api_key,
+            cloud_base_url: CLOUD_API_BASE.to_string(),
             cloud_api_key,
             default_site_id,
             default_site_ref,
@@ -99,6 +101,7 @@ impl UniFiClient {
         Self {
             local_base_url: Some(local_base_url.trim_end_matches('/').to_string()),
             local_api_key: Some(local_api_key.to_string()),
+            cloud_base_url: CLOUD_API_BASE.to_string(),
             cloud_api_key: None,
             default_site_id: Some("site-default-001".to_string()),
             default_site_ref: "default".to_string(),
@@ -110,6 +113,15 @@ impl UniFiClient {
             http_cloud: http,
             audit: AuditLogger::new("unifi-mcp"),
         }
+    }
+
+    /// The gateway and Site Manager on one fake upstream.
+    #[allow(dead_code)]
+    pub fn new_for_test_with_cloud(base_url: String) -> Self {
+        let mut client = Self::new_for_test(base_url.clone(), "example-unifi-key");
+        client.cloud_base_url = base_url;
+        client.cloud_api_key = Some("example-cloud-key".to_string());
+        client
     }
 
     pub fn has_local(&self) -> bool {
@@ -175,7 +187,7 @@ impl UniFiClient {
                 "UNIFI_API_KEY is not configured for Site Manager cloud requests".to_string(),
             ));
         };
-        let url = format!("{CLOUD_API_BASE}{path}");
+        let url = format!("{}{path}", self.cloud_base_url);
         let mut req = self
             .http_cloud
             .get(&url)

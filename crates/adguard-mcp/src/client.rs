@@ -107,6 +107,12 @@ impl AdGuardClient {
         if text.trim().is_empty() {
             return Ok(serde_json::json!({ "ok": true }));
         }
+        if text.trim_start().starts_with('<') {
+            return Err(McpError::Upstream {
+                status: 502,
+                message: format!("AdGuard Home {path} answered with a web page, not with data"),
+            });
+        }
         serde_json::from_str(&text)
             .or_else(|_| Ok(serde_json::json!({ "ok": true, "raw": text.trim() })))
     }

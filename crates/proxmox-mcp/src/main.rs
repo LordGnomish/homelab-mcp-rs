@@ -36,6 +36,7 @@ mod tests {
     use mcp_core::audit::AuditLogger;
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::server::HealthProbe;
+    use mcp_core::test_support::{assert_answers, MarkedUpstream, R5_SECRET_MARKER as MARKER};
     use serde_json::{json, Value};
 
     use crate::SERVICE_NAME;
@@ -547,5 +548,184 @@ mod tests {
         tools::register_all(&mut reg, client);
         mcp_core::test_support::assert_all_tools_enforce_schema(crate::SERVICE_NAME, &reg, &hits)
             .await;
+    }
+
+    fn marked_answer(path: &str) -> Value {
+        const UPID: &str = "UPID:pve01:00001234:00005678:65F00000:qmstart:100:root@pam:";
+        let path = path.trim_start_matches("/api2/json");
+        let data = match path.trim_start_matches("/nodes/pve01") {
+            "/version" => json!({ "version": "9.1.1", "release": "9.1", "repoid": "abcdef12" }),
+            "/cluster/status" => {
+                json!([{ "type": "node", "name": "pve01", "online": 1, "ip": "192.0.2.10" }])
+            }
+            "/nodes" => json!([{ "node": "pve01", "status": "online", "maxmem": 64 }]),
+            "/status" => json!({
+                "uptime": 5, "loadavg": ["0.1", "0.2", "0.3"],
+                "cpuinfo": { "model": "Example CPU", "cpus": 16 },
+                "memory": { "total": 64, "used": 32 }, "rootfs": { "total": 10, "avail": 6 },
+                "current-kernel": { "release": "6.14" }
+            }),
+            "/qemu" => json!([{ "vmid": 100, "name": "nas", "status": "running", "tags": "home" }]),
+            "/lxc" => json!([{ "vmid": 104, "name": "hub", "status": "running", "maxswap": 2 }]),
+            "/qemu/100/status/current" => json!({
+                "vmid": 100, "status": "running", "qmpstatus": "paused", "lock": "backup",
+                "template": 1, "tags": "home", "ha": { "managed": 1, "state": "started" }
+            }),
+            "/lxc/104/status/current" => {
+                json!({ "vmid": 104, "status": "running", "swap": 1, "maxswap": 2 })
+            }
+            "/qemu/100/config" => json!({
+                "name": "nas", "cores": 4, "startup": "order=1", "lock": "backup", "parent": "before-update",
+                "cpulimit": 2, "template": 1, "description": format!("Login: me\nPassword: {MARKER}"),
+                "net0": "virtio=BC:24:11:00:00:01", "net4": "virtio=BC:24:11:00:00:05",
+                "scsi0": "tank:vm-100-disk-0", "scsi12": "tank:vm-100-disk-12", "virtio2": "tank:vm-100-disk-2",
+                "sata1": "tank:vm-100-disk-3", "unused0": "tank:vm-100-disk-4", "ipconfig1": "ip=dhcp",
+                "hostpci0": "0000:01:00.0", "usb0": "host=10c4:ea60",
+                "args": format!("-object secret,data={MARKER}"),
+                "cicustom": format!("user=local:snippets/{MARKER}.yml"),
+                "cipassword": MARKER, "sshkeys": MARKER, "hookscript": MARKER
+            }),
+            "/lxc/104/config" => json!({
+                "hostname": "hub", "unprivileged": 1, "lock": "backup", "parent": "before-update",
+                "description": format!("https://192.0.2.7/ API key: {MARKER}"),
+                "net4": "name=eth4", "mp0": "/tank/a,mp=/a", "mp9": "/tank/b,mp=/b", "dev0": "/dev/ttyUSB0",
+                "env": format!("DB={MARKER}"), "entrypoint": MARKER, "hookscript": MARKER,
+                "lxc": [["lxc.environment", MARKER]]
+            }),
+            "/storage" => json!([{ "storage": "tank", "type": "zfspool", "used_fraction": 0.3 }]),
+            "/disks/zfs" => json!([{ "name": "tank", "health": "DEGRADED", "size": 1 }]),
+            "/disks/zfs/tank" => json!({
+                "name": "tank", "state": "DEGRADED",
+                "children": [{ "name": "mirror-0", "children": [{ "name": "sda", "state": "FAULTED", "cksum": 9 }] }]
+            }),
+            "/disks/list" => {
+                json!([{ "devpath": "/dev/sda", "wearout": 97, "health": "PASSED", "mounted": 1 }])
+            }
+            "/disks/smart" => json!({
+                "health": "PASSED", "wearout": 97,
+                "attributes": [{ "id": "5", "name": "Reallocated_Sector_Ct", "raw": "0", "threshold": 10 }]
+            }),
+            "/qemu/100/snapshot" => {
+                json!([
+                    { "name": "before-update", "snaptime": 1, "running": 1 },
+                    { "name": "b", "description": format!("root password: {MARKER}") }
+                ])
+            }
+            "/tasks" => json!([
+                { "upid": UPID, "type": "qmstart", "status": "OK" },
+                { "upid": UPID, "status": format!("command 'kvm -spice port=1,password={MARKER}' failed") }
+            ]),
+            path if path.ends_with("/log") => json!([
+                { "n": 1, "t": format!("mount -o username=me,password={MARKER},vers=3.0") },
+                { "n": 2, "t": "TASK OK" }
+            ]),
+            path if path.ends_with("/status") => json!({
+                "upid": UPID, "status": "stopped", "exitstatus": format!("start failed: token={MARKER}")
+            }),
+            _ => panic!("no answer for {path}"),
+        };
+        json!({ "data": data })
+    }
+
+    #[tokio::test]
+    async fn read_tools_show_their_fields_and_no_secret() {
+        let upstream = MarkedUpstream::spawn(marked_answer, &["children"]).await;
+        let client = Arc::new(ProxmoxClient::new_for_test(
+            upstream.base.clone(),
+            "mcp@pve!test",
+            "00000000-0000-0000-0000-000000000000",
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        let upid = "UPID:pve01:00001234:00005678:65F00000:qmstart:100:root@pam:";
+        assert_answers(
+            &reg,
+            &upstream,
+            &[
+                ("proxmox_get_cluster_status", json!({}), Some("/data")),
+                ("proxmox_list_nodes", json!({}), Some("/data")),
+                (
+                    "proxmox_get_node_status",
+                    json!({ "node": "pve01" }),
+                    Some("/data"),
+                ),
+                (
+                    "proxmox_list_vms",
+                    json!({ "node": "pve01" }),
+                    Some("/data"),
+                ),
+                (
+                    "proxmox_get_vm_status",
+                    json!({ "node": "pve01", "vmid": 100 }),
+                    Some("/data"),
+                ),
+                (
+                    "proxmox_get_vm_config",
+                    json!({ "node": "pve01", "vmid": 100 }),
+                    Some("/data"),
+                ),
+                (
+                    "proxmox_list_containers",
+                    json!({ "node": "pve01" }),
+                    Some("/data"),
+                ),
+                (
+                    "proxmox_get_container_status",
+                    json!({ "node": "pve01", "vmid": 104 }),
+                    Some("/data"),
+                ),
+                (
+                    "proxmox_get_container_config",
+                    json!({ "node": "pve01", "vmid": 104 }),
+                    Some("/data"),
+                ),
+                (
+                    "proxmox_list_storage",
+                    json!({ "node": "pve01" }),
+                    Some("/data"),
+                ),
+                (
+                    "proxmox_list_zfs_pools",
+                    json!({ "node": "pve01" }),
+                    Some("/data"),
+                ),
+                (
+                    "proxmox_get_zfs_pool_detail",
+                    json!({ "node": "pve01", "pool": "tank" }),
+                    Some("/data"),
+                ),
+                (
+                    "proxmox_list_disks",
+                    json!({ "node": "pve01" }),
+                    Some("/data"),
+                ),
+                (
+                    "proxmox_get_disk_smart",
+                    json!({ "node": "pve01", "disk": "/dev/sda" }),
+                    Some("/data"),
+                ),
+                (
+                    "proxmox_list_snapshots",
+                    json!({ "node": "pve01", "guest_type": "qemu", "vmid": 100 }),
+                    Some("/data"),
+                ),
+                (
+                    "proxmox_list_tasks",
+                    json!({ "node": "pve01" }),
+                    Some("/data"),
+                ),
+                (
+                    "proxmox_get_task_status",
+                    json!({ "node": "pve01", "upid": upid }),
+                    Some("/data"),
+                ),
+                (
+                    "proxmox_get_task_log",
+                    json!({ "node": "pve01", "upid": upid }),
+                    Some("/data"),
+                ),
+            ],
+        )
+        .await;
     }
 }

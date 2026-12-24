@@ -3,6 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
+use mcp_core::project::{project, project_named_list};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::{validate_no_control_chars, validate_positive_i64};
 use reqwest::Method;
@@ -10,6 +11,24 @@ use serde_json::{json, Value};
 use urlencoding::encode;
 
 use crate::client::{normalize_webdav_path, NextcloudClient};
+
+fn project_ocs(raw: Value, data_fields: &[&str]) -> Value {
+    let meta = ["ocs.meta.{status,statuscode,message,totalitems,itemsperpage}"];
+    project_named_list(raw, "ocs.data", data_fields, &meta)
+}
+
+/// `protected` says whether a link has a password. A link has no receiver, so `share_with` is empty.
+fn describe_links(raw: &mut Value) {
+    let shares = raw.pointer_mut("/ocs/data").and_then(Value::as_array_mut);
+    for share in shares.into_iter().flatten() {
+        if share.get("password").is_some() {
+            share["protected"] = json!(share["password"].as_str().is_some_and(|p| !p.is_empty()));
+        }
+        if share["share_type"] == 3 {
+            share["share_with"] = Value::Null;
+        }
+    }
+}
 
 fn validate_date_ymd(raw: &str, field: &str) -> Result<String, McpError> {
     let trimmed = raw.trim();
@@ -44,7 +63,20 @@ impl ToolHandler for StatusTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        self.0.get_status().await
+        let raw = self.0.get_status().await?;
+        Ok(project(
+            raw,
+            &[
+                "installed",
+                "maintenance",
+                "needsDbUpgrade",
+                "version",
+                "versionstring",
+                "edition",
+                "productname",
+                "extendedSupport",
+            ],
+        ))
     }
 }
 
@@ -64,14 +96,26 @@ impl ToolHandler for ServerInfoTool {
     }
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
-        self.0
+        let raw = self
+            .0
             .ocs_request(
                 Method::GET,
                 "/ocs/v2.php/apps/serverinfo/api/v1/info",
                 &[],
                 None,
             )
-            .await
+            .await?;
+        Ok(project_ocs(
+            raw,
+            &[
+                "nextcloud.{system,storage,shares}.*",
+                "nextcloud.system.{apps,update}.*",
+                "nextcloud.system.apps.app_updates.*",
+                "server.webserver",
+                "server.{php,database}.*",
+                "activeUsers.*",
+            ],
+        ))
     }
 }
 
@@ -131,7 +175,8 @@ impl ToolHandler for SearchFilesTool {
             return Err(McpError::Validation("term must not be empty".to_string()));
         }
         let limit = opt_i64(&args, "limit")?.unwrap_or(25).clamp(1, 100);
-        self.0
+        let raw = self
+            .0
             .ocs_request(
                 Method::GET,
                 "/ocs/v2.php/search/providers/files/search",
@@ -141,7 +186,17 @@ impl ToolHandler for SearchFilesTool {
                 ],
                 None,
             )
-            .await
+            .await?;
+        Ok(project_ocs(
+            raw,
+            &[
+                "name",
+                "isPaginated",
+                "cursor",
+                "entries.{title,subline,resourceUrl,icon,rounded}",
+                "entries.attributes.{fileId,path}",
+            ],
+        ))
     }
 }
 
@@ -207,14 +262,42 @@ impl ToolHandler for ListSharesTool {
         if opt_bool_or(&args, "subfiles", false)? {
             query.push(("subfiles".to_string(), "true".to_string()));
         }
-        self.0
+        let mut raw = self
+            .0
             .ocs_request(
                 Method::GET,
                 "/ocs/v2.php/apps/files_sharing/api/v1/shares",
                 &query,
                 None,
             )
-            .await
+            .await?;
+        describe_links(&mut raw);
+        Ok(project_ocs(
+            raw,
+            &[
+                "id",
+                "share_type",
+                "uid_owner",
+                "displayname_owner",
+                "permissions",
+                "stime",
+                "expiration",
+                "uid_file_owner",
+                "path",
+                "item_type",
+                "mimetype",
+                "storage_id",
+                "file_source",
+                "file_target",
+                "share_with",
+                "share_with_displayname",
+                "protected",
+                "note",
+                "label",
+                "mail_send",
+                "hide_download",
+            ],
+        ))
     }
 }
 
@@ -247,9 +330,11 @@ impl ToolHandler for ListAppsTool {
             }
             query.push(("filter".to_string(), filter.to_string()));
         }
-        self.0
+        let raw = self
+            .0
             .ocs_request(Method::GET, "/ocs/v1.php/cloud/apps", &query, None)
-            .await
+            .await?;
+        Ok(project_ocs(raw, &["apps"]))
     }
 }
 
@@ -298,9 +383,11 @@ impl ToolHandler for ListUsersTool {
             }
             query.push(("offset".to_string(), offset.to_string()));
         }
-        self.0
+        let raw = self
+            .0
             .ocs_request(Method::GET, "/ocs/v1.php/cloud/users", &query, None)
-            .await
+            .await?;
+        Ok(project_ocs(raw, &["users"]))
     }
 }
 
@@ -335,7 +422,22 @@ impl ToolHandler for GetQuotaTool {
             ));
         }
         let path = format!("/ocs/v1.php/cloud/users/{}", encode(&user));
-        self.0.ocs_request(Method::GET, &path, &[], None).await
+        let raw = self.0.ocs_request(Method::GET, &path, &[], None).await?;
+        Ok(project_ocs(
+            raw,
+            &[
+                "id",
+                "enabled",
+                "email",
+                "displayname",
+                "quota.{free,used,total,relative,quota}",
+                "groups",
+                "language",
+                "locale",
+                "backend",
+                "lastLogin",
+            ],
+        ))
     }
 }
 

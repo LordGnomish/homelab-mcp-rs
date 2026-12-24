@@ -6,18 +6,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SENSITIVE_KEY_FRAGMENTS: &[&str] = &[
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "api_key",
-    "apikey",
-    "authorization",
-    "cookie",
-    "credential",
-    "private_key",
-];
+use crate::project::{field_is_secret, hide_secrets_in_text, REDACTED};
 
 #[derive(Debug, Clone)]
 pub struct AuditLogger {
@@ -56,15 +45,16 @@ impl AuditLogger {
         }
     }
 
-    /// Recursively redact any JSON object fields whose keys look sensitive.
+    /// Hides the same fields as an answer does, and the secrets inside of texts.
     pub fn redact_value(value: &Value) -> Value {
         match value {
             Value::Object(map) => {
                 let mut out = Map::with_capacity(map.len());
                 for (k, v) in map {
-                    let lower = k.to_ascii_lowercase();
-                    if SENSITIVE_KEY_FRAGMENTS.iter().any(|f| lower.contains(f)) {
-                        out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                    // A `code` in a call opens a lock. In an answer it is the number of an error.
+                    let is_code = k.eq_ignore_ascii_case("code");
+                    if field_is_secret(if is_code { "pin" } else { k }, v) {
+                        out.insert(k.clone(), Value::String(REDACTED.to_string()));
                     } else {
                         out.insert(k.clone(), Self::redact_value(v));
                     }
@@ -72,6 +62,7 @@ impl AuditLogger {
                 Value::Object(out)
             }
             Value::Array(items) => Value::Array(items.iter().map(Self::redact_value).collect()),
+            Value::String(text) => Value::String(hide_secrets_in_text(text)),
             other => other.clone(),
         }
     }
