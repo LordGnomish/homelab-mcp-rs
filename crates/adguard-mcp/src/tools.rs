@@ -611,12 +611,12 @@ impl ToolHandler for AddCustomRuleTool {
         }
 
         let _turn = USER_RULES.lock().await;
-        let status = self
+        let mut status = self
             .0
             .request(Method::GET, "/control/filtering/status", &[], None)
             .await?;
         // The call below replaces the whole list. `null` is an empty one, anything else is unknown.
-        let listed = status.get("user_rules").cloned();
+        let listed = status.get_mut("user_rules").map(Value::take);
         let mut rules = listed
             .and_then(|list| serde_json::from_value::<Option<Vec<String>>>(list).ok())
             .ok_or_else(|| {

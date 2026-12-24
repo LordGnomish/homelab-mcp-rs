@@ -3,6 +3,7 @@ use mcp_core::audit::AuditLogger;
 use mcp_core::error::McpError;
 use mcp_core::server::HealthProbe;
 use mcp_core::tls::build_http_client;
+use mcp_core::upstream::{kind_for_method, send_json, CallKind, Good};
 use reqwest::Method;
 use serde_json::Value;
 
@@ -70,6 +71,10 @@ impl ImmichClient {
         body: Option<&Value>,
     ) -> Result<Value, McpError> {
         let url = format!("{}{path}", self.base_url);
+        let kind = match path.starts_with("/api/search/") {
+            true => CallKind::Read,
+            false => kind_for_method(&method),
+        };
         let mut req = self
             .http
             .request(method, &url)
@@ -81,21 +86,11 @@ impl ImmichClient {
             req = req.json(payload);
         }
 
-        let sent = req.send().await;
-        let resp = sent.map_err(|e| McpError::no_answer("Immich", &e))?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: text.chars().take(400).collect(),
-            });
-        }
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_str(&text)
-            .map_err(|e| McpError::Internal(format!("Invalid Immich JSON response: {e}")))
+        let good = Good {
+            empty: Some(Value::Null),
+            text: None,
+        };
+        send_json("Immich", req, kind, good).await
     }
 }
 

@@ -3,8 +3,10 @@ use std::sync::OnceLock;
 use async_trait::async_trait;
 use mcp_core::audit::{old_value, AuditLogger};
 use mcp_core::error::McpError;
+use mcp_core::project::unpack;
 use mcp_core::server::HealthProbe;
 use mcp_core::tls::build_http_client;
+use mcp_core::upstream::{kind_for_method, send_json, Good};
 use regex::Regex;
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -136,6 +138,7 @@ impl ProxmoxClient {
         }
 
         let url = format!("{}/api2/json{}", self.base_url, path);
+        let kind = kind_for_method(&method);
         let mut req = self
             .http
             .request(method, &url)
@@ -149,30 +152,8 @@ impl ProxmoxClient {
             req = req.form(form);
         }
 
-        let sent = req.send().await;
-        let resp = sent.map_err(|e| McpError::no_answer("Proxmox", &e))?;
-
-        let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
-
-        if !status.is_success() {
-            let excerpt: String = body_text.chars().take(240).collect();
-            return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: if excerpt.is_empty() {
-                    status.canonical_reason().unwrap_or("error").to_string()
-                } else {
-                    excerpt
-                },
-            });
-        }
-
-        let parsed: Value = serde_json::from_str(&body_text).map_err(|_| McpError::Upstream {
-            status: 502,
-            message: "Invalid JSON response from Proxmox API".to_string(),
-        })?;
-
-        Ok(parsed.get("data").cloned().unwrap_or(parsed))
+        let answer = send_json("Proxmox", req, kind, Good::default()).await?;
+        Ok(unpack(answer, "data"))
     }
 
     pub async fn get(

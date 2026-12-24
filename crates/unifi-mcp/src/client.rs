@@ -3,6 +3,7 @@ use mcp_core::audit::AuditLogger;
 use mcp_core::error::McpError;
 use mcp_core::server::HealthProbe;
 use mcp_core::tls::build_http_client;
+use mcp_core::upstream::{kind_for_method, send_json, CallKind, Good};
 use reqwest::Method;
 use serde_json::Value;
 
@@ -163,6 +164,7 @@ impl UniFiClient {
     ) -> Result<Value, McpError> {
         let (base, key) = self.require_local("local_request")?;
         let url = format!("{base}{path}");
+        let kind = kind_for_method(&method);
         let mut req = self
             .http_local
             .request(method, &url)
@@ -174,7 +176,7 @@ impl UniFiClient {
         if let Some(body) = json_body {
             req = req.json(body);
         }
-        send_json(req).await
+        gateway_json(req, kind).await
     }
 
     pub async fn cloud_get(
@@ -196,7 +198,7 @@ impl UniFiClient {
         if let Some(q) = query {
             req = req.query(q);
         }
-        send_json(req).await
+        gateway_json(req, CallKind::Read).await
     }
 
     pub async fn integration_get(
@@ -231,38 +233,16 @@ impl UniFiClient {
     }
 }
 
-/// What to say when no complete answer came. The address of the gateway stays out of it.
-fn no_answer(e: reqwest::Error) -> McpError {
-    McpError::no_answer("the gateway", &e)
-}
-
-async fn send_json(req: reqwest::RequestBuilder) -> Result<Value, McpError> {
-    let resp = req.send().await.map_err(no_answer)?;
-    let status = resp.status();
-    let body = resp.text().await;
-    if !status.is_success() {
-        let excerpt: String = body.unwrap_or_default().chars().take(240).collect();
-        return Err(McpError::Upstream {
-            status: status.as_u16(),
-            message: if excerpt.is_empty() {
-                status.canonical_reason().unwrap_or("error").to_string()
-            } else {
-                excerpt
-            },
-        });
-    }
-    let text = body.map_err(no_answer)?;
-    if text.trim().is_empty() {
-        return Ok(serde_json::json!({ "ok": true }));
-    }
-    let answer: Value = serde_json::from_str(&text).map_err(|_| McpError::Upstream {
-        status: 502,
-        message: "Invalid JSON response from UniFi API".to_string(),
-    })?;
+async fn gateway_json(req: reqwest::RequestBuilder, kind: CallKind) -> Result<Value, McpError> {
+    let good = Good {
+        empty: Some(serde_json::json!({ "ok": true })),
+        text: None,
+    };
+    let answer = send_json("the gateway", req, kind, good).await?;
     // The older part of the API can say no inside a 200.
     if answer.pointer("/meta/rc").and_then(Value::as_str) == Some("error") {
         return Err(McpError::Upstream {
-            status: status.as_u16(),
+            status: 200,
             message: format!("the gateway refused: {}", answer["meta"]["msg"]),
         });
     }

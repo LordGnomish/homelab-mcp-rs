@@ -32,7 +32,9 @@ mod tests {
     use axum::routing::{get, post, put};
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
-    use mcp_core::test_support::{assert_answers, MarkedUpstream};
+    use mcp_core::test_support::{
+        assert_answers, assert_broken_answers, assert_health, BrokenUpstream, MarkedUpstream,
+    };
     use serde_json::{json, Value};
 
     use immich_mcp::client::ImmichClient;
@@ -202,5 +204,26 @@ mod tests {
             ],
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_broken_answer_is_an_error_and_no_write_follows() {
+        let upstream = BrokenUpstream::spawn().await;
+        let client = Arc::new(ImmichClient::new_for_test(
+            upstream.base.clone(),
+            "example-api-key",
+        ));
+        assert_health(&*client, &upstream, &[""]).await;
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        let id = "11111111-1111-4111-8111-111111111111";
+        let args = [
+            ("get_album", json!({ "album_id": id })),
+            (
+                "add_assets_to_album",
+                json!({ "album_id": id, "asset_ids": [id] }),
+            ),
+        ];
+        assert_broken_answers(&reg, &upstream, &args).await;
     }
 }

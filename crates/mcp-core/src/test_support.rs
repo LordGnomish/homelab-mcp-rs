@@ -9,11 +9,13 @@ use axum::response::IntoResponse;
 use axum::routing::any;
 use axum::{Json, Router};
 use serde_json::{json, Map, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 use crate::protocol::{JsonRpcRequest, ToolRegistry};
 use crate::read_only::{legacy_env_name, ENV_NAME};
+use crate::server::HealthProbe;
+use crate::upstream::{send_json, CallKind, Good};
 
 /// Stands in a fake upstream wherever a value must not reach an answer.
 pub const R5_SECRET_MARKER: &str = "R5SECRETMARKER9f3a";
@@ -667,17 +669,185 @@ async fn run_program(
 
 async fn ask(address: &str, method: &str, params: Value) -> Value {
     let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-    reqwest::Client::builder()
+    let req = reqwest::Client::builder()
         .no_proxy()
         .build()
         .expect("http client")
         .post(format!("http://{address}/mcp"))
         .bearer_auth("example-token")
-        .json(&request)
-        .send()
-        .await
-        .expect("answer")
-        .json()
+        .json(&request);
+    send_json("the program", req, CallKind::Read, Good::default())
         .await
         .expect("json answer")
+}
+
+/// A fake upstream that gives every request the same bytes and closes the connection.
+pub struct BrokenUpstream {
+    pub base: String,
+    reply: Arc<Mutex<String>>,
+    methods: Arc<Mutex<Vec<String>>>,
+}
+
+impl BrokenUpstream {
+    pub async fn spawn() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fake");
+        let base = format!("http://{}", listener.local_addr().expect("local_addr"));
+        let upstream = Self {
+            base,
+            reply: Arc::default(),
+            methods: Arc::default(),
+        };
+        let (reply, methods) = (Arc::clone(&upstream.reply), Arc::clone(&upstream.methods));
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let (reply, methods) = (reply.lock().unwrap().clone(), Arc::clone(&methods));
+                tokio::spawn(async move {
+                    let mut socket = BufReader::new(socket);
+                    let (mut line, mut length) = (String::new(), 0);
+                    socket.read_line(&mut line).await.expect("request");
+                    if line.is_empty() {
+                        return; // the caller has gone before it asked
+                    }
+                    let method = line.split(' ').next().unwrap_or_default();
+                    methods.lock().unwrap().push(method.to_string());
+                    while !line.trim().is_empty() {
+                        line.clear();
+                        socket.read_line(&mut line).await.expect("header");
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = value.trim().parse().expect("length");
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    socket.read_exact(&mut body).await.expect("body");
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        upstream
+    }
+
+    fn answer_with(&self, reply: &str) {
+        *self.reply.lock().unwrap() = reply.to_string();
+        self.methods.lock().unwrap().clear();
+    }
+
+    fn methods(&self) -> Vec<String> {
+        self.methods.lock().unwrap().clone()
+    }
+}
+
+fn reply(header: &str, body: &str) -> String {
+    format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{header}\r\n\r\n{body}")
+}
+
+fn whole(body: &str) -> String {
+    reply(&format!("Content-Length: {}", body.len()), body)
+}
+
+pub const WEB_PAGE: &str = "<!doctype html><title>Sign in</title>";
+
+/// A server is healthy if its upstream answers with data, or with one of the `accepted` texts. One
+/// request is enough for that.
+pub async fn assert_health(probe: &impl HealthProbe, upstream: &BrokenUpstream, accepted: &[&str]) {
+    let [empty, text, page] = ["", "OK\n", WEB_PAGE].map(|text| accepted.contains(&text));
+    for (name, reply, healthy) in [
+        ("data", whole("{}"), true),
+        ("half the data", reply("Content-Length: 64", "{"), false),
+        ("nothing", whole(""), empty),
+        ("a plain text", whole("OK\n"), text),
+        ("a web page", whole(WEB_PAGE), page),
+    ] {
+        upstream.answer_with(&reply);
+        assert_eq!(probe.check().await, (true, healthy), "{name}");
+        assert!(!healthy || upstream.methods().len() == 1, "{name}");
+    }
+}
+
+/// Tools that ask for several things: each says error if the answer at one of its paths is something
+/// else, also if the others are `good`.
+pub async fn assert_every_part_is_checked(
+    registry: impl Fn(String) -> ToolRegistry,
+    good: Value,
+    parts: &[(&str, &'static str)],
+) {
+    for (tool, path) in parts {
+        let (good, path) = (good.clone(), *path);
+        let app = Router::new().fallback(move |uri: Uri| async move {
+            match uri.path().ends_with(path) {
+                true => Json(json!({ "example": 1 })),
+                false => Json(good),
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fake");
+        let base = format!("http://{}", listener.local_addr().expect("local_addr"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let answer = registry(base).get(tool).unwrap().call(json!({})).await;
+        assert!(answer.is_err(), "{tool}: {path}");
+    }
+}
+
+/// These write a list back that they have read, so without the list they send nothing.
+const LIST_WRITE_BACK: &[&str] = &[
+    "add_custom_rule",
+    "assign_document_tags",
+    "update_switch_port",
+    "set_client_fixed_ip",
+    "create_firewall_policy",
+    "update_firewall_policy",
+    "delete_firewall_policy",
+];
+
+/// Gives every tool what is no answer. `args` is for the tools that refuse the sample arguments.
+/// A read says error each time. A write says it if nobody can read the answer, and then also that
+/// the change may have been made. A tool that writes a list back sends nothing.
+pub async fn assert_broken_answers(
+    reg: &ToolRegistry,
+    upstream: &BrokenUpstream,
+    args: &[(&str, Value)],
+) {
+    let unreadable = [
+        reply("Content-Length: 64", "{"),
+        reply("Transfer-Encoding: chunked", "1\r\n{\r\n"),
+        whole(WEB_PAGE),
+        whole(r#"{"data": [{"id": "exam"#),
+    ];
+    let empty = ["", "null", "{}", r#"{"example": 1}"#, "[]"].map(whole);
+    for tool in reg.list() {
+        let sample = || Value::Object(minimal_required_args(&tool.input_schema));
+        let given = args.iter().find(|(name, _)| *name == tool.name);
+        let args = given.map_or_else(sample, |(_, args)| args.clone());
+        for (number, reply) in unreadable.iter().chain(&empty).enumerate() {
+            let case = format!("{} with answer {number}", tool.name);
+            // Any text can be a log.
+            if tool.name == "list_error_log_summary" && number > 2 {
+                continue;
+            }
+            upstream.answer_with(reply);
+            let req = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(1)),
+                method: "tools/call".to_string(),
+                params: Some(json!({ "name": tool.name, "arguments": args })),
+            };
+            let result = reg.dispatch("test", "0.1.0", req).await.unwrap().result;
+            let result = result.unwrap_or_else(|| panic!("{case}: refused"));
+            // An empty list can be a result. Here it counts that the tool answers at all.
+            if reply.ends_with("[]") {
+                continue;
+            }
+            let says_open = result.to_string().contains("the change may have been made");
+            let methods = upstream.methods();
+            assert!(!methods.is_empty(), "{case}: nothing was sent");
+            let is_read = tool.annotations.read_only_hint;
+            let wrote = !is_read && methods.iter().any(|m| m != "GET" && m != "PROPFIND");
+            if is_read || number < unreadable.len() {
+                assert_eq!(result["isError"], true, "{case}");
+                assert_eq!(says_open, wrote, "{case}");
+            }
+            let needs_a_list = LIST_WRITE_BACK.contains(&tool.name.as_str());
+            assert!(!needs_a_list || !wrote, "{case}: a write");
+        }
+    }
 }

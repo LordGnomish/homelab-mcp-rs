@@ -36,7 +36,10 @@ mod tests {
     use mcp_core::audit::AuditLogger;
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::server::HealthProbe;
-    use mcp_core::test_support::{assert_answers, MarkedUpstream, R5_SECRET_MARKER as MARKER};
+    use mcp_core::test_support::{
+        assert_answers, assert_broken_answers, assert_every_part_is_checked, assert_health,
+        BrokenUpstream, MarkedUpstream, R5_SECRET_MARKER as MARKER,
+    };
     use serde_json::{json, Value};
 
     use crate::SERVICE_NAME;
@@ -727,5 +730,49 @@ mod tests {
             ],
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn every_part_of_an_answer_is_checked() {
+        let registry = |base| {
+            let secret = "00000000-0000-0000-0000-000000000000";
+            let client = ProxmoxClient::new_for_test(base, "mcp@pve!test", secret);
+            let mut reg = ToolRegistry::new();
+            tools::register_all(&mut reg, Arc::new(client));
+            reg
+        };
+        let good = json!({ "data": { "version": "8.2", "name": "lab" } });
+        let tool = "proxmox_get_cluster_status";
+        let parts = [(tool, "/cluster/status"), (tool, "/version")];
+        assert_every_part_is_checked(registry, good, &parts).await;
+    }
+
+    #[tokio::test]
+    async fn a_broken_answer_is_an_error_and_no_write_follows() {
+        let upstream = BrokenUpstream::spawn().await;
+        let client = Arc::new(ProxmoxClient::new_for_test(
+            upstream.base.clone(),
+            "mcp@pve!test",
+            "00000000-0000-0000-0000-000000000000",
+        ));
+        assert_health(&*client, &upstream, &[]).await;
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        let snapshot = json!({
+            "node": "pve01", "guest_type": "qemu", "vmid": 100, "snapname": "before", "confirm": true
+        });
+        let upid = "UPID:pve01:00001234:00005678:65F00000:qmstart:100:root@pam:";
+        let task = json!({ "node": "pve01", "upid": upid });
+        let args = [
+            ("proxmox_delete_snapshot", snapshot.clone()),
+            ("proxmox_rollback_snapshot", snapshot),
+            (
+                "proxmox_get_disk_smart",
+                json!({ "node": "pve01", "disk": "/dev/sda" }),
+            ),
+            ("proxmox_get_task_log", task.clone()),
+            ("proxmox_get_task_status", task),
+        ];
+        assert_broken_answers(&reg, &upstream, &args).await;
     }
 }

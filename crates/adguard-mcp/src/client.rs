@@ -5,8 +5,9 @@ use mcp_core::audit::AuditLogger;
 use mcp_core::error::McpError;
 use mcp_core::server::HealthProbe;
 use mcp_core::tls::build_http_client;
+use mcp_core::upstream::{kind_for_method, send_json, Good};
 use reqwest::Method;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[derive(Clone)]
 pub struct AdGuardClient {
@@ -81,6 +82,7 @@ impl AdGuardClient {
         body: Option<&Value>,
     ) -> Result<Value, McpError> {
         let url = format!("{}{path}", self.base_url);
+        let kind = kind_for_method(&method);
         let mut req = self
             .http
             .request(method, &url)
@@ -92,27 +94,11 @@ impl AdGuardClient {
             req = req.json(payload);
         }
 
-        let sent = req.send().await;
-        let resp = sent.map_err(|e| McpError::no_answer("AdGuard Home", &e))?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: text.chars().take(400).collect(),
-            });
-        }
-        if text.trim().is_empty() {
-            return Ok(serde_json::json!({ "ok": true }));
-        }
-        if text.trim_start().starts_with('<') {
-            return Err(McpError::Upstream {
-                status: 502,
-                message: format!("AdGuard Home {path} answered with a web page, not with data"),
-            });
-        }
-        serde_json::from_str(&text)
-            .or_else(|_| Ok(serde_json::json!({ "ok": true, "raw": text.trim() })))
+        let good = Good {
+            empty: Some(json!({ "ok": true })),
+            text: Some("raw"),
+        };
+        send_json("AdGuard Home", req, kind, good).await
     }
 }
 

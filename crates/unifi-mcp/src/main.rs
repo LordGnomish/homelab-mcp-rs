@@ -45,7 +45,10 @@ mod tests {
     use axum::{Json, Router};
     use mcp_core::audit::AuditLogger;
     use mcp_core::protocol::ToolRegistry;
-    use mcp_core::test_support::{assert_answers, MarkedUpstream, R5_SECRET_MARKER as MARKER};
+    use mcp_core::test_support::{
+        assert_answers, assert_broken_answers, assert_every_part_is_checked, assert_health,
+        BrokenUpstream, MarkedUpstream, R5_SECRET_MARKER as MARKER,
+    };
     use serde_json::{json, Value};
 
     use crate::openapi_check::{check_request, example_answer, parse_query, RecordedRequest};
@@ -303,7 +306,7 @@ mod tests {
                         { "port_idx": 2, "is_uplink": false }
                     ],
                     "port_overrides": []
-                }]
+                }, { "_id": "dev-002", "name": "strange-switch" }]
             }))
             .into_response(),
             ("PUT", "/proxy/network/api/s/default/rest/device/dev-001") => {
@@ -727,6 +730,17 @@ mod tests {
             .iter()
             .any(|e| e["tool"] == "update_switch_port" && e["outcome"] == "ok"));
         let _ = std::fs::remove_file(&audit_path);
+    }
+
+    /// The call replaces the settings of all ports, so without the others it would delete them.
+    #[tokio::test]
+    async fn no_port_is_changed_without_the_settings_of_the_others() {
+        let port =
+            json!({ "device_name_or_mac": "strange-switch", "port_idx": 2, "poe_mode": "off" });
+        let handle = v11();
+        let error = call(&handle, "update_switch_port", port).await.unwrap_err();
+        assert!(error.contains("nothing was sent"));
+        assert!(handle.writes().is_empty());
     }
 
     #[tokio::test]
@@ -2176,5 +2190,38 @@ mod tests {
         assert!(error.contains("still there"), "{error}");
         assert_eq!(events[2]["outcome"], "blocked");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn every_part_of_an_answer_is_checked() {
+        let good = json!({ "applicationVersion": "11.1.65", "data": [] });
+        let parts = [
+            ("list_sites", "/info"),
+            ("list_sites", "/sites"),
+            ("list_vpn_and_wans", "/wans"),
+            ("list_vpn_and_wans", "/servers"),
+            ("list_vpn_and_wans", "/site-to-site-tunnels"),
+            ("list_port_profiles", "/portconf"),
+            ("list_port_profiles", "/networkconf"),
+        ];
+        assert_every_part_is_checked(registry_for, good, &parts).await;
+    }
+
+    #[tokio::test]
+    async fn a_broken_answer_is_an_error_and_no_write_follows() {
+        let upstream = BrokenUpstream::spawn().await;
+        let client = Arc::new(UniFiClient::new_for_test_with_cloud(upstream.base.clone()));
+        assert_health(&*client, &upstream, &[""]).await;
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        let policy = json!({
+            "name": "Lab", "action_type": "ALLOW", "source_zone_id": ZONE_A, "destination_zone_id": ZONE_B
+        });
+        let address = json!({ "mac_address": "aa:bb:cc:dd:ee:ff", "fixed_ip": "192.0.2.50" });
+        let args = [
+            ("create_firewall_policy", policy),
+            ("set_client_fixed_ip", address),
+        ];
+        assert_broken_answers(&reg, &upstream, &args).await;
     }
 }

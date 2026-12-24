@@ -36,7 +36,10 @@ mod tests {
     use axum::{Json, Router};
     use mcp_core::audit::AuditLogger;
     use mcp_core::protocol::ToolRegistry;
-    use mcp_core::test_support::{assert_answers, MarkedUpstream, R5_SECRET_MARKER as MARKER};
+    use mcp_core::test_support::{
+        assert_answers, assert_broken_answers, assert_health, BrokenUpstream, MarkedUpstream,
+        R5_SECRET_MARKER as MARKER,
+    };
     use serde_json::{json, Value};
     use tokio::sync::Mutex;
 
@@ -800,5 +803,21 @@ mod tests {
             ],
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_broken_answer_is_an_error_and_no_write_follows() {
+        let upstream = BrokenUpstream::spawn().await;
+        let client = Arc::new(HetznerClient::new_for_test(
+            upstream.base.clone(),
+            "example-rw-token",
+            false,
+            &[],
+            AuditLogger::new(SERVICE_NAME),
+        ));
+        assert_health(&*client, &upstream, &[""]).await;
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        assert_broken_answers(&reg, &upstream, &[]).await;
     }
 }

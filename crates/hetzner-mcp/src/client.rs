@@ -5,6 +5,7 @@ use mcp_core::audit::AuditLogger;
 use mcp_core::error::McpError;
 use mcp_core::server::HealthProbe;
 use mcp_core::tls::build_http_client;
+use mcp_core::upstream::{kind_for_method, send_json, Good};
 use reqwest::Method;
 use serde_json::{json, Value};
 
@@ -115,6 +116,7 @@ impl HetznerClient {
         }
 
         let url = format!("{}{path}", self.base_url);
+        let kind = kind_for_method(&method);
         let mut req = self
             .http
             .request(method, &url)
@@ -128,31 +130,11 @@ impl HetznerClient {
             req = req.json(body);
         }
 
-        let sent = req.send().await;
-        let resp = sent.map_err(|e| McpError::no_answer("Hetzner API", &e))?;
-
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            let excerpt: String = text.chars().take(240).collect();
-            return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: if excerpt.is_empty() {
-                    status.canonical_reason().unwrap_or("error").to_string()
-                } else {
-                    excerpt
-                },
-            });
-        }
-
-        if text.trim().is_empty() {
-            return Ok(json!({ "status": "ok" }));
-        }
-
-        serde_json::from_str(&text).map_err(|_| McpError::Upstream {
-            status: 502,
-            message: "Invalid JSON response from Hetzner Cloud API".to_string(),
-        })
+        let good = Good {
+            empty: Some(json!({ "status": "ok" })),
+            text: None,
+        };
+        send_json("Hetzner API", req, kind, good).await
     }
 
     /// Perform an HTTP GET against the Hetzner Cloud API.
