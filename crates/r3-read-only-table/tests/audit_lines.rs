@@ -191,6 +191,9 @@ const TABLE: &str = r#"[
     {"port_idx": 2, "native_networkconf_id": "net-new", "poe_mode": "auto"}],
 ["unifi-mcp", "update_switch_port", {"device_name_or_mac": "example-switch", "port_idx": 3, "poe_mode": "off"},
     null, {"port_idx": 3, "poe_mode": "off"}],
+["unifi-mcp", "update_switch_port", {"device_name_or_mac": "example-switch", "port_idx": 2, "native_vlan_id": 20},
+    {"port_idx": 2, "native_networkconf_id": "net-old", "poe_mode": "auto"},
+    {"port_idx": 2, "native_networkconf_id": "net-new", "poe_mode": "auto"}],
 ["unifi-mcp", "set_client_fixed_ip", {"mac_address": "aa:bb:cc:dd:ee:ff", "fixed_ip": "192.0.2.50"},
     {"use_fixedip": true, "fixed_ip": "192.0.2.10", "network_id": "net-old", "name": "lab-host",
      "local_dns_record": "lab.example.com", "local_dns_record_enabled": true},
@@ -247,8 +250,12 @@ const STORED: &str = r#"{
     {"name": "before", "snaptime": 1700000000, "description": "example-hidden"}]},
 "/proxy/network/integration/v1/info": {"applicationVersion": "11.1.65"},
 "/proxy/network/api/s/default/stat/device": {"data": [{"_id": "dev-1", "name": "example-switch",
-    "port_table": [{"port_idx": 2, "mac_table": [{"hostname": "example-hidden"}]}, {"port_idx": 3}],
+    "port_table": [{"port_idx": 2, "is_uplink": false, "mac_table": [{"hostname": "example-hidden"}]},
+        {"port_idx": 3, "is_uplink": false}],
     "port_overrides": [{"port_idx": 1}, {"port_idx": 2, "native_networkconf_id": "net-old", "poe_mode": "auto"}]}]},
+"/proxy/network/api/s/default/rest/networkconf": {"data": [
+    {"_id": "net-old", "name": "Lab", "purpose": "corporate", "vlan": 10, "vlan_enabled": true},
+    {"_id": "net-new", "name": "IoT", "purpose": "corporate", "vlan": 20, "vlan_enabled": true}]},
 "/proxy/network/api/s/default/rest/user": {"data": [{"_id": "usr-1", "mac": "aa:bb:cc:dd:ee:ff", "name": "lab-host",
     "use_fixedip": true, "fixed_ip": "192.0.2.10", "network_id": "net-old",
     "local_dns_record": "lab.example.com", "local_dns_record_enabled": true}]}
@@ -286,6 +293,11 @@ impl Row {
     /// A firewall write goes on when its caller is gone.
     fn runs_to_the_end(&self) -> bool {
         self.tool.ends_with("_firewall_policy")
+    }
+
+    /// After the write the tool reads the object back, so a bad write answer can still be known.
+    fn looks_after_write(&self) -> bool {
+        self.runs_to_the_end() || self.tool == "update_switch_port"
     }
 
     /// What the server takes as a good answer to a write, next to data: no body, or a plain text.
@@ -331,6 +343,8 @@ struct Upstream {
     /// How many of them there are at the moment of each read.
     reads: Arc<Mutex<Vec<usize>>>,
     policies: Arc<Mutex<BTreeMap<String, Value>>>,
+    /// The switch as it is now, so a port write can be read back.
+    device: Arc<Mutex<Value>>,
 }
 
 impl Upstream {
@@ -339,12 +353,15 @@ impl Upstream {
         let mut policies = rows.filter(|row| row.tool == "delete_firewall_policy");
         let mut policy = policies.next().unwrap().old;
         policy["description"] = json!(HIDDEN);
+        let stored: Value = serde_json::from_str(STORED).unwrap();
+        let device = stored["/proxy/network/api/s/default/stat/device"].clone();
         let upstream = Self {
             mood,
             audit_file: audit_file.to_path_buf(),
             writes: Arc::default(),
             reads: Arc::default(),
             policies: Arc::new(Mutex::new([("user-1".to_string(), policy)].into())),
+            device: Arc::new(Mutex::new(device)),
         };
         let app = Router::new().fallback(answer).with_state(upstream.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -416,6 +433,18 @@ async fn answer(State(up): State<Upstream>, method: Method, uri: Uri, body: Byte
         let refused = up.mood == Mood::RefusesInside;
         let error = if refused { "refused" } else { "duplicate" };
         Some(json!([{ "id": "example", "success": false, "error": error }]))
+    } else if path == "/proxy/network/api/s/default/stat/device" && method == Method::GET {
+        Some(up.device.lock().unwrap().clone())
+    } else if path.starts_with("/proxy/network/api/s/default/rest/device/") && method == Method::PUT
+    {
+        let mut device = up.device.lock().unwrap();
+        if let Some(overrides) = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|b| b.get("port_overrides").cloned())
+        {
+            device["data"][0]["port_overrides"] = overrides;
+        }
+        Some(json!({ "meta": { "rc": "ok" } }))
     } else if method == Method::GET {
         let stored: Value = serde_json::from_str(STORED).unwrap();
         stored.get(path).cloned()
@@ -689,8 +718,8 @@ async fn nothing_is_sent_if_the_intent_line_cannot_be_stored() {
 #[tokio::test]
 async fn a_change_that_was_made_is_never_logged_as_an_error() {
     for row in table() {
-        // The firewall tools look at what is there, the others cannot know.
-        let looks = row.runs_to_the_end();
+        // The firewall tools and the switch port tool look at what is there, the others cannot know.
+        let looks = row.looks_after_write();
         let (empty, text) = row.accepts();
         for (mood, is_known) in [
             (Mood::Fails, looks),

@@ -2,7 +2,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
+use mcp_core::args::{opt_bool_or, opt_str, req_str};
 use mcp_core::error::McpError;
 use mcp_core::project::take_list;
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 use tokio::time::{timeout, timeout_at, Instant};
 use urlencoding::encode;
 
-use super::{find_device, site_ref_param};
+use super::site_ref_param;
 use crate::client::UniFiClient;
 use crate::firewall;
 
@@ -157,7 +157,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
         reg,
         client,
         "update_switch_port",
-        "Update a switch port's native VLAN, port profile, name, tagged VLAN mode, or PoE (audited, uplink-protected).",
+        "Update a switch port's native VLAN, port profile, name, tagged VLAN mode, or PoE. A VLAN id must match a network. Unknown ports are refused. Missing uplink data is refused. The port is read back after the change (audited, uplink-protected).",
         json!({
             "type": "object",
             "properties": {
@@ -180,132 +180,8 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
         |c, args| {
             Box::pin(async move {
                 c.require_local("update_switch_port")?;
-                let target_dev = validate_no_control_chars(
-                    req_str(&args, "device_name_or_mac")?,
-                    "device_name_or_mac",
-                    128,
-                )?;
-                let port_idx = opt_i64(&args, "port_idx")?
-                    .ok_or_else(|| McpError::Validation("port_idx is required".to_string()))?;
-                if !(1..=64).contains(&port_idx) {
-                    return Err(McpError::Validation("port_idx must be 1..=64".to_string()));
-                }
-                let confirm_uplink = opt_bool_or(&args, "confirm_uplink", false)?;
-                let reason = validate_no_control_chars(opt_str(&args, "reason")?.unwrap_or(""), "reason", 256)?;
-                let sref = site_ref_param(&c, &args)?;
-                let s = encode(&sref);
-
                 let _turn = SWITCH_PORTS.lock().await;
-                let devices_res = c
-                    .local_request(Method::GET, &format!("/proxy/network/api/s/{s}/stat/device"), None, None)
-                    .await?;
-                let devices = take_list(devices_res, "/data", "devices")?;
-                let Some(dev) = find_device(&devices, &target_dev) else {
-                    return Err(McpError::NotFound(format!("Switch not found: {target_dev}")));
-                };
-                let dev_id = dev
-                    .get("_id")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| McpError::Internal("Switch record missing _id".to_string()))?;
-
-                let port_entry = dev
-                    .get("port_table")
-                    .and_then(|v| v.as_array())
-                    .and_then(|arr| {
-                        arr.iter()
-                            .find(|p| p.get("port_idx").and_then(|i| i.as_i64()) == Some(port_idx))
-                    });
-                let is_uplink = port_entry
-                    .map(|p| {
-                        p.get("is_uplink").and_then(|b| b.as_bool()).unwrap_or(false)
-                            || p.get("stp_uplink").and_then(|b| b.as_bool()).unwrap_or(false)
-                    })
-                    .unwrap_or(false);
-
-                let target_label = format!("{target_dev}:port{port_idx}");
-                if is_uplink && !confirm_uplink {
-                    c.audit().log(
-                        "update_switch_port",
-                        &target_label,
-                        "update_port",
-                        "blocked",
-                        &json!({ "reason": "uplink port requires confirm_uplink=true" }),
-                    );
-                    return Err(McpError::Forbidden(
-                        "Refused to modify uplink port without confirm_uplink=true".to_string(),
-                    ));
-                }
-
-                // The call below replaces the settings of all ports, so it needs those that are there.
-                let overrides = dev["port_overrides"].clone();
-                let mut overrides =
-                    take_list(overrides, "", "port settings").map_err(McpError::before_write)?;
-
-                let old_entry = overrides
-                    .iter()
-                    .position(|o| o.get("port_idx").and_then(|i| i.as_i64()) == Some(port_idx))
-                    .map(|idx| overrides.remove(idx));
-                let mut entry = old_entry
-                    .clone()
-                    .unwrap_or_else(|| json!({ "port_idx": port_idx }));
-
-                if let Some(vlan_id) = opt_i64(&args, "native_vlan_id")? {
-                    if !(1..=4094).contains(&vlan_id) {
-                        return Err(McpError::Validation(
-                            "native_vlan_id must be 1..=4094".to_string(),
-                        ));
-                    }
-                }
-                if let Some(net_id) = opt_str(&args, "native_network_id")? {
-                    entry["native_networkconf_id"] = json!(validate_id(net_id, "native_network_id")?);
-                }
-                if let Some(prof_id) = opt_str(&args, "port_profile_id")? {
-                    entry["portconf_id"] = json!(validate_id(prof_id, "port_profile_id")?);
-                }
-                if let Some(pname) = opt_str(&args, "port_name")? {
-                    entry["name"] = json!(validate_no_control_chars(pname, "port_name", 128)?);
-                }
-                if let Some(tvm) = opt_str(&args, "tagged_vlan_mgmt")? {
-                    if !matches!(tvm, "allow_all" | "block_all" | "custom") {
-                        return Err(McpError::Validation("Invalid tagged_vlan_mgmt".to_string()));
-                    }
-                    entry["tagged_vlan_mgmt"] = json!(tvm);
-                }
-                if let Some(fwd) = opt_str(&args, "forward")? {
-                    if !matches!(fwd, "native" | "all" | "customize" | "disabled") {
-                        return Err(McpError::Validation("Invalid forward mode".to_string()));
-                    }
-                    entry["forward"] = json!(fwd);
-                }
-                if let Some(poe) = opt_str(&args, "poe_mode")? {
-                    if !matches!(poe, "auto" | "off" | "pasv24" | "passthrough") {
-                        return Err(McpError::Validation("Invalid poe_mode".to_string()));
-                    }
-                    entry["poe_mode"] = json!(poe);
-                }
-                let change = json!({
-                    "old": old_entry,
-                    "new": entry,
-                    "confirm_uplink": confirm_uplink,
-                    "reason": reason,
-                });
-                overrides.push(entry);
-
-                let ticket = c
-                    .audit()
-                    .intent("update_switch_port", &target_label, "update_port", change)
-                    .await?;
-                let put_path = format!("/proxy/network/api/s/{s}/rest/device/{}", encode(dev_id));
-                let res = c
-                    .local_request(
-                        Method::PUT,
-                        &put_path,
-                        None,
-                        Some(&json!({ "port_overrides": overrides })),
-                    )
-                    .await;
-                ticket.done(&res, Value::Null).await;
-                res
+                crate::switch_port::update(c, args).await
             })
         },
     );

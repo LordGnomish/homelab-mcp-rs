@@ -114,6 +114,12 @@ mod tests {
         on_store: fn(&mut Value),
         /// One entry per firewall request of this method, `None` is a normal answer.
         faults: HashMap<&'static str, VecDeque<Option<Fault>>>,
+        devices: Vec<Value>,
+        networks: Vec<Value>,
+        /// The gateway accepts a port write and keeps the old settings.
+        ignore_port_store: bool,
+        /// The gateway stores a port write without the native network.
+        drop_native_on_store: bool,
     }
 
     #[derive(Clone, Copy)]
@@ -157,6 +163,10 @@ mod tests {
                     created: 0,
                     on_store: |_| {},
                     faults: HashMap::new(),
+                    devices: sample_devices(),
+                    networks: sample_networks(),
+                    ignore_port_store: false,
+                    drop_native_on_store: false,
                 })),
             }
         }
@@ -201,6 +211,66 @@ mod tests {
             let writes = self.requests().into_iter().filter(|r| r.method != "GET");
             writes.map(|r| (r.method, r.body)).collect()
         }
+
+        fn ignore_port_store(self) -> Self {
+            self.inner.lock().unwrap().ignore_port_store = true;
+            self
+        }
+
+        fn drop_native_on_store(self) -> Self {
+            self.inner.lock().unwrap().drop_native_on_store = true;
+            self
+        }
+
+        fn edit_switch(self, change: impl FnOnce(&mut Value)) -> Self {
+            change(&mut self.inner.lock().unwrap().devices[0]);
+            self
+        }
+    }
+
+    fn sample_devices() -> Vec<Value> {
+        vec![
+            json!({
+                "_id": "dev-001",
+                "name": "example-switch",
+                "mac": "00:11:22:33:44:55",
+                "port_table": [
+                    { "port_idx": 1, "is_uplink": true },
+                    { "port_idx": 2, "is_uplink": false }
+                ],
+                "port_overrides": []
+            }),
+            json!({
+                "_id": "dev-002",
+                "name": "strange-switch",
+                "port_table": [{ "port_idx": 2, "is_uplink": false }]
+            }),
+        ]
+    }
+
+    fn sample_networks() -> Vec<Value> {
+        vec![
+            json!({
+                "_id": "net-lan",
+                "name": "Default",
+                "purpose": "corporate",
+                "vlan_enabled": false
+            }),
+            json!({
+                "_id": "net-vlan10",
+                "name": "Lab",
+                "purpose": "corporate",
+                "vlan": 10,
+                "vlan_enabled": true
+            }),
+            json!({
+                "_id": "net-vlan20",
+                "name": "IoT",
+                "purpose": "corporate",
+                "vlan": "20",
+                "vlan_enabled": true
+            }),
+        ]
     }
 
     async fn spawn_mock_unifi() -> String {
@@ -297,20 +367,16 @@ mod tests {
             }))
             .into_response(),
             ("GET", "/proxy/network/api/s/default/stat/device") => Json(json!({
-                "data": [{
-                    "_id": "dev-001",
-                    "name": "example-switch",
-                    "mac": "00:11:22:33:44:55",
-                    "port_table": [
-                        { "port_idx": 1, "is_uplink": true },
-                        { "port_idx": 2, "is_uplink": false }
-                    ],
-                    "port_overrides": []
-                }, { "_id": "dev-002", "name": "strange-switch" }]
+                "data": state.devices
             }))
             .into_response(),
-            ("PUT", "/proxy/network/api/s/default/rest/device/dev-001") => {
-                Json(json!({ "meta": { "rc": "ok" }, "received": body })).into_response()
+            ("GET", "/proxy/network/api/s/default/rest/networkconf") => Json(json!({
+                "data": state.networks
+            }))
+            .into_response(),
+            ("PUT", path) if path.starts_with("/proxy/network/api/s/default/rest/device/") => {
+                drop(state);
+                store_port_overrides(handle, path, body)
             }
             ("GET", "/proxy/network/api/s/default/rest/portconf") => Json(json!({
                 "data": [{ "_id": "prof-vlan10", "name": "VLAN10-Server" }]
@@ -335,6 +401,36 @@ mod tests {
             )
                 .into_response(),
         }
+    }
+
+    fn store_port_overrides(handle: &MockHandle, path: &str, body: &Option<Value>) -> Response {
+        let id = path.rsplit('/').next().unwrap_or("");
+        let mut state = handle.inner.lock().unwrap();
+        let ignore = state.ignore_port_store;
+        let drop_native = state.drop_native_on_store;
+        let Some(dev) = state
+            .devices
+            .iter_mut()
+            .find(|d| d.get("_id").and_then(Value::as_str) == Some(id))
+        else {
+            return (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response();
+        };
+        if !ignore {
+            if let Some(overrides) = body.as_ref().and_then(|b| b.get("port_overrides")) {
+                let mut stored = overrides.clone();
+                if drop_native {
+                    if let Some(entries) = stored.as_array_mut() {
+                        for entry in entries {
+                            if let Some(fields) = entry.as_object_mut() {
+                                fields.remove("native_networkconf_id");
+                            }
+                        }
+                    }
+                }
+                dev["port_overrides"] = stored;
+            }
+        }
+        Json(json!({ "meta": { "rc": "ok" }, "received": body })).into_response()
     }
 
     fn firewall_mock(
@@ -723,13 +819,146 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert!(res.to_string().contains("2"));
+        assert_eq!(res["port_idx"], 2);
+        assert_eq!(res["port"]["portconf_id"], "prof-vlan10");
+        assert_eq!(res["port"]["name"], "lab-uplink-spare");
 
         let events = read_audit_events(&audit_path);
         assert!(events
             .iter()
             .any(|e| e["tool"] == "update_switch_port" && e["outcome"] == "ok"));
         let _ = std::fs::remove_file(&audit_path);
+    }
+
+    #[tokio::test]
+    async fn native_vlan_id_alone_sets_the_network_of_that_vlan() {
+        let handle = v11();
+        let args = json!({
+            "device_name_or_mac": "example-switch",
+            "port_idx": 2,
+            "native_vlan_id": 10
+        });
+        let stored = call(&handle, "update_switch_port", args).await.unwrap();
+        assert_eq!(stored["port"]["native_networkconf_id"], "net-vlan10");
+        let body = handle.last_write_body();
+        assert_eq!(
+            body["port_overrides"][0]["native_networkconf_id"],
+            "net-vlan10"
+        );
+        assert_eq!(body["port_overrides"][0]["port_idx"], 2);
+    }
+
+    #[tokio::test]
+    async fn a_vlan_id_with_no_network_is_refused() {
+        let handle = v11();
+        let error = call(
+            &handle,
+            "update_switch_port",
+            json!({
+                "device_name_or_mac": "example-switch",
+                "port_idx": 2,
+                "native_vlan_id": 30
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("No network for VLAN 30"), "{error}");
+        assert!(handle.writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_port_the_switch_does_not_have_is_refused() {
+        let handle = v11();
+        let error = call(
+            &handle,
+            "update_switch_port",
+            json!({
+                "device_name_or_mac": "example-switch",
+                "port_idx": 8,
+                "poe_mode": "off"
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("Port 8 is not on this switch"), "{error}");
+        assert!(handle.writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_uplink_data_refuses_the_call() {
+        let handle = v11().edit_switch(|dev| {
+            dev["port_table"][1] = json!({ "port_idx": 2 });
+        });
+        let error = call(
+            &handle,
+            "update_switch_port",
+            json!({
+                "device_name_or_mac": "example-switch",
+                "port_idx": 2,
+                "poe_mode": "off",
+                "confirm_uplink": true
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("uplink status is not known"), "{error}");
+        assert!(handle.writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_switch_without_a_port_list_refuses_the_call() {
+        let handle = v11().edit_switch(|dev| {
+            dev.as_object_mut().unwrap().remove("port_table");
+        });
+        let error = call(
+            &handle,
+            "update_switch_port",
+            json!({
+                "device_name_or_mac": "example-switch",
+                "port_idx": 2,
+                "poe_mode": "off"
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("did not report its ports"), "{error}");
+        assert!(handle.writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_port_that_differs_after_the_change_is_an_error() {
+        let handle = v11().drop_native_on_store();
+        let error = call(
+            &handle,
+            "update_switch_port",
+            json!({
+                "device_name_or_mac": "example-switch",
+                "port_idx": 2,
+                "native_vlan_id": 10
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("differs from the request"), "{error}");
+        assert!(!handle.writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_port_write_that_is_not_stored_is_an_error() {
+        let handle = v11().ignore_port_store();
+        let error = call(
+            &handle,
+            "update_switch_port",
+            json!({
+                "device_name_or_mac": "example-switch",
+                "port_idx": 2,
+                "poe_mode": "off"
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("differs from the request"), "{error}");
+        assert!(!handle.writes().is_empty());
     }
 
     /// The call replaces the settings of all ports, so without the others it would delete them.

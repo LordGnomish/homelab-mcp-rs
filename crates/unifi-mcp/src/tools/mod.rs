@@ -30,7 +30,7 @@ pub(super) fn page_params(args: &Value) -> Result<Vec<(String, String)>, McpErro
     ])
 }
 
-pub(super) fn site_ref_param(c: &UniFiClient, args: &Value) -> Result<String, McpError> {
+pub(crate) fn site_ref_param(c: &UniFiClient, args: &Value) -> Result<String, McpError> {
     match opt_str(args, "site_ref")? {
         Some(s) if !s.trim().is_empty() => validate_id(s, "site_ref"),
         _ => Ok(c.default_site_ref().to_string()),
