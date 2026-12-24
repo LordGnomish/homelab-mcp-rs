@@ -1,74 +1,25 @@
 //! `render_template` is listed and callable only with a clear yes (R25).
 //! The real program reads the setting.
 
-use std::process::Stdio;
 use std::time::Duration;
 
-use mcp_core::upstream::{send_json, CallKind, Good};
+use mcp_core::test_support::run_program;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_home-assistant-mcp");
 const TOKEN: &str = "example-token";
 
 /// Start the program, ask for the tool list and call `render_template`.
 /// Returns both answers (none if it did not start), the exit code and the log.
-async fn run_program(extra: &[(&str, &str)]) -> (Option<(Value, Value)>, Option<i32>, String) {
-    let mut command = tokio::process::Command::new(PROGRAM);
-    command
-        .env_clear()
-        .env("MCP_BEARER_TOKEN", TOKEN)
-        .env("MCP_PORT", "0")
-        .env("HOME_ASSISTANT_TOKEN", TOKEN)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    for (name, value) in extra {
-        command.env(name, value);
-    }
-    let mut child = command.spawn().expect("start the program");
-
-    let mut answers = None;
-    let mut log = String::new();
-    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
-    while let Some(line) = lines.next_line().await.expect("log line") {
-        let event: Value = serde_json::from_str(&line).unwrap_or_default();
-        if event["fields"]["message"] == "starting MCP Streamable HTTP server" {
-            let address = event["fields"]["bind"].as_str().expect("address");
-            answers = Some((
-                ask(address, "tools/list", json!({})).await,
-                ask(
-                    address,
-                    "tools/call",
-                    json!({
-                        "name": "render_template",
-                        "arguments": { "not_a_field": true }
-                    }),
-                )
-                .await,
-            ));
-            child.start_kill().expect("stop the program");
-        }
-        log.push_str(&line);
-        log.push('\n');
-    }
-    let output = child.wait_with_output().await.expect("program output");
-    log.push_str(&String::from_utf8_lossy(&output.stderr));
-    (answers, output.status.code(), log)
-}
-
-async fn ask(address: &str, method: &str, params: Value) -> Value {
-    let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-    let req = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .expect("http client")
-        .post(format!("http://{address}/mcp"))
-        .bearer_auth(TOKEN)
-        .json(&request);
-    send_json("the program", req, CallKind::Read, Good::default())
+async fn call_template(
+    extra: &[(&str, &str)],
+    arguments: Value,
+) -> (Option<(Value, Value)>, Option<i32>, String) {
+    let env = [extra, &[("HOME_ASSISTANT_TOKEN", TOKEN)]].concat();
+    let run = run_program(PROGRAM, &env, "render_template", arguments);
+    tokio::time::timeout(Duration::from_secs(30), run)
         .await
-        .expect("json answer")
+        .unwrap_or_else(|_| panic!("program hangs with {extra:?}"))
 }
 
 fn listed_names(list: &Value) -> Vec<String> {
@@ -100,10 +51,7 @@ async fn the_program_lists_render_template_only_with_the_setting() {
         let extra: Vec<(&str, &str)> = value
             .map(|value| vec![("HOME_ASSISTANT_TEMPLATES", value)])
             .unwrap_or_default();
-        let run = run_program(&extra);
-        let (answers, exit_code, log) = tokio::time::timeout(Duration::from_secs(30), run)
-            .await
-            .unwrap_or_else(|_| panic!("program hangs with {value:?}"));
+        let (answers, exit_code, log) = call_template(&extra, json!({ "not_a_field": true })).await;
         let case = format!("HOME_ASSISTANT_TEMPLATES={value:?}, log:\n{log}\n");
 
         let Some(on) = expected else {
@@ -145,50 +93,9 @@ async fn the_program_lists_render_template_only_with_the_setting() {
 #[tokio::test]
 async fn a_template_call_without_the_setting_sends_nothing() {
     let (base, _port, hits) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
-    let run = async {
-        let mut child = tokio::process::Command::new(PROGRAM)
-            .env_clear()
-            .env("MCP_BEARER_TOKEN", TOKEN)
-            .env("MCP_PORT", "0")
-            .env("HOME_ASSISTANT_TOKEN", TOKEN)
-            .env("HOME_ASSISTANT_URL", &base)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("start the program");
-
-        let mut log = String::new();
-        let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
-        let mut call = None;
-        while let Some(line) = lines.next_line().await.expect("log line") {
-            let event: Value = serde_json::from_str(&line).unwrap_or_default();
-            if event["fields"]["message"] == "starting MCP Streamable HTTP server" {
-                let address = event["fields"]["bind"].as_str().expect("address");
-                call = Some(
-                    ask(
-                        address,
-                        "tools/call",
-                        json!({
-                            "name": "render_template",
-                            "arguments": { "template": "{{ 1 }}" }
-                        }),
-                    )
-                    .await,
-                );
-                child.start_kill().expect("stop the program");
-            }
-            log.push_str(&line);
-            log.push('\n');
-        }
-        let output = child.wait_with_output().await.expect("program output");
-        log.push_str(&String::from_utf8_lossy(&output.stderr));
-        (call, log)
-    };
-    let (call, log) = tokio::time::timeout(Duration::from_secs(30), run)
-        .await
-        .unwrap_or_else(|_| panic!("program hangs"));
-    let call = call.unwrap_or_else(|| panic!("must start, log:\n{log}"));
+    let template = json!({ "template": "{{ 1 }}" });
+    let (answers, _, log) = call_template(&[("HOME_ASSISTANT_URL", &base)], template).await;
+    let (_, call) = answers.unwrap_or_else(|| panic!("must start, log:\n{log}"));
     assert_eq!(call["error"]["code"], -32601, "{call}");
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

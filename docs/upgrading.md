@@ -22,6 +22,7 @@ Put them next to the other settings of each server, with Docker in `docker-compo
 - `MCP_READ_ONLY`, its older names and `HOME_ASSISTANT_TEMPLATES` take only `true`, `yes`, `1`, `false`, `no` or `0`. Anything else, also an empty value, stops the start.
 - **proxmox, hetzner, proton, evcc:** the older names `PROXMOX_READ_ONLY`, `HETZNER_READ_ONLY`, `PROTON_READ_ONLY` and `EVCC_READ_ONLY` work for one more release. If one is set, give it the same value as `MCP_READ_ONLY`, or the server does not start. The old example file sets the first three to `false`.
 - **hetzner:** `HETZNER_PROTECTED_SERVERS` takes ids or names with commas between them. Anything else in it stops the start. These servers can no longer be shut down, rebooted or powered off here.
+- **immich:** needs Immich 3 or later. Update Immich first, with an older one the server does not start.
 - **`MCP_AUDIT_LOG_FILE`:** if you use it and the server cannot write that file, it refuses every change.
 
 ## 2. Try one server next to the old one
@@ -64,7 +65,7 @@ There is nothing to convert, and the new settings can stay. But the old version 
 
 ## 5. Calls that are different
 
-Your assistant learns them from the new list of tools. In prompts, workflows and scripts you have to change them yourself. The calls of adguard, evcc, immich, metrics, paperless, proxmox and teslamate stay the same.
+Your assistant learns them from the new list of tools. In prompts, workflows and scripts you have to change them yourself. The calls of adguard, evcc, metrics, paperless, proxmox and teslamate stay the same.
 
 - **All servers:** an argument that a tool does not know is refused, and so is a number above its limit.
 - **hetzner:** `change_server_protection` is now `enable_server_protection` and `disable_server_protection`. Both take `server_id`, the second one also the exact name of the server in `confirm_server_name`. `get_server_metrics` needs `start` and `end`. `list_actions` needs `id`, a list of action ids.
@@ -77,11 +78,13 @@ Your assistant learns them from the new list of tools. In prompts, workflows and
 - **proton:** `proton_move_message` and `proton_set_flags` need the `uid_validity` that list, search and get now return. Folder names are written as you see them, `Folders/Übersicht` instead of `Folders/&ANw-bersicht`, also in the setting `PROTON_DRAFTS_MAILBOX`. Each entry in `to` and `cc` is exactly one address.
 - **unifi:** changes of firewall policies need UniFi Network 10.2 or later. `index` is gone. A policy with ports needs `ip_protocol` `TCP`, `UDP` or `TCP_UDP`. A new policy needs a name that its two zones do not have yet. An update that changes nothing is an error.
 - **unifi, `update_switch_port`:** `tagged_vlan_mgmt` takes `"auto"` instead of `"allow_all"`. Its value `custom` and the value `customize` of `forward` are gone. It refuses a VLAN, a network, a profile or a port that does not exist, VLAN settings next to a port profile, and a call that changes nothing.
+- **immich:** `list_albums` takes `is_shared` instead of `shared`, and also `is_owned`. `get_album` shows the album without its photos, so `without_assets` is gone. `search_assets` with `album_id` finds them, page by page. `get_timeline_buckets` takes `visibility` (`archive`, `timeline`, `hidden` or `locked`) instead of `size` and `is_archived`.
 
 ## 6. What your own programs notice
 
 - **Answers:** the data is still in `result.content[0].text`. More texts can follow, they name what is not shown, because each read tool now has a fixed list of fields. These answers look different:
   - adguard `get_stats`: `{"name": "example.com", "value": 12}` instead of `{"example.com": 12}` in the `top_` lists.
+  - immich: an album has no `owner` and `ownerId`, the owner is the first entry of `albumUsers`. `duration` is a number in milliseconds instead of a text.
   - home-assistant `list_services`: `services` and `fields` are lists, with the name in `service` and `field`.
   - nextcloud `list_shares`: without the link. `create_share` returns it in `url`, and next to it only `id`, `path`, `item_type`, `permissions`, `expiration`, `protected` and `note`.
   - nextcloud `list_files`: without the folder itself. Names are written as you see them, `My File.txt` instead of `My%20File.txt`, and `path` goes into the next call.
