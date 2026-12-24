@@ -68,6 +68,8 @@ const TABLE: &str = r#"[
 ["hetzner-mcp", "create_server_snapshot", {"server_id": 101, "description": "lab"}, null, {"description": "lab"}],
 ["hetzner-mcp", "change_server_protection", {"server_id": 101, "delete": true, "rebuild": true},
     {"delete": false, "rebuild": false}, {"delete": true, "rebuild": true}],
+["hetzner-mcp", "disable_server_protection", {"server_id": 101, "confirm_server_name": "edge-01"},
+    {"delete": false, "rebuild": false}, {"delete": false, "rebuild": false}],
 
 ["home-assistant-mcp", "call_service",
     {"domain": "light", "service": "turn_on", "entity_id": "light.kitchen", "service_data": {"brightness_pct": 40}},
@@ -274,7 +276,7 @@ fn table() -> Vec<Row> {
 impl Row {
     /// These tools need an answer before they know what to write. Without one they send nothing.
     fn reads_first(&self) -> bool {
-        let tools = "change_server_protection change_server_type delete_server add_custom_rule";
+        let tools = "change_server_protection disable_server_protection change_server_type delete_server add_custom_rule";
         let adds_tags = self.tool == "assign_document_tags" && self.args.get("mode").is_none();
         self.server == "unifi-mcp" || adds_tags || tools.split(' ').any(|tool| tool == self.tool)
     }

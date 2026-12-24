@@ -26,7 +26,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
         reg,
         client,
         "power_action_server",
-        "Execute a power action (poweron, shutdown, reboot, poweroff) on a Hetzner Cloud server.",
+        "Execute a power action (poweron, shutdown, reboot, poweroff) on a Hetzner Cloud server. Servers listed in HETZNER_PROTECTED_SERVERS refuse shutdown, reboot and poweroff.",
         json!({
             "type": "object",
             "properties": {
@@ -49,11 +49,36 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
 
                 let target = format!("server:{sid}");
                 let path = format!("/servers/{sid}/actions/{action}");
-                let old = old_value(async {
-                    let now = c.get(&format!("/servers/{sid}"), None).await.ok()?;
-                    Some(json!({ "status": now.pointer("/server/status")? }))
-                })
-                .await;
+                let stops = matches!(action.as_str(), "shutdown" | "reboot" | "poweroff");
+                if stops {
+                    refuse_if_protected_id(c.as_ref(), "power_action_server", &target, &action, sid)?;
+                }
+
+                let looked_up = if stops && c.has_protected_servers() {
+                    Some(read_server(c.as_ref(), sid).await?)
+                } else {
+                    None
+                };
+                if let Some((_, real_name)) = &looked_up {
+                    refuse_if_protected_name(
+                        c.as_ref(),
+                        "power_action_server",
+                        &target,
+                        &action,
+                        sid,
+                        real_name,
+                    )?;
+                }
+
+                let old = if let Some((server_resp, _)) = &looked_up {
+                    json!({ "status": server_resp.pointer("/server/status").cloned().unwrap_or(Value::Null) })
+                } else {
+                    old_value(async {
+                        let now = c.get(&format!("/servers/{sid}"), None).await.ok()?;
+                        Some(json!({ "status": now.pointer("/server/status")? }))
+                    })
+                    .await
+                };
                 let change = json!({ "old": old, "new": { "action": action } });
                 let ticket = c
                     .audit()
@@ -306,12 +331,12 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
         reg,
         client,
         "change_server_protection",
-        "Enable or disable Hetzner Cloud delete/rebuild protection on a server. Hetzner requires 'delete' and 'rebuild' to have the same value. Disabling protection is refused for servers listed in HETZNER_PROTECTED_SERVERS; enabling is always allowed.",
+        "Enable Hetzner Cloud delete and rebuild protection on a server. Hetzner requires 'delete' and 'rebuild' to have the same value. Switching protection off is a separate tool.",
         json!({
             "type": "object",
             "properties": {
                 "server_id": { "type": "integer", "minimum": 1 },
-                "delete": { "type": "boolean", "description": "Prevent the server from being deleted." },
+                "delete": { "type": "boolean", "description": "Prevent the server from being deleted. Must be true." },
                 "rebuild": { "type": "boolean", "description": "Prevent the server from being rebuilt. Must equal 'delete'." }
             },
             "required": ["server_id", "delete", "rebuild"]
@@ -323,42 +348,16 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 let delete = req_bool(&args, "delete")?;
                 let rebuild = req_bool(&args, "rebuild")?;
                 validate_protection_flags(delete, rebuild)?;
-
-                let target = format!("server:{sid}");
-                let server_resp = c.get(&format!("/servers/{sid}"), None).await?;
-                let real_name = server_resp
-                    .pointer("/server/name")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| McpError::Upstream {
-                        status: 502,
-                        message: format!(
-                            "Hetzner Cloud API did not return a valid server name for server {sid}"
-                        ),
-                    })?
-                    .to_string();
-
-                let enabling = delete && rebuild;
-                if !enabling && c.is_server_protected(sid, &real_name) {
-                    c.audit().log(
-                        "change_server_protection",
-                        &target,
-                        "change_protection",
-                        "blocked",
-                        &json!({
-                            "server_id": sid,
-                            "server_name": real_name,
-                            "delete": delete,
-                            "rebuild": rebuild,
-                            "reason": "disabling protection on a server listed in HETZNER_PROTECTED_SERVERS",
-                        }),
-                    );
-                    return Err(McpError::Forbidden(format!(
-                        "Refusing to disable protection on protected server '{real_name}' (id={sid}): matched HETZNER_PROTECTED_SERVERS"
-                    )));
+                if !delete {
+                    return Err(McpError::Validation(
+                        "change_server_protection only enables protection; switching it off needs disable_server_protection and the exact confirm_server_name".to_string(),
+                    ));
                 }
 
-                let body = json!({ "delete": delete, "rebuild": rebuild });
+                let target = format!("server:{sid}");
+                let (server_resp, real_name) = read_server(c.as_ref(), sid).await?;
+
+                let body = json!({ "delete": true, "rebuild": true });
                 let path = format!("/servers/{sid}/actions/change_protection");
                 let old = server_resp.pointer("/server/protection").cloned();
                 let change = json!({
@@ -381,6 +380,161 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
             })
         },
     );
+
+    // 20. disable_server_protection
+    register_tool(
+        reg,
+        client,
+        "disable_server_protection",
+        "Switch off Hetzner Cloud delete and rebuild protection on a server. Requires the exact case-sensitive confirm_server_name, as delete_server does. Refused for servers listed in HETZNER_PROTECTED_SERVERS.",
+        json!({
+            "type": "object",
+            "properties": {
+                "server_id": { "type": "integer", "minimum": 1 },
+                "confirm_server_name": { "type": "string", "minLength": 1, "maxLength": 253 }
+            },
+            "required": ["server_id", "confirm_server_name"]
+        }),
+        ToolAnnotations::destructive(),
+        |c, args| {
+            Box::pin(async move {
+                let sid = req_positive_u64(&args, "server_id")?;
+                let confirm_raw = req_str(&args, "confirm_server_name")?;
+                let confirm_name =
+                    validate_no_control_chars(confirm_raw, "confirm_server_name", 253)?;
+                if confirm_name.is_empty() {
+                    return Err(McpError::Validation(
+                        "'confirm_server_name' must not be empty".to_string(),
+                    ));
+                }
+
+                let target = format!("server:{sid}");
+                refuse_if_protected_id(
+                    c.as_ref(),
+                    "disable_server_protection",
+                    &target,
+                    "change_protection",
+                    sid,
+                )?;
+                let (server_resp, real_name) = read_server(c.as_ref(), sid).await?;
+                refuse_if_protected_name(
+                    c.as_ref(),
+                    "disable_server_protection",
+                    &target,
+                    "change_protection",
+                    sid,
+                    &real_name,
+                )?;
+
+                if confirm_name != real_name {
+                    c.audit().log(
+                        "disable_server_protection",
+                        &target,
+                        "change_protection",
+                        "blocked",
+                        &json!({
+                            "server_id": sid,
+                            "server_name": real_name,
+                            "confirm_server_name": confirm_name,
+                            "reason": "confirm_server_name mismatch",
+                        }),
+                    );
+                    return Err(McpError::Validation(format!(
+                        "confirm_server_name '{confirm_name}' does not match actual server name '{real_name}' for server {sid}"
+                    )));
+                }
+
+                let body = json!({ "delete": false, "rebuild": false });
+                let path = format!("/servers/{sid}/actions/change_protection");
+                let old = server_resp.pointer("/server/protection").cloned();
+                let change = json!({
+                    "server_name": real_name,
+                    "old": old.unwrap_or_else(|| json!("unknown")),
+                    "new": body,
+                });
+                let ticket = c
+                    .audit()
+                    .intent(
+                        "disable_server_protection",
+                        &target,
+                        "change_protection",
+                        change,
+                    )
+                    .await?;
+                let res = c.post_json(&path, Some(&body)).await;
+                ticket.done(&res, started(&res)).await;
+                res
+            })
+        },
+    );
+}
+
+async fn read_server(c: &HetznerClient, sid: u64) -> Result<(Value, String), McpError> {
+    let server_resp = c.get(&format!("/servers/{sid}"), None).await?;
+    let real_name = server_resp
+        .pointer("/server/name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| McpError::Upstream {
+            status: 502,
+            message: format!(
+                "Hetzner Cloud API did not return a valid server name for server {sid}"
+            ),
+        })?
+        .to_string();
+    Ok((server_resp, real_name))
+}
+
+fn refuse_if_protected_id(
+    c: &HetznerClient,
+    tool: &str,
+    target: &str,
+    action: &str,
+    sid: u64,
+) -> Result<(), McpError> {
+    if c.is_server_protected(sid, "") {
+        c.audit().log(
+            tool,
+            target,
+            action,
+            "blocked",
+            &json!({
+                "server_id": sid,
+                "reason": "server is protected by HETZNER_PROTECTED_SERVERS",
+            }),
+        );
+        return Err(McpError::Forbidden(format!(
+            "Refusing {action} on protected server id={sid}: matched HETZNER_PROTECTED_SERVERS"
+        )));
+    }
+    Ok(())
+}
+
+fn refuse_if_protected_name(
+    c: &HetznerClient,
+    tool: &str,
+    target: &str,
+    action: &str,
+    sid: u64,
+    real_name: &str,
+) -> Result<(), McpError> {
+    if c.is_server_protected(sid, real_name) {
+        c.audit().log(
+            tool,
+            target,
+            action,
+            "blocked",
+            &json!({
+                "server_id": sid,
+                "server_name": real_name,
+                "reason": "server is protected by HETZNER_PROTECTED_SERVERS",
+            }),
+        );
+        return Err(McpError::Forbidden(format!(
+            "Refusing {action} on protected server '{real_name}' (id={sid}): matched HETZNER_PROTECTED_SERVERS"
+        )));
+    }
+    Ok(())
 }
 
 /// Hetzner Cloud currently requires `delete` and `rebuild` protection to share

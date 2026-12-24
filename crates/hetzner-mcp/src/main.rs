@@ -35,7 +35,7 @@ mod tests {
     use axum::routing::{get, post};
     use axum::{Json, Router};
     use mcp_core::audit::AuditLogger;
-    use mcp_core::protocol::ToolRegistry;
+    use mcp_core::protocol::{JsonRpcRequest, ToolRegistry};
     use mcp_core::test_support::{
         assert_answers, assert_broken_answers, assert_health, BrokenUpstream, MarkedUpstream,
         R5_SECRET_MARKER as MARKER,
@@ -49,6 +49,7 @@ mod tests {
 
     #[derive(Default)]
     struct MockState {
+        get_calls: AtomicUsize,
         delete_calls: AtomicUsize,
         power_calls: Mutex<Vec<(u64, String)>>,
         change_type_calls: Mutex<Vec<(u64, Value)>>,
@@ -73,14 +74,24 @@ mod tests {
             )
             .route(
                 "/servers/{id}",
-                get(|Path(id): Path<u64>| async move {
-                    let name = match id {
-                        101 => "edge-01",
-                        202 => "hel1",
-                        _ => "unknown",
-                    };
-                    Json(json!({ "server": { "id": id, "name": name } }))
-                })
+                get(
+                    |State(st): State<Arc<MockState>>, Path(id): Path<u64>| async move {
+                        st.get_calls.fetch_add(1, Ordering::SeqCst);
+                        let name = match id {
+                            101 => "edge-01",
+                            202 => "hel1",
+                            _ => "unknown",
+                        };
+                        Json(json!({
+                            "server": {
+                                "id": id,
+                                "name": name,
+                                "status": "running",
+                                "protection": { "delete": true, "rebuild": true }
+                            }
+                        }))
+                    },
+                )
                 .delete(|State(st): State<Arc<MockState>>, Path(id): Path<u64>| async move {
                     st.delete_calls.fetch_add(1, Ordering::SeqCst);
                     Json(json!({
@@ -168,10 +179,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_19_tools_with_writes_on_and_14_in_read_only_mode() {
+    async fn lists_20_tools_with_writes_on_and_14_in_read_only_mode() {
         let (base, _) = spawn_mock_hetzner().await;
 
-        // Writes enabled (read_only = false): 14 RO + 5 write = 19 tools
+        // Writes enabled (read_only = false): 14 RO + 6 write = 20 tools
         let client_rw = Arc::new(HetznerClient::new_for_test(
             base.clone(),
             "example-rw-token",
@@ -181,7 +192,7 @@ mod tests {
         ));
         let mut reg_rw = ToolRegistry::new();
         tools::register_all(&mut reg_rw, client_rw);
-        assert_eq!(reg_rw.len(), 19);
+        assert_eq!(reg_rw.len(), 20);
 
         let ro_count = reg_rw
             .list()
@@ -194,12 +205,19 @@ mod tests {
             .filter(|d| !d.annotations.read_only_hint)
             .count();
         assert_eq!(ro_count, 14);
-        assert_eq!(write_count, 5);
+        assert_eq!(write_count, 6);
 
         let prot_def = reg_rw.get("change_server_protection").unwrap().definition();
         assert!(!prot_def.annotations.read_only_hint);
         assert!(!prot_def.annotations.destructive_hint);
         assert!(prot_def.annotations.idempotent_hint);
+
+        let disable_def = reg_rw
+            .get("disable_server_protection")
+            .unwrap()
+            .definition();
+        assert!(!disable_def.annotations.read_only_hint);
+        assert!(disable_def.annotations.destructive_hint);
 
         let del_def = reg_rw.get("delete_server").unwrap().definition();
         assert!(!del_def.annotations.read_only_hint);
@@ -604,13 +622,14 @@ mod tests {
             .is_err());
         assert!(mock.protection_calls.lock().await.is_empty());
 
-        // Protected server: disabling refused, enabling allowed
+        // Switching protection off is not this tool
         let err = tool
             .call(json!({ "server_id": 202, "delete": false, "rebuild": false }))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("HETZNER_PROTECTED_SERVERS"));
+        assert!(err.to_string().contains("disable_server_protection"));
         assert!(mock.protection_calls.lock().await.is_empty());
+        assert_eq!(mock.get_calls.load(Ordering::SeqCst), 0);
 
         let resp = tool
             .call(json!({ "server_id": 202, "delete": true, "rebuild": true }))
@@ -618,29 +637,19 @@ mod tests {
             .unwrap();
         assert_eq!(resp["action"]["id"], 9004);
 
-        // Unprotected server: disabling allowed
-        tool.call(json!({ "server_id": 101, "delete": false, "rebuild": false }))
-            .await
-            .unwrap();
-
         {
             let calls = mock.protection_calls.lock().await;
-            assert_eq!(calls.len(), 2);
+            assert_eq!(calls.len(), 1);
             assert_eq!(calls[0].0, 202);
             assert_eq!(calls[0].1, json!({ "delete": true, "rebuild": true }));
-            assert_eq!(calls[1].0, 101);
-            assert_eq!(calls[1].1, json!({ "delete": false, "rebuild": false }));
         }
 
         let events = read_audit_events(&audit_path);
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 1);
         assert_eq!(events[0]["tool"], "change_server_protection");
-        assert_eq!(events[0]["outcome"], "blocked");
-        assert_eq!(events[1]["outcome"], "ok");
-        assert_eq!(events[1]["details"]["server_name"], "hel1");
-        assert_eq!(events[1]["details"]["new"]["delete"], true);
-        assert_eq!(events[2]["outcome"], "ok");
-        assert_eq!(events[2]["details"]["new"]["rebuild"], false);
+        assert_eq!(events[0]["outcome"], "ok");
+        assert_eq!(events[0]["details"]["server_name"], "hel1");
+        assert_eq!(events[0]["details"]["new"]["delete"], true);
 
         let _ = std::fs::remove_file(&audit_path);
     }
@@ -659,6 +668,7 @@ mod tests {
         tools::register_all(&mut reg, Arc::clone(&client));
         reg.set_read_only(true);
         assert!(reg.get("change_server_protection").is_none());
+        assert!(reg.get("disable_server_protection").is_none());
         // Defense-in-depth: client rejects the POST even if called directly
         let body = json!({ "delete": true, "rebuild": true });
         assert!(client
@@ -666,6 +676,167 @@ mod tests {
             .await
             .is_err());
         assert!(mock.protection_calls.lock().await.is_empty());
+    }
+
+    async fn dispatch_tool(
+        reg: &ToolRegistry,
+        name: &str,
+        arguments: Value,
+    ) -> mcp_core::protocol::JsonRpcResponse {
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(json!({ "name": name, "arguments": arguments })),
+        };
+        reg.dispatch(SERVICE_NAME, "0.1.0", req).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn switching_protection_off_without_confirm_makes_zero_upstream_calls() {
+        let (base, _port, hits) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
+        let client = Arc::new(HetznerClient::new_for_test(
+            base,
+            "example-rw-token",
+            false,
+            &[],
+            AuditLogger::new(SERVICE_NAME),
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+
+        let missing = dispatch_tool(
+            &reg,
+            "disable_server_protection",
+            json!({ "server_id": 101 }),
+        )
+        .await;
+        assert_eq!(missing.error.as_ref().map(|e| e.code), Some(-32602));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let via_enable_tool = dispatch_tool(
+            &reg,
+            "change_server_protection",
+            json!({ "server_id": 101, "delete": false, "rebuild": false }),
+        )
+        .await;
+        assert_eq!(via_enable_tool.result.as_ref().unwrap()["isError"], true);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn disable_server_protection_requires_exact_name_and_audits() {
+        let (base, mock) = spawn_mock_hetzner().await;
+        let audit_path = test_audit_path("disable-protection");
+        let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
+        let client = Arc::new(HetznerClient::new_for_test(
+            base,
+            "example-rw-token",
+            false,
+            &["hel1"],
+            audit,
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        let tool = reg.get("disable_server_protection").unwrap();
+
+        let err = tool
+            .call(json!({ "server_id": 101, "confirm_server_name": "Edge-01" }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("does not match"));
+        assert!(mock.protection_calls.lock().await.is_empty());
+
+        let err = tool
+            .call(json!({ "server_id": 202, "confirm_server_name": "hel1" }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("HETZNER_PROTECTED_SERVERS"));
+        assert!(mock.protection_calls.lock().await.is_empty());
+
+        let resp = tool
+            .call(json!({ "server_id": 101, "confirm_server_name": "edge-01" }))
+            .await
+            .unwrap();
+        assert_eq!(resp["action"]["id"], 9004);
+        {
+            let calls = mock.protection_calls.lock().await;
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, 101);
+            assert_eq!(calls[0].1, json!({ "delete": false, "rebuild": false }));
+        }
+
+        let events = read_audit_events(&audit_path);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["outcome"], "blocked");
+        assert_eq!(events[1]["outcome"], "blocked");
+        assert_eq!(events[2]["tool"], "disable_server_protection");
+        assert_eq!(events[2]["outcome"], "ok");
+        assert_eq!(events[2]["details"]["new"]["delete"], false);
+
+        let _ = std::fs::remove_file(&audit_path);
+    }
+
+    #[tokio::test]
+    async fn protected_servers_refuse_stop_actions_with_zero_upstream_calls() {
+        let (base, _port, hits) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
+        let client = Arc::new(HetznerClient::new_for_test(
+            base,
+            "example-rw-token",
+            false,
+            &["101"],
+            AuditLogger::new(SERVICE_NAME),
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+
+        for action in ["shutdown", "reboot", "poweroff"] {
+            let answer = dispatch_tool(
+                &reg,
+                "power_action_server",
+                json!({ "server_id": 101, "action": action }),
+            )
+            .await;
+            let result = answer.result.expect("tool result");
+            assert_eq!(result["isError"], true, "{action}");
+            assert!(
+                result.to_string().contains("HETZNER_PROTECTED_SERVERS"),
+                "{action}"
+            );
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn protected_server_by_name_refuses_stop_actions_and_allows_poweron() {
+        let (base, mock) = spawn_mock_hetzner().await;
+        let client = Arc::new(HetznerClient::new_for_test(
+            base,
+            "example-rw-token",
+            false,
+            &["hel1"],
+            AuditLogger::new(SERVICE_NAME),
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        let tool = reg.get("power_action_server").unwrap();
+
+        for action in ["shutdown", "reboot", "poweroff"] {
+            let err = tool
+                .call(json!({ "server_id": 202, "action": action }))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("HETZNER_PROTECTED_SERVERS"));
+        }
+        assert!(mock.power_calls.lock().await.is_empty());
+        assert!(mock.get_calls.load(Ordering::SeqCst) >= 1);
+
+        let resp = tool
+            .call(json!({ "server_id": 202, "action": "poweron" }))
+            .await
+            .unwrap();
+        assert_eq!(resp["action"]["command"], "poweron");
+        assert_eq!(mock.power_calls.lock().await.len(), 1);
     }
 
     #[tokio::test]
