@@ -99,7 +99,7 @@ pub(super) fn register_ro(
     );
 }
 
-/// Register all 19 Hetzner Cloud tools (14 read-only + 5 audited write tools). The core hides and
+/// Register all 20 Hetzner Cloud tools (14 read-only + 6 audited write tools). The core hides and
 /// refuses the write tools while the server is read-only.
 pub fn register_all(reg: &mut ToolRegistry, client: Arc<HetznerClient>) {
     read::register(reg, &client);
