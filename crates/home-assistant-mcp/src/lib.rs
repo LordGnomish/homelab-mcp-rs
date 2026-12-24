@@ -615,6 +615,45 @@ mod tests {
         let _ = std::fs::remove_file(&audit_path);
     }
 
+    /// Home Assistant answers 200 with an empty list if there is no such helper, if the text is too
+    /// long, and also if nothing had to change.
+    #[tokio::test]
+    async fn a_helper_that_did_not_change_is_ok_only_if_it_has_the_value() {
+        let states = get(|Path(entity_id): Path<String>| async move {
+            let state = match entity_id.as_str() {
+                "input_text.note" => "Welcome",
+                "input_number.target" => "21.5",
+                "input_boolean.guests" => "on",
+                _ => return Err(StatusCode::NOT_FOUND),
+            };
+            Ok(Json(
+                json!({ "state": state, "attributes": { "mode": "text" } }),
+            ))
+        });
+        let services = post(|| async { Json(json!([])) });
+        let app = Router::new()
+            .route("/api/states/{entity_id}", states)
+            .route("/api/services/{domain}/{service}", services);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let audit = AuditLogger::new(SERVICE_NAME);
+        let (reg, _) = build_test_registry(base_url, MOCK_HA_TOKEN, audit);
+        for (entity_id, value, as_asked) in [
+            ("input_text.note", json!("Welcome"), true),
+            ("input_text.note", json!("x".repeat(120)), false),
+            ("input_text.missing", json!("Welcome"), false),
+            ("input_number.target", json!(21.5), true),
+            ("input_number.target", json!(22), false),
+            ("input_boolean.guests", json!(true), true),
+            ("input_boolean.guests", json!(false), false),
+        ] {
+            let args = json!({ "entity_id": entity_id, "value": value });
+            let answer = reg.get("set_input_helper").unwrap().call(args).await;
+            assert_eq!(answer.is_ok(), as_asked, "{entity_id} {value}");
+        }
+    }
+
     #[tokio::test]
     async fn unauthorized_upstream_token_and_healthz_behave_correctly() {
         let (base_url, _) = spawn_mock_ha().await;

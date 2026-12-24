@@ -766,6 +766,9 @@ mod tests {
         for line in audit_lines {
             let parsed: Value = serde_json::from_str(line).unwrap();
             assert_eq!(parsed["service"], SERVICE_NAME);
+            if parsed["tool"] == "set_battery_grid_charge_limit" {
+                assert_eq!(parsed["details"]["old"], 0.15);
+            }
             if parsed["phase"] == "intent" {
                 continue;
             }
@@ -773,6 +776,38 @@ mod tests {
             results += 1;
         }
         assert_eq!(results, 15);
+        let _ = std::fs::remove_file(&audit_path);
+    }
+
+    /// The change itself is never sent, so the log is certain about it.
+    #[tokio::test]
+    async fn a_login_that_fails_is_logged_as_an_error() {
+        let app = Router::new().fallback(|| async { StatusCode::INTERNAL_SERVER_ERROR });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let audit_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-audit");
+        std::fs::create_dir_all(&audit_dir).unwrap();
+        let audit_path = audit_dir.join(format!("evcc-mcp-login-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&audit_path);
+        let client = EvccClient::new(EvccConfig {
+            base_url,
+            api_token: None,
+            password: Some("example-password".to_string()),
+            tls_fingerprint: None,
+            timeout_secs: 5,
+            read_only: false,
+        });
+        let mut reg = ToolRegistry::new();
+        let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
+        register_tools(&mut reg, client.unwrap(), audit);
+        let tool = reg.get("set_battery_priority_soc").unwrap();
+        let error = tool.call(json!({ "soc": 50 })).await.unwrap_err();
+        assert!(error.to_string().contains("nothing was sent"));
+        let lines = std::fs::read_to_string(&audit_path).unwrap();
+        let last: Value = serde_json::from_str(lines.lines().last().unwrap()).unwrap();
+        assert_eq!(last["outcome"], "error");
         let _ = std::fs::remove_file(&audit_path);
     }
 

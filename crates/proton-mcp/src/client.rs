@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mcp_core::audit::{old_value, AuditLogger, AuditTicket};
+use mcp_core::audit::{old_value, turn, AuditLogger, AuditTicket};
 use mcp_core::error::McpError;
 use mcp_core::server::HealthProbe;
 use rustls::ClientConfig;
@@ -195,7 +195,7 @@ impl ProtonClient {
             Ok(r) => {
                 let still = "the message is still in the source mailbox";
                 let error = r.error.as_deref().unwrap_or(still);
-                ticket.result("error", json!({ "error": error }));
+                ticket.result(not_moved(&r.error), json!({ "error": error }));
             }
             // Only before the move command.
             Err(e) => ticket.result("error", json!({ "error": e.to_string() })),
@@ -223,9 +223,6 @@ impl ProtonClient {
             "old": { "mailbox": source_mailbox, "uids": uids, "uid_validity": uid_validity },
             // The messages get new UIDs there.
             "new": { "mailbox": destination_mailbox },
-            "source_mailbox": source_mailbox,
-            "destination_mailbox": destination_mailbox,
-            "count": uids.len(),
         });
         let ticket = self
             .audit
@@ -241,9 +238,12 @@ impl ProtonClient {
             .await;
         match &res {
             Ok(r) => ticket.result(
-                if r.moved { "success" } else { "error" },
+                if r.moved {
+                    "success"
+                } else {
+                    not_moved(&r.error)
+                },
                 json!({
-                    "count": r.moved_count,
                     "moved_uids": r.moved_uids,
                     "unmoved_uids": r.unmoved_uids,
                     "unknown_uids": r.unknown_uids,
@@ -272,6 +272,7 @@ impl ProtonClient {
         }
 
         let target = format!("{mailbox}:{uid}");
+        let _turn = turn(&target).await;
         let mut session = self.connect().await;
         let old = old_value(async {
             let session = session.as_mut().ok()?;
@@ -308,6 +309,12 @@ impl ProtonClient {
         session.logout().await;
         res
     }
+}
+
+/// A move with an error is one that nobody can be certain about. Without it Bridge shows what
+/// is still in the source mailbox.
+fn not_moved(error: &Option<String>) -> &'static str {
+    error.as_ref().map_or("error", |_| "unknown")
 }
 
 /// There is no session, so nothing has changed.

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
+use mcp_core::audit::turn;
 use mcp_core::error::McpError;
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
 use mcp_core::validate::{validate_id, validate_ipv4, validate_mac, validate_no_control_chars};
@@ -191,6 +192,8 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let sref = site_ref_param(&c, &args)?;
                 let s = encode(&sref);
 
+                // The call below replaces the settings of all ports of the switch.
+                let _turn = turn("switch ports").await;
                 let devices_res = c
                     .local_request(Method::GET, &format!("/proxy/network/api/s/{s}/stat/device"), None, None)
                     .await?;
@@ -349,6 +352,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let sref = site_ref_param(&c, &args)?;
                 let s = encode(&sref);
 
+                let _turn = turn(&mac).await;
                 let users_res = c
                     .local_request(Method::GET, &format!("/proxy/network/api/s/{s}/rest/user"), None, None)
                     .await?;

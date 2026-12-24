@@ -2,12 +2,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
-use mcp_core::audit::old_value;
+use mcp_core::audit::{old_value, only_length, turn};
 use mcp_core::error::McpError;
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::{validate_no_control_chars, validate_positive_i64};
 use reqwest::Method;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use urlencoding::encode;
 
 use crate::client::{normalize_webdav_path, NextcloudClient};
@@ -466,14 +466,10 @@ impl ToolHandler for CreateShareTool {
             ));
         }
 
-        let mut new: Map<String, Value> = form
-            .iter()
-            .map(|(key, value)| (key.clone(), json!(value)))
-            .collect();
-        if let Some(note) = new.get_mut("note") {
-            // Text for whoever opens the link, only its length belongs into the log.
-            *note = json!({ "bytes": note.as_str().map(str::len) });
-        }
+        let fields = form.iter().map(|(key, value)| (key.clone(), json!(value)));
+        let mut new = Value::Object(fields.collect());
+        // Text for whoever opens the link.
+        only_length(&mut new, "note");
         let change = json!({ "object": path, "old": Value::Null, "new": new });
         let ticket = self
             .0
@@ -520,6 +516,7 @@ impl ToolHandler for DeleteShareTool {
         let share_id = validate_positive_i64(share_id, "share_id")?;
         let path = format!("/ocs/v2.php/apps/files_sharing/api/v1/shares/{share_id}");
         let target = share_id.to_string();
+        let _turn = turn(&path).await;
         let old = old_value(async {
             let answer = self
                 .0
@@ -527,10 +524,13 @@ impl ToolHandler for DeleteShareTool {
                 .await
                 .ok()?;
             let share = answer.pointer("/ocs/data/0")?;
-            // The link itself stays out of the log.
+            // The link and its password stay out of the log. `share_with` is a name only for a
+            // user, a group, an e-mail address, another cloud or a team.
+            let person = matches!(share["share_type"].as_i64(), Some(0 | 1 | 4 | 6 | 7));
             Some(json!({
                 "path": share.get("path")?,
                 "share_type": share.get("share_type"),
+                "share_with": person.then(|| &share["share_with"]),
                 "permissions": share.get("permissions"),
                 "expiration": share.get("expiration"),
             }))

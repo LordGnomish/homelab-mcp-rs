@@ -1,9 +1,13 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use async_trait::async_trait;
-use mcp_core::audit::{old_value, AuditLogger};
+use mcp_core::audit::{names_a_secret, old_value, turn, AuditLogger};
 use mcp_core::error::McpError;
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use reqwest::Method;
 use serde_json::{json, Map, Value};
+use tokio::sync::Semaphore;
 use urlencoding::encode;
 
 use crate::client::HomeAssistantClient;
@@ -127,52 +131,106 @@ fn optional_object(args: &Value, field: &str) -> Result<Map<String, Value>, McpE
     }
 }
 
-/// The states that a service call is about to change, without the lists of possible values.
-async fn old_states(client: &HomeAssistantClient, entity_ids: &[String]) -> Value {
-    old_value(async {
-        let mut states = Vec::new();
-        for id in entity_ids {
-            let path = format!("/api/states/{}", encode(id));
-            let now = client
-                .request_json(Method::GET, &path, &[], None)
-                .await
-                .ok()?;
-            let mut attributes = now.get("attributes").cloned().unwrap_or_default();
-            if let Some(map) = attributes.as_object_mut() {
-                map.retain(|_, v| !v[0].is_string());
-            }
-            states.push(json!({
-                "entity_id": id,
-                "state": now.get("state")?,
-                "attributes": attributes,
-            }));
-        }
-        (!states.is_empty()).then(|| json!(states))
-    })
-    .await
+/// What a service can set, next to the state itself. The log has no other attributes, some of them
+/// hold links and codes.
+const SETTINGS: &[&str] = &[
+    "away_mode",
+    "brightness",
+    "color_mode",
+    "color_temp_kelvin",
+    "current_activity",
+    "current_position",
+    "current_tilt_position",
+    "direction",
+    "effect",
+    "fan_mode",
+    "fan_speed",
+    "group_members",
+    "hs_color",
+    "humidity",
+    "is_volume_muted",
+    "mode",
+    "operation_mode",
+    "oscillating",
+    "percentage",
+    "preset_mode",
+    "repeat",
+    "rgb_color",
+    "rgbw_color",
+    "rgbww_color",
+    "shuffle",
+    "sound_mode",
+    "source",
+    "swing_horizontal_mode",
+    "swing_mode",
+    "target_temp_high",
+    "target_temp_low",
+    "temperature",
+    "volume_level",
+    "xy_color",
+];
+
+/// The states that a service call is about to change, read a few at a time. One that does not
+/// come within five seconds is `unknown`, the others are not.
+async fn read_states(client: &HomeAssistantClient, entity_ids: &[String]) -> Vec<Value> {
+    let places = Arc::new(Semaphore::new(16));
+    let read = |id: &String| {
+        let (client, places) = (client.clone(), Arc::clone(&places));
+        let path = format!("/api/states/{}", encode(id));
+        tokio::spawn(old_value(async move {
+            let _place = places.acquire().await.ok()?;
+            let now = client.request_json(Method::GET, &path, &[], None).await;
+            now.ok().filter(|now| now.get("state").is_some())
+        }))
+    };
+    let reads: Vec<_> = entity_ids.iter().map(read).collect();
+    let mut states = Vec::new();
+    for read in reads {
+        states.push(read.await.unwrap_or_else(|_| json!("unknown")));
+    }
+    states
 }
 
-/// A helper in password mode, or one that is named after a code, holds a code.
-/// The log says that it was changed, but not from what to what.
-fn hide_codes(entity_ids: &[String], old: &mut Value, sent: &mut Value) {
-    for (i, id) in entity_ids.iter().enumerate() {
-        let is_code = |word: &str| {
-            matches!(
-                word,
-                "code" | "pin" | "psk" | "passphrase" | "password" | "secret" | "token"
-            )
-        };
-        let named = id.split(['.', '_']).any(is_code);
-        if named || old[i]["attributes"]["mode"] == "password" {
-            let codes = [
-                old.pointer_mut(&format!("/{i}/state")),
-                sent.get_mut("value"),
-            ];
-            for code in codes.into_iter().flatten() {
-                *code = json!("[REDACTED]");
-            }
+/// Whether the value of a helper may be a code: it is named after one, or it is a text and Home
+/// Assistant did not say that it is a plain one.
+fn may_be_a_code(entity_id: &str, now: &Value) -> bool {
+    let attributes = &now["attributes"];
+    let (domain, name) = entity_id.split_once('.').unwrap_or((entity_id, ""));
+    match domain {
+        "input_text" if attributes["mode"] != "text" => true,
+        "input_text" | "input_number" | "input_select" | "number" | "select" => {
+            let title = attributes["friendly_name"].as_str().unwrap_or("");
+            names_a_secret(name) || names_a_secret(title)
         }
+        _ => false,
     }
+}
+
+/// The states as the log shows them. Of a code it says that there was one.
+fn old_states(entity_ids: &[String], states: &[Value]) -> Value {
+    let entities = entity_ids.iter().zip(states).map(|(id, now)| {
+        let mut settings = now["attributes"].as_object().cloned().unwrap_or_default();
+        settings.retain(|name, _| SETTINGS.contains(&name.as_str()));
+        let state = match now.get("state") {
+            Some(_) if may_be_a_code(id, now) => json!("[REDACTED]"),
+            Some(state) => state.clone(),
+            None => json!("unknown"),
+        };
+        json!({ "entity_id": id, "state": state, "attributes": settings })
+    });
+    let entities: Vec<Value> = entities.collect();
+    if entities.is_empty() {
+        return json!("unknown");
+    }
+    json!(entities)
+}
+
+/// The entities that Home Assistant names in its answer. A device that reports its new state
+/// after the call is not among them.
+fn changed_during_call(answer: &Value) -> Option<Value> {
+    let states = answer.as_array()?.iter();
+    let changed: BTreeSet<&str> = states.filter_map(|s| s["entity_id"].as_str()).collect();
+    Some(json!({ "changed_during_call": changed }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -185,14 +243,17 @@ async fn audited_write(
     payload: &Value,
     old: Value,
     new: Value,
+    check: impl FnOnce(Value) -> Result<Value, McpError>,
 ) -> Result<Value, McpError> {
     let action = format!("POST {path}");
     let change = json!({ "object": target, "old": old, "new": new });
     let ticket = audit.intent(tool, target, &action, change).await?;
-    let res = client
+    let answer = client
         .request_json(Method::POST, path, &[], Some(payload))
         .await;
-    ticket.done(&res, Value::Null);
+    let changed = answer.as_ref().ok().and_then(changed_during_call);
+    let res = answer.and_then(check);
+    ticket.done(&res, changed.unwrap_or_default());
     Ok(json!({
         "status": "ok",
         "tool": tool,
@@ -793,15 +854,21 @@ impl ToolHandler for CallServiceTool {
         let target = entity_id
             .clone()
             .unwrap_or_else(|| format!("{domain}.{service}"));
+        let entity_ids = collect_entity_ids(None, &service_data)?;
+        // They are sorted, so two calls never wait for each other.
+        let mut turns = Vec::new();
+        for id in &entity_ids {
+            turns.push(turn(id).await);
+        }
         // A scene, an area or a device stands for entities that are not known here.
         let by_group = |field: &&str| service_data.contains_key(*field);
-        let entity_ids = if domain == "scene" || UNKNOWN_TARGET_FIELDS.iter().any(by_group) {
-            Vec::new()
+        let states = if domain == "scene" || UNKNOWN_TARGET_FIELDS.iter().any(by_group) {
+            vec![Value::Null; entity_ids.len()]
         } else {
-            collect_entity_ids(None, &service_data)?
+            read_states(&self.client, &entity_ids).await
         };
+        let old = old_states(&entity_ids, &states);
         let payload = Value::Object(service_data);
-        let mut old = old_states(&self.client, &entity_ids).await;
         let mut new = json!({
             "domain": domain,
             "service": service,
@@ -809,7 +876,15 @@ impl ToolHandler for CallServiceTool {
             "confirm_sensitive": confirm_sensitive,
             "service_data": payload,
         });
-        hide_codes(&entity_ids, &mut old, &mut new["service_data"]);
+        let mut named = entity_ids.iter().zip(&states);
+        let nameless = entity_ids.is_empty() && domain == "input_text";
+        if nameless || named.any(|(id, now)| may_be_a_code(id, now)) {
+            for field in ["value", "option", "options"] {
+                if let Some(code) = new["service_data"].get_mut(field) {
+                    *code = json!("[REDACTED]");
+                }
+            }
+        }
 
         audited_write(
             &self.client,
@@ -820,6 +895,7 @@ impl ToolHandler for CallServiceTool {
             &payload,
             old,
             new,
+            Ok,
         )
         .await
     }
@@ -881,6 +957,7 @@ impl ToolHandler for TriggerAutomationTool {
             &payload,
             Value::Null,
             payload.clone(),
+            Ok,
         )
         .await
     }
@@ -945,8 +1022,19 @@ impl ToolHandler for RunScriptTool {
             &payload_val,
             Value::Null,
             payload_val.clone(),
+            Ok,
         )
         .await
+    }
+}
+
+/// Whether a helper is in this state already. Home Assistant shows every state as a text.
+fn has_value(state: &Value, value: &Value) -> bool {
+    let state = state.as_str().unwrap_or("");
+    match value {
+        Value::Bool(on) => state == if *on { "on" } else { "off" },
+        Value::Number(number) => state.parse().ok() == number.as_f64(),
+        other => other == state,
     }
 }
 
@@ -1039,10 +1127,26 @@ impl ToolHandler for SetInputHelperTool {
             }
         };
 
+        let _turn = turn(&entity_id).await;
         let entity_ids = [entity_id];
-        let mut old = old_states(&self.client, &entity_ids).await;
+        let states = read_states(&self.client, &entity_ids).await;
+        let old = old_states(&entity_ids, &states);
         let mut new = json!({ "entity_id": entity_ids[0], "value": value });
-        hide_codes(&entity_ids, &mut old, &mut new);
+        if may_be_a_code(&entity_ids[0], &states[0]) {
+            new["value"] = json!("[REDACTED]");
+        }
+        // A helper takes its value at once, so an empty list means that nothing has changed.
+        let as_asked = has_value(&states[0]["state"], value);
+        let check = |answer: Value| {
+            if as_asked || !answer.as_array().is_some_and(Vec::is_empty) {
+                return Ok(answer);
+            }
+            let message = "nothing was changed: there is no such helper, or it does not allow this value, or it has it already";
+            Err(McpError::Upstream {
+                status: 200,
+                message: message.to_string(),
+            })
+        };
 
         audited_write(
             &self.client,
@@ -1053,6 +1157,7 @@ impl ToolHandler for SetInputHelperTool {
             &payload,
             old,
             new,
+            check,
         )
         .await
     }

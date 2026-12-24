@@ -26,7 +26,10 @@ const HIDDEN: &str = "example-hidden";
 /// Server, tool, arguments, the value from before, and what the log has to say about the new one.
 /// "args" means the arguments themselves.
 const TABLE: &str = r#"[
-["adguard-mcp", "add_rewrite", {"domain": "nas.example.com", "answer": "192.0.2.5"}, null, "args"],
+["adguard-mcp", "add_rewrite", {"domain": "NAS.example.com", "answer": "192.0.2.7"},
+    [{"domain": "nas.example.com", "answer": "192.0.2.6", "enabled": true},
+     {"domain": "nas.example.com", "answer": "192.0.2.5", "enabled": true}], "args"],
+["adguard-mcp", "add_rewrite", {"domain": "new.example.com", "answer": "192.0.2.7"}, null, "args"],
 ["adguard-mcp", "delete_rewrite", {"domain": "nas.example.com", "answer": "192.0.2.5"},
     {"domain": "nas.example.com", "answer": "192.0.2.5", "enabled": true}, null],
 ["adguard-mcp", "toggle_protection", {"enabled": false}, {"enabled": true, "duration": 0}, "args"],
@@ -53,7 +56,7 @@ const TABLE: &str = r#"[
     [{"soc": 50}], "args"],
 ["evcc-mcp", "set_battery_priority_soc", {"soc": 50}, 20, "args"],
 ["evcc-mcp", "set_battery_buffer_soc", {"soc": 50}, 30, "args"],
-["evcc-mcp", "set_battery_grid_charge_limit", {"cost": 0.25}, 0.15, "args"],
+["evcc-mcp", "set_battery_grid_charge_limit", {"cost": 0.25}, null, "args"],
 ["evcc-mcp", "set_battery_discharge_control", {"enable": true}, false, "args"],
 
 ["hetzner-mcp", "power_action_server", {"server_id": 101, "action": "reboot"}, {"status": "running"}, {"action": "reboot"}],
@@ -67,30 +70,69 @@ const TABLE: &str = r#"[
 
 ["home-assistant-mcp", "call_service",
     {"domain": "light", "service": "turn_on", "entity_id": "light.kitchen", "service_data": {"brightness_pct": 40}},
-    [{"entity_id": "light.kitchen", "state": "on", "attributes": {"brightness": 120, "entity_picture": "/a?token=[REDACTED]"}}],
+    [{"entity_id": "light.kitchen", "state": "on", "attributes": {"brightness": 120}}],
     {"service": "turn_on", "service_data": {"brightness_pct": 40, "entity_id": "light.kitchen"}}],
+["home-assistant-mcp", "call_service",
+    {"domain": "light", "service": "turn_off", "service_data": {"entity_id": ["light.missing", "light.kitchen"]}},
+    [{"entity_id": "light.kitchen", "state": "on", "attributes": {"brightness": 120}},
+     {"entity_id": "light.missing", "state": "unknown", "attributes": {}}], {"service": "turn_off"}],
+["home-assistant-mcp", "call_service",
+    {"domain": "light", "service": "turn_off", "entity_id": "light.kitchen", "service_data": {"area_id": "hall"}},
+    [{"entity_id": "light.kitchen", "state": "unknown", "attributes": {}}], {"service_data": {"area_id": "hall", "entity_id": "light.kitchen"}}],
+["home-assistant-mcp", "call_service",
+    {"domain": "scene", "service": "turn_on", "entity_id": "scene.evening", "confirm_sensitive": true},
+    [{"entity_id": "scene.evening", "state": "unknown", "attributes": {}}], {"service": "turn_on"}],
+["home-assistant-mcp", "call_service", {"domain": "light", "service": "turn_off", "service_data": {"area_id": "hall"}},
+    "unknown", {"service_data": {"area_id": "hall"}}],
+["home-assistant-mcp", "call_service",
+    {"domain": "switch", "service": "turn_off", "entity_id": "switch.gpio_pin_4"},
+    [{"entity_id": "switch.gpio_pin_4", "state": "on", "attributes": {}}], {"service": "turn_off"}],
+["home-assistant-mcp", "call_service",
+    {"domain": "media_player", "service": "volume_set", "entity_id": "media_player.kitchen", "service_data": {"volume_level": 0.2}},
+    [{"entity_id": "media_player.kitchen", "state": "playing", "attributes": {"source": "HDMI 1", "volume_level": 0.4}}],
+    {"service_data": {"volume_level": 0.2, "entity_id": "media_player.kitchen"}}],
 ["home-assistant-mcp", "set_input_helper", {"entity_id": "input_number.target", "value": 21.5},
     [{"entity_id": "input_number.target", "state": "19.0", "attributes": {}}], "args"],
-["home-assistant-mcp", "set_input_helper", {"entity_id": "input_text.front_door_code", "value": "example-hidden"},
-    [{"entity_id": "input_text.front_door_code", "state": "[REDACTED]", "attributes": {}}], {"value": "[REDACTED]"}],
+["home-assistant-mcp", "set_input_helper", {"entity_id": "input_text.shopping_list", "value": "Bread"},
+    [{"entity_id": "input_text.shopping_list", "state": "Milk", "attributes": {"mode": "text"}}], "args"],
+["home-assistant-mcp", "set_input_helper", {"entity_id": "input_text.front_door_code", "value": "example-hidden-2"},
+    [{"entity_id": "input_text.front_door_code", "state": "[REDACTED]", "attributes": {"mode": "text"}}], {"value": "[REDACTED]"}],
+["home-assistant-mcp", "set_input_helper", {"entity_id": "input_text.weather_api_key", "value": "example-hidden-2"},
+    [{"entity_id": "input_text.weather_api_key", "state": "[REDACTED]", "attributes": {"mode": "text"}}], {"value": "[REDACTED]"}],
+["home-assistant-mcp", "set_input_helper", {"entity_id": "input_text.guest_wifi", "value": "example-hidden-2"},
+    [{"entity_id": "input_text.guest_wifi", "state": "[REDACTED]", "attributes": {"mode": "text"}}], {"value": "[REDACTED]"}],
 ["home-assistant-mcp", "call_service",
-    {"domain": "input_text", "service": "set_value", "service_data": {"entity_id": "input_text.guest", "value": "example-hidden"}},
-    [{"entity_id": "input_text.guest", "state": "[REDACTED]", "attributes": {"mode": "password"}}],
-    {"service_data": {"entity_id": "input_text.guest", "value": "[REDACTED]"}}],
+    {"domain": "input_text", "service": "set_value", "service_data": {"entity_id": ["input_text.guest", "input_text.missing"], "value": "example-hidden-2"}},
+    [{"entity_id": "input_text.guest", "state": "[REDACTED]", "attributes": {"mode": "password"}},
+     {"entity_id": "input_text.missing", "state": "unknown", "attributes": {}}], {"service_data": {"value": "[REDACTED]"}}],
+["home-assistant-mcp", "call_service",
+    {"domain": "input_number", "service": "set_value", "service_data": {"entity_id": "input_number.door_pin", "area_id": "hall", "value": "example-hidden-2"}},
+    [{"entity_id": "input_number.door_pin", "state": "unknown", "attributes": {}}], {"service_data": {"value": "[REDACTED]"}}],
+["home-assistant-mcp", "call_service",
+    {"domain": "input_text", "service": "set_value", "service_data": {"label_id": "doors", "value": "example-hidden-2"}},
+    "unknown", {"service_data": {"label_id": "doors", "value": "[REDACTED]"}}],
+["home-assistant-mcp", "call_service",
+    {"domain": "input_select", "service": "select_option", "entity_id": "input_select.door_code", "service_data": {"option": "example-hidden-2"}},
+    [{"entity_id": "input_select.door_code", "state": "[REDACTED]", "attributes": {}}], {"service_data": {"option": "[REDACTED]"}}],
+["home-assistant-mcp", "call_service",
+    {"domain": "input_select", "service": "set_options", "entity_id": "input_select.door_code", "service_data": {"options": ["example-hidden-2"]}},
+    [{"entity_id": "input_select.door_code", "state": "[REDACTED]", "attributes": {}}], {"service_data": {"options": "[REDACTED]"}}],
 ["home-assistant-mcp", "trigger_automation", {"entity_id": "automation.lights", "skip_condition": false}, null, "args"],
 ["home-assistant-mcp", "run_script", {"entity_id": "script.evening", "variables": {"level": 3}}, null, "args"],
 
 ["immich-mcp", "create_album", {"album_name": "Summer"}, null, {"albumName": "Summer"}],
 ["immich-mcp", "add_assets_to_album",
     {"album_id": "22222222-2222-4222-8222-222222222222", "asset_ids": ["11111111-1111-4111-8111-111111111111"]},
-    null, {"ids": ["11111111-1111-4111-8111-111111111111"]}],
+    "unknown", {"ids": ["11111111-1111-4111-8111-111111111111"]}],
 
 ["nextcloud-mcp", "create_folder", {"path": "/Projects/2026"}, null, "args"],
 ["nextcloud-mcp", "create_share",
     {"path": "/Projects", "share_type": 3, "permissions": 1, "expire_date": "2030-01-01", "note": "example-hidden"},
     null, {"path": "/Projects", "permissions": "1", "expireDate": "2030-01-01", "note": {"bytes": 14}}],
 ["nextcloud-mcp", "delete_share", {"share_id": 17},
-    {"path": "/Projects", "share_type": 3, "permissions": 1, "expiration": null}, null],
+    {"path": "/Projects", "share_type": 3, "share_with": null, "permissions": 1, "expiration": null}, null],
+["nextcloud-mcp", "delete_share", {"share_id": 18},
+    {"path": "/Projects", "share_type": 0, "share_with": "bob", "permissions": 31, "expiration": null}, null],
 ["nextcloud-mcp", "move_path", {"source_path": "/a.txt", "destination_path": "/b.txt"},
     {"path": "/a.txt"}, {"path": "/b.txt", "overwrite": false}],
 
@@ -108,17 +150,14 @@ const TABLE: &str = r#"[
     {"node": "pve01", "guest_type": "qemu", "vmid": 100, "snapname": "before", "confirm": true}, {"status": "running"}, "args"],
 ["proxmox-mcp", "proxmox_delete_snapshot",
     {"node": "pve01", "guest_type": "qemu", "vmid": 100, "snapname": "before", "confirm": true},
-    {"name": "before", "snaptime": 1700000000}, null],
+    {"name": "before", "snaptime": 1700000000, "description": {"bytes": 14}}, null],
 
 ["unifi-mcp", "create_firewall_policy",
     {"name": "Allow lab", "action_type": "ALLOW", "source_zone_id": "aaaaaaaa-0000-4000-8000-000000000001", "destination_zone_id": "bbbbbbbb-0000-4000-8000-000000000002"},
     null, {"name": "Allow lab", "enabled": true}],
-["unifi-mcp", "update_firewall_policy", {"policy_id": "user-1", "enabled": false},
-    {"name": "Printer", "enabled": true, "loggingEnabled": true, "action": {"type": "BLOCK"}, "source": {"zoneId": "aaaaaaaa-0000-4000-8000-000000000001"},
-     "destination": {"zoneId": "bbbbbbbb-0000-4000-8000-000000000002"}, "ipProtocolScope": {"ipVersion": "IPV4"}},
-    {"name": "Printer", "enabled": false}],
+["unifi-mcp", "update_firewall_policy", {"policy_id": "user-1", "enabled": false}, {"enabled": true}, {"enabled": false}],
 ["unifi-mcp", "delete_firewall_policy", {"policy_id": "user-1"},
-    {"id": "user-1", "index": 1, "metadata": {"origin": "USER_DEFINED"}, "name": "Printer", "enabled": true,
+    {"id": "user-1", "index": 1, "metadata": {"origin": "USER_DEFINED"}, "name": "Printer", "enabled": true, "description": {"bytes": 14},
      "loggingEnabled": true, "action": {"type": "BLOCK"}, "source": {"zoneId": "aaaaaaaa-0000-4000-8000-000000000001"},
      "destination": {"zoneId": "bbbbbbbb-0000-4000-8000-000000000002"}, "ipProtocolScope": {"ipVersion": "IPV4"}}, null],
 ["unifi-mcp", "update_switch_port", {"device_name_or_mac": "example-switch", "port_idx": 2, "native_network_id": "net-new"},
@@ -140,7 +179,7 @@ const STORED: &str = r#"{
     {"domain": "nas.example.com", "answer": "192.0.2.6", "enabled": true},
     {"domain": "nas.example.com", "answer": "192.0.2.5", "enabled": true}],
 "/api/state": {
-    "prioritySoc": 20, "bufferSoc": 30, "batteryGridChargeLimit": 0.15, "batteryDischargeControl": false,
+    "prioritySoc": 20, "bufferSoc": 30, "batteryDischargeControl": false,
     "loadpoints": [{"mode": "off"}, {"mode": "now", "limitSoc": 100, "limitEnergy": 7, "minCurrent": 6,
         "maxCurrent": 16, "phasesConfigured": 1, "vehicleName": "car2"}],
     "vehicles": {"car1": {"plan": {"soc": 60, "time": "2030-01-01T06:00:00Z"}, "repeatingPlans": [{"soc": 50}]},
@@ -149,15 +188,27 @@ const STORED: &str = r#"{
     "protection": {"delete": false, "rebuild": false}}},
 "/api/states/light.kitchen": {"state": "on", "attributes":
     {"brightness": 120, "effect_list": ["rainbow"], "entity_picture": "/a?token=example-hidden"}},
+"/api/states/scene.evening": {"state": "2026-12-01T10:00:00+00:00", "attributes": {}},
+"/api/states/switch.gpio_pin_4": {"state": "on", "attributes": {}},
+"/api/states/media_player.kitchen": {"state": "playing", "attributes": {"volume_level": 0.4, "source": "HDMI 1",
+    "media_content_id": "http://192.0.2.5/example-hidden/a.m3u8", "media_title": "http://192.0.2.5/a?s=example-hidden"}},
 "/api/states/input_number.target": {"state": "19.0", "attributes": {}},
-"/api/states/input_text.front_door_code": {"state": "example-hidden", "attributes": {}},
+"/api/states/input_number.door_pin": {"state": "example-hidden", "attributes": {}},
+"/api/states/input_select.door_code": {"state": "example-hidden", "attributes": {"options": ["example-hidden"]}},
+"/api/states/input_text.shopping_list": {"state": "Milk", "attributes": {"mode": "text", "friendly_name": "Shopping"}},
+"/api/states/input_text.front_door_code": {"state": "example-hidden", "attributes": {"mode": "text"}},
+"/api/states/input_text.weather_api_key": {"state": "example-hidden", "attributes": {"mode": "text"}},
+"/api/states/input_text.guest_wifi": {"state": "example-hidden", "attributes": {"mode": "text", "friendly_name": "WiFi password"}},
 "/api/states/input_text.guest": {"state": "example-hidden", "attributes": {"mode": "password"}},
 "/ocs/v2.php/apps/files_sharing/api/v1/shares/17": {"ocs": {"data": [{"path": "/Projects", "share_type": 3,
-    "permissions": 1, "expiration": null, "url": "https://cloud.example.com/s/example-hidden"}]}},
+    "permissions": 1, "expiration": null, "url": "https://cloud.example.com/s/example-hidden", "share_with": "example-hidden"}]}},
+"/ocs/v2.php/apps/files_sharing/api/v1/shares/18": {"ocs": {"data": [{"path": "/Projects", "share_type": 0,
+    "permissions": 31, "expiration": null, "share_with": "bob"}]}},
 "/api/documents/7/": {"title": "Old title", "correspondent": 3, "tags": [1, 2]},
 "/api2/json/nodes/pve01/qemu/100/status/current": {"data": {"status": "running"}},
 "/api2/json/nodes/pve01/lxc/101/status/current": {"data": {"status": "stopped"}},
-"/api2/json/nodes/pve01/qemu/100/snapshot": {"data": [{"name": "current"}, {"name": "before", "snaptime": 1700000000}]},
+"/api2/json/nodes/pve01/qemu/100/snapshot": {"data": [{"name": "current"},
+    {"name": "before", "snaptime": 1700000000, "description": "example-hidden"}]},
 "/proxy/network/integration/v1/info": {"applicationVersion": "11.1.65"},
 "/proxy/network/api/s/default/stat/device": {"data": [{"_id": "dev-1", "name": "example-switch",
     "port_table": [{"port_idx": 2, "mac_table": [{"hostname": "example-hidden"}]}, {"port_idx": 3}],
@@ -202,13 +253,19 @@ impl Row {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Mood {
     Normal,
     /// A write gets HTTP 400.
     Refuses,
     /// A write gets HTTP 200 with a no inside.
     RefusesInside,
+    /// A write is done and gets HTTP 500.
+    Fails,
+    /// A write is done and gets HTTP 200 with half an answer.
+    Half,
+    /// A write is done, after that nothing can be read.
+    NoReadBack,
     /// The answer to a write takes this many milliseconds.
     Slow(u64),
     /// A read gets an answer that nobody understands.
@@ -222,6 +279,8 @@ struct Upstream {
     audit_file: PathBuf,
     /// The audit lines at the moment of each write.
     writes: Arc<Mutex<Vec<Vec<Value>>>>,
+    /// How many of them there are at the moment of each read.
+    reads: Arc<Mutex<Vec<usize>>>,
     policies: Arc<Mutex<BTreeMap<String, Value>>>,
 }
 
@@ -229,11 +288,13 @@ impl Upstream {
     async fn start(mood: Mood, audit_file: &Path) -> (Self, String) {
         let rows = table().into_iter();
         let mut policies = rows.filter(|row| row.tool == "delete_firewall_policy");
-        let policy = policies.next().unwrap().old;
+        let mut policy = policies.next().unwrap().old;
+        policy["description"] = json!(HIDDEN);
         let upstream = Self {
             mood,
             audit_file: audit_file.to_path_buf(),
             writes: Arc::default(),
+            reads: Arc::default(),
             policies: Arc::new(Mutex::new([("user-1".to_string(), policy)].into())),
         };
         let app = Router::new().fallback(answer).with_state(upstream.clone());
@@ -245,6 +306,10 @@ impl Upstream {
 
     fn writes(&self) -> Vec<Vec<Value>> {
         self.writes.lock().unwrap().clone()
+    }
+
+    fn reads(&self) -> Vec<usize> {
+        self.reads.lock().unwrap().clone()
     }
 
     fn policy(&self, method: &Method, id: &str, body: &[u8]) -> Option<Value> {
@@ -274,14 +339,23 @@ async fn answer(State(up): State<Upstream>, method: Method, uri: Uri, body: Byte
         up.writes.lock().unwrap().push(lines);
         match up.mood {
             Mood::Refuses => return (StatusCode::BAD_REQUEST, "refused").into_response(),
+            Mood::RefusesInside if path.starts_with("/api/services/") => {
+                return Json(json!([])).into_response()
+            }
             Mood::RefusesInside if !path.ends_with("/assets") => {
                 return Json(json!({ "meta": { "rc": "error", "msg": "refused" } })).into_response()
             }
             Mood::Slow(millis) => tokio::time::sleep(Duration::from_millis(millis)).await,
             _ => {}
         }
-    } else if up.mood == Mood::Strange {
-        return Json(json!({ "strange": true })).into_response();
+    } else {
+        up.reads.lock().unwrap().push(lines(&up.audit_file).len());
+        if up.mood == Mood::Strange {
+            return Json(json!({ "strange": true })).into_response();
+        }
+        if up.mood == Mood::NoReadBack && !up.writes().is_empty() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     }
     let found = if let Some((_, id)) = path.split_once("/firewall/policies") {
         up.policy(&method, id.trim_start_matches('/'), &body)
@@ -293,9 +367,19 @@ async fn answer(State(up): State<Upstream>, method: Method, uri: Uri, body: Byte
     } else if method == Method::GET {
         let stored: Value = serde_json::from_str(STORED).unwrap();
         stored.get(path).cloned()
+    } else if path.starts_with("/api/services/") {
+        let changed = json!({ "entity_id": "light.kitchen", "state": "example" });
+        Some(json!([changed, changed]))
     } else {
         Some(json!({ "data": "example" }))
     };
+    match up.mood {
+        Mood::Fails if method != Method::GET => {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Mood::Half if method != Method::GET => return "{\"data\": \"exam".into_response(),
+        _ => {}
+    }
     let missing = || StatusCode::NOT_FOUND.into_response();
     found.map_or_else(missing, |found| Json(found).into_response())
 }
@@ -421,14 +505,14 @@ async fn call(row: &Row, base: &str, audit_file: &Path) -> Result<String, String
 }
 
 /// Calls the tool of a row against an upstream in this mood.
-/// Returns the answer, the audit lines at each write, and the audit lines at the end.
-async fn run(row: &Row, mood: Mood) -> (Result<String, String>, Vec<Vec<Value>>, Vec<Value>) {
+/// Returns the answer, the upstream, and the audit lines at the end.
+async fn run(row: &Row, mood: Mood) -> (Result<String, String>, Upstream, Vec<Value>) {
     let file = new_audit_file();
     let (up, base) = Upstream::start(mood, &file).await;
     let answer = call(row, &base, &file).await;
     let events = lines(&file);
     let _ = std::fs::remove_file(&file);
-    (answer, up.writes(), events)
+    (answer, up, events)
 }
 
 /// One `intent` line and one `result` line with the same id, about the same thing.
@@ -474,19 +558,19 @@ fn the_table_has_every_write_tool() {
 async fn every_write_logs_old_and_new_before_the_upstream_gets_it() {
     let mut ids = HashSet::new();
     for row in table() {
-        let (tool, (answer, writes, events)) = (&row.tool, run(&row, Mood::Normal).await);
+        let (tool, (answer, up, events)) = (&row.tool, run(&row, Mood::Normal).await);
         answer.unwrap_or_else(|error| panic!("{tool}: {error}"));
-        assert!(!writes.is_empty(), "{tool}: nothing was sent");
-        for lines in &writes {
+        assert!(!up.writes().is_empty(), "{tool}: nothing was sent");
+        for lines in &up.writes() {
             assert_eq!(lines[..], events[..1], "{tool}: before the write");
         }
         assert_pair(tool, &events, "ok");
         for event in &events {
             let details = &event["details"];
             assert_eq!(details["old"], row.old, "{tool}: old");
-            assert!(holds(&details["new"], &row.new), "{tool}: {details}");
-            assert!(details.get("error").is_none(), "{tool}: {details}");
-            assert!(!event.to_string().contains(HIDDEN), "{tool}: {event}");
+            assert!(holds(&details["new"], &row.new), "{tool}: new");
+            assert!(details.get("error").is_none(), "{tool}: error");
+            assert!(!event.to_string().contains(HIDDEN), "{tool}: a secret");
         }
         assert!(ids.insert(events[0]["id"].clone()), "{tool}: same id again");
     }
@@ -498,6 +582,7 @@ async fn a_refused_write_is_logged_as_an_error() {
         "add_assets_to_album",
         "update_switch_port",
         "set_client_fixed_ip",
+        "set_input_helper",
     ];
     for row in table() {
         let mut moods = vec![Mood::Refuses];
@@ -528,37 +613,101 @@ async fn nothing_is_sent_if_the_intent_line_cannot_be_stored() {
     let _ = std::fs::remove_dir(&folder);
 }
 
-/// What was not read is not told as an old value, neither as `null` nor as an empty list.
+/// The change was made. Whatever comes after that, the log does not say that it was not.
+#[tokio::test]
+async fn a_change_that_was_made_is_never_logged_as_an_error() {
+    for row in table() {
+        // The firewall tools look at what is there, the others cannot know.
+        let (failed, unread) = match row.runs_to_the_end() {
+            true => ("ok", "unknown"),
+            false => ("unknown", "ok"),
+        };
+        for (mood, expected) in [
+            (Mood::Fails, Some(failed)),
+            (Mood::NoReadBack, Some(unread)),
+            // Not every tool needs to understand the answer.
+            (Mood::Half, None),
+        ] {
+            let (tool, (_, up, events)) = (&row.tool, run(&row, mood).await);
+            assert!(!up.writes().is_empty(), "{tool}: nothing was sent");
+            let outcome = events[1]["outcome"].as_str().unwrap();
+            assert_ne!(outcome, "error", "{tool} {mood:?}");
+            assert_eq!(outcome, expected.unwrap_or(outcome), "{tool} {mood:?}");
+        }
+    }
+}
+
+/// Some upstreams say in their answer which part of the change was one.
+#[tokio::test]
+async fn the_result_line_has_what_the_answer_says() {
+    for (tool, field, said) in [
+        ("add_assets_to_album", "already_there", "example"),
+        ("call_service", "changed_during_call", "light.kitchen"),
+    ] {
+        let row = table().into_iter().find(|row| row.tool == tool).unwrap();
+        let (_, _, events) = run(&row, Mood::Normal).await;
+        assert!(events[0]["details"].get(field).is_none(), "{tool}");
+        assert_eq!(events[1]["details"][field], json!([said]), "{tool}");
+    }
+}
+
+/// What was not read is not told as an old value, neither as `null` nor as an empty list. And if
+/// nobody knows whether a value is a secret, it is hidden.
 #[tokio::test]
 async fn an_old_value_that_cannot_be_read_is_unknown() {
     for row in table() {
-        let (tool, (answer, writes, events)) = (&row.tool, run(&row, Mood::Strange).await);
-        assert_eq!(answer.is_err(), row.reads_first(), "{tool}: {answer:?}");
-        assert_eq!(writes.is_empty(), row.reads_first(), "{tool}");
-        assert_eq!(events.is_empty(), row.reads_first(), "{tool}: {events:?}");
+        let (tool, (answer, up, events)) = (&row.tool, run(&row, Mood::Strange).await);
+        assert_eq!(answer.is_err(), row.reads_first(), "{tool}");
+        assert_eq!(up.writes().is_empty(), row.reads_first(), "{tool}");
+        assert_eq!(events.is_empty(), row.reads_first(), "{tool}");
         let Some(intent) = events.first() else {
             continue;
         };
-        let expected = match tool.as_str() {
-            "move_path" => row.old,
-            "assign_document_tags" => json!({ "tags": "unknown" }),
-            "delete_vehicle_plan" => json!("unknown"),
-            _ if row.old.is_null() => Value::Null,
-            _ => json!("unknown"),
-        };
+        let mut expected = row.old;
+        if tool == "assign_document_tags" {
+            expected = json!({ "tags": "unknown" });
+        } else if row.server == "home-assistant-mcp" && expected.is_array() {
+            for entity in expected.as_array_mut().unwrap() {
+                entity["state"] = json!("unknown");
+                entity["attributes"] = json!({});
+            }
+        } else if !up.reads().is_empty() {
+            expected = json!("unknown");
+        }
         assert_eq!(intent["details"]["old"], expected, "{tool}");
+        assert!(!intent.to_string().contains(HIDDEN), "{tool}: a secret");
+    }
+}
+
+/// Two calls change the same object at the same moment. What the second one reads as the old
+/// value is what the first one has left.
+#[tokio::test]
+async fn calls_that_change_the_same_object_take_turns() {
+    for row in table().iter().filter(|row| !row.runs_to_the_end()) {
+        let file = new_audit_file();
+        let (up, base) = Upstream::start(Mood::Slow(20), &file).await;
+        let (one, two) = tokio::join!(call(row, &base, &file), call(row, &base, &file));
+        assert!(one.is_ok() && two.is_ok(), "{}", row.tool);
+        let reads = up.reads();
+        let (first, second) = reads.split_at(reads.len() / 2);
+        assert!(first.iter().all(|lines| *lines == 0), "{}", row.tool);
+        assert!(second.iter().all(|lines| *lines == 2), "{}", row.tool);
+        let _ = std::fs::remove_file(&file);
     }
 }
 
 /// The upstream takes the connection and closes it, so nobody knows what became of the write.
+/// Without a connection it is certain that nothing did.
 #[tokio::test]
 async fn a_lost_answer_is_logged_as_unknown() {
     let (base, ..) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
-    for row in table().iter().filter(|row| !row.reads_first()) {
-        let file = new_audit_file();
-        call(row, &base, &file).await.unwrap_err();
-        assert_pair(&row.tool, &lines(&file), "unknown");
-        let _ = std::fs::remove_file(&file);
+    for (base, outcome) in [(base.as_str(), "unknown"), ("http://127.0.0.1:1", "error")] {
+        for row in table().iter().filter(|row| !row.reads_first()) {
+            let file = new_audit_file();
+            call(row, base, &file).await.unwrap_err();
+            assert_pair(&row.tool, &lines(&file), outcome);
+            let _ = std::fs::remove_file(&file);
+        }
     }
 }
 

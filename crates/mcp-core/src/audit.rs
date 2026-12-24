@@ -1,14 +1,16 @@
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::future::Future;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::error::McpError;
 
@@ -30,6 +32,9 @@ const SENSITIVE_KEY_FRAGMENTS: &[&str] = &[
 ];
 
 static AUDIT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// The objects that a call works on at the moment.
+static TURNS: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
 
 #[derive(Debug, Clone)]
 pub struct AuditLogger {
@@ -55,9 +60,8 @@ impl AuditTicket {
     pub fn done<T>(self, res: &Result<T, McpError>, mut extra: Value) {
         let outcome = match res {
             Ok(_) => "ok",
-            // No answer came, so nobody knows.
-            Err(McpError::Upstream { status: 504, .. }) => "unknown",
-            Err(_) => "error",
+            Err(e) if e.is_final() => "error",
+            Err(_) => "unknown",
         };
         if let Err(e) = res {
             extra["error"] = json!(e.to_string());
@@ -75,7 +79,7 @@ impl AuditTicket {
         if let (Some(details), Value::Object(extra)) = (self.details.as_object_mut(), extra) {
             details.extend(extra);
         }
-        self.logger.store_or_warn(&self.line("result", outcome));
+        self.logger.store_or_warn(self.line("result", outcome));
     }
 
     fn line(&self, phase: &str, outcome: &str) -> String {
@@ -138,8 +142,7 @@ impl AuditLogger {
             Value::Object(map) => {
                 let mut out = Map::with_capacity(map.len());
                 for (k, v) in map {
-                    let lower = k.to_ascii_lowercase();
-                    if SENSITIVE_KEY_FRAGMENTS.iter().any(|f| lower.contains(f)) {
+                    if names_a_secret(k) {
                         out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
                     } else {
                         out.insert(k.clone(), Self::redact_value(v));
@@ -179,7 +182,7 @@ impl AuditLogger {
             phase,
             service: &self.service,
             tool,
-            target,
+            target: &redact_text(target),
             action,
             outcome,
             details: Self::redact_value(details),
@@ -207,9 +210,19 @@ impl AuditLogger {
         }
     }
 
-    fn store_or_warn(&self, line: &str) {
-        if let Err(e) = self.store(line, false) {
-            tracing::error!(service = %self.service, error = %e, "an audit line was not stored");
+    /// The line gets its own thread, and nobody waits for it longer than a second. A disk that
+    /// does not answer must not stop the server, and the caller has to hear about the change.
+    fn store_or_warn(&self, line: String) {
+        let (logger, (told, stored)) = (self.clone(), mpsc::channel());
+        let store = move || drop(told.send(logger.store(&line, false)));
+        let thread = std::thread::Builder::new().spawn(store);
+        let stored = thread.and_then(|_| {
+            let late = "its place does not answer, the line is still waiting";
+            let stored = stored.recv_timeout(Duration::from_secs(1));
+            stored.unwrap_or_else(|_| Err(io::Error::other(late)))
+        });
+        if let Err(e) = stored {
+            tracing::error!(service = %self.service, error = %e, "an audit line is not stored");
         }
     }
 
@@ -218,6 +231,10 @@ impl AuditLogger {
         let Some(path) = &self.file_path else {
             return Ok(());
         };
+        // To open a pipe would wait for its reader.
+        if std::fs::metadata(path).is_ok_and(|there| !there.is_file() && !there.is_dir()) {
+            return Ok(());
+        }
         let file = OpenOptions::new().create(true).append(true).open(path);
         file.map(drop)
     }
@@ -225,7 +242,7 @@ impl AuditLogger {
     /// Emit a single-line structured JSON audit log entry to stdout and optional file.
     /// Used for refused or blocked calls that never reach the upstream.
     pub fn log(&self, tool: &str, target: &str, action: &str, outcome: &str, details: &Value) {
-        self.store_or_warn(&self.format_event(tool, target, action, outcome, details));
+        self.store_or_warn(self.format_event(tool, target, action, outcome, details));
     }
 
     /// Write the `intent` line. The write must not start if this fails.
@@ -280,6 +297,18 @@ fn append(path: &Path, line: &str, sync: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Waits until no other call works on this object. A tool takes its turn before it reads the old
+/// value and keeps it to the end, so no other call can change the object in between.
+pub async fn turn(object: &str) -> OwnedMutexGuard<()> {
+    let turn = {
+        let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        // What nobody holds or waits for has no other owner than this list.
+        turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+        Arc::clone(turns.entry(object.to_string()).or_default())
+    };
+    turn.lock_owned().await
+}
+
 /// The value before a change. It is only read for the log, so a slow or strange answer
 /// does not stop the change. The log then says `unknown`, `null` means that there was none.
 pub async fn old_value(read: impl Future<Output = Option<Value>>) -> Value {
@@ -287,17 +316,43 @@ pub async fn old_value(read: impl Future<Output = Option<Value>>) -> Value {
     read.ok().flatten().unwrap_or_else(|| json!("unknown"))
 }
 
-/// Hide the login in an address and the value behind names like `token=`.
+/// What somebody wrote for other people goes into the log only as its length.
+pub fn only_length(object: &mut Value, field: &str) {
+    if let Some(text) = object.get_mut(field) {
+        *text = json!({ "bytes": text.as_str().map(str::len) });
+    }
+}
+
+/// Whether something with this name holds a secret.
+pub fn names_a_secret(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let mut words = lower.split(|c: char| !c.is_ascii_alphabetic());
+    SENSITIVE_KEY_FRAGMENTS
+        .iter()
+        .any(|fragment| match *fragment {
+            // Words like `shopping` have none.
+            "pin" => words.any(|word| word.contains("pin") && !word.ends_with("ping")),
+            fragment => lower.contains(fragment),
+        })
+}
+
+/// Hide the login in an address and the value behind names, as in `token=` or `password: `.
+/// In a text `pin` and `code` have to be words, and only a number behind `code` is one to hide.
 fn redact_text(text: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        let names = SENSITIVE_KEY_FRAGMENTS.join("|");
+        let mut names = SENSITIVE_KEY_FRAGMENTS.to_vec();
+        names.retain(|name| !matches!(*name, "code" | "pin"));
+        let names = names.join("|").replace('_', "[_-]?");
+        let names = format!(r"[\w.-]*(?:{names})[\w.-]*|\b(?:\w+_)?pin(?:_?code)?");
+        let is = r#"["']?\s*[:=]\s*"#;
+        let value = r#"(?:"[^"]*"?|'[^']*'?|[^\s&"]+)"#;
         Regex::new(&format!(
-            r"(?i)(://)[^/\s@]+(@)|([\w.-]*(?:{names})[\w.-]*=)[^&\s]+"
+            r#"(?i)(://)[^/\s"]+(@)|((?:{names}){is}(?:bearer\s+)?|\bbearer\s+){value}|(\bcode{is}["']?)\d{{4,}}"#
         ))
         .expect("valid redaction regex")
     });
-    re.replace_all(text, "$1$3[REDACTED]$2").into_owned()
+    re.replace_all(text, "$1$3$4[REDACTED]$2").into_owned()
 }
 
 fn new_audit_id() -> String {
@@ -367,9 +422,11 @@ mod tests {
             "wifi_pin": "9999",
             "psk": "example-psk-value",
             "passphrase": "example-passphrase",
-            "nested": { "unlock_code": "0000", "safe": "visible" }
+            "nested": { "unlock_code": "0000", "safe": "visible" },
+            "shopping_list": "visible"
         });
         let redacted = AuditLogger::redact_value(&payload);
+        assert_eq!(redacted["shopping_list"], "visible");
         assert_eq!(redacted["code"], "[REDACTED]");
         assert_eq!(redacted["wifi_pin"], "[REDACTED]");
         assert_eq!(redacted["psk"], "[REDACTED]");
@@ -384,6 +441,51 @@ mod tests {
         assert!(!line.contains("example-psk-value"));
         assert!(!line.contains("example-passphrase"));
         assert!(!line.contains("0000"));
+    }
+
+    #[test]
+    fn a_text_loses_its_secrets_and_nothing_else() {
+        for (text, shown) in [
+            ("password: example,1 port 5", "password: [REDACTED] port 5"),
+            (
+                r#"{"password": "example 1", "a": 2}"#,
+                r#"{"password": [REDACTED], "a": 2}"#,
+            ),
+            (
+                "Authorization: Bearer example-1",
+                "Authorization: Bearer [REDACTED]",
+            ),
+            ("sent with Bearer example-1", "sent with Bearer [REDACTED]"),
+            (
+                "Invalid code: 471100 for lab",
+                "Invalid code: [REDACTED] for lab",
+            ),
+            (
+                "/a?api-key=example-1&page=2",
+                "/a?api-key=[REDACTED]&page=2",
+            ),
+            ("pincode='example 1'", "pincode=[REDACTED]"),
+            (
+                "rtsp://alice:example@1@cam.example.com/a",
+                "rtsp://[REDACTED]@cam.example.com/a",
+            ),
+        ] {
+            assert_eq!(redact_text(text), shown);
+            let line = AuditLogger::new("test-mcp").format_event(text, text, "", "", &json!({}));
+            let event: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(
+                event["target"], shown,
+                "the target is a text like any other"
+            );
+        }
+        for text in [
+            "/[?&]code=[0-9]+/$important",
+            "zip_code=12345 barcode=4006381333931 status code: 404",
+            "mapping=old->new opinion: good spinning=true",
+            r#"["https://a.example.com","bob@example.com"]"#,
+        ] {
+            assert_eq!(redact_text(text), text);
+        }
     }
 
     #[test]
@@ -412,17 +514,29 @@ mod tests {
             let message = "example".to_string();
             Err::<(), _>(McpError::Upstream { status, message })
         };
+        let ended = |status, outcome| {
+            let error = json!(format!("upstream HTTP {status}: example"));
+            (Some(failed(status)), outcome, error)
+        };
         let cases = [
             (Some(Ok(())), "ok", Value::Null),
+            // The no is inside the answer.
+            ended(200, "error"),
+            ended(400, "error"),
+            ended(429, "error"),
+            ended(302, "unknown"),
+            ended(408, "unknown"),
+            ended(500, "unknown"),
+            ended(504, "unknown"),
             (
-                Some(failed(400)),
-                "error",
-                json!("upstream HTTP 400: example"),
+                Some(Err(McpError::Internal("not JSON".into()))),
+                "unknown",
+                json!("internal error: not JSON"),
             ),
             (
-                Some(failed(504)),
-                "unknown",
-                json!("upstream HTTP 504: example"),
+                Some(Err(McpError::NotSent("no connection".into()))),
+                "error",
+                json!("nothing was sent: no connection"),
             ),
             (
                 None,
@@ -474,21 +588,29 @@ mod tests {
     }
 
     /// A shell starts this test again with a limit for the size of a file. Like on a full disk,
-    /// only a part of the second line fits.
+    /// only a part of the long line fits. The short lines of another call have to stay.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_line_that_does_not_fit_leaves_nothing_behind() {
         let name = "audit::tests::a_line_that_does_not_fit_leaves_nothing_behind";
+        let short = |n: u32| format!("line {n}");
         if let Some(path) = std::env::var_os("AUDIT_TEST_FULL_DISK") {
-            append(Path::new(&path), "first", true).unwrap();
-            append(Path::new(&path), &"x".repeat(5000), true).unwrap_err();
+            let (path, long) = (Path::new(&path), "x".repeat(100_000));
+            append(path, &long, true).unwrap_err();
+            std::thread::scope(|scope| {
+                let all = || (0..2000).for_each(|n| append(path, &short(n), false).unwrap());
+                let other = scope.spawn(all);
+                while !other.is_finished() {
+                    append(path, &long, false).unwrap_err();
+                }
+            });
             return;
         }
         let path = temp_audit_path("full");
         let run = std::process::Command::new("sh")
             .args([
                 "-c",
-                "trap '' XFSZ; ulimit -f 1; exec \"$0\" --exact \"$1\"",
+                "trap '' XFSZ; ulimit -f 64; exec \"$0\" --exact \"$1\"",
             ])
             .arg(std::fs::read_link("/proc/self/exe").unwrap())
             .arg(name)
@@ -496,7 +618,36 @@ mod tests {
             .output()
             .unwrap();
         assert!(run.status.success(), "{run:?}");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\n");
+        let expected: String = (0..2000).map(|n| short(n) + "\n").collect();
+        assert!(std::fs::read_to_string(&path).unwrap() == expected);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    fn pipe_without_a_reader(label: &str) -> PathBuf {
+        let path = temp_audit_path(label);
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        path
+    }
+
+    /// The line waits for a reader, as on a disk that does not answer.
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_log_holds_up_neither_the_start_nor_an_answer() {
+        let path = pipe_without_a_reader("stuck");
+        let logger = AuditLogger::with_file("test-mcp", path.clone());
+        let (sender, went_on) = mpsc::channel();
+        std::thread::spawn(move || {
+            logger.check_file().unwrap();
+            logger.log("demo", "lab", "set", "blocked", &json!({}));
+            sender.send(()).unwrap();
+        });
+        let went_on = went_on.recv_timeout(Duration::from_secs(10));
+        went_on.expect("it waits for the log");
+        let mut lines = io::BufReader::new(std::fs::File::open(&path).unwrap()).lines();
+        let line = lines.next().unwrap().unwrap();
+        assert!(line.contains("\"outcome\":\"blocked\""), "{line}");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -504,9 +655,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_slow_log_stops_neither_the_server_nor_the_time_limit() {
-        let path = temp_audit_path("pipe");
-        let made = std::process::Command::new("mkfifo").arg(&path).status();
-        assert!(made.unwrap().success());
+        let path = pipe_without_a_reader("pipe");
         let logger = AuditLogger::with_file("test-mcp", path.clone());
         let (sender, lines) = std::sync::mpsc::channel();
         let pipe = path.clone();
@@ -526,6 +675,18 @@ mod tests {
             assert!(line.contains(expected), "{line}");
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn only_calls_on_the_same_object_wait_for_each_other() {
+        let short = |object| tokio::time::timeout(Duration::from_millis(50), turn(object));
+        let first = turn("light.a").await;
+        assert!(short("light.a").await.is_err());
+        assert!(short("light.b").await.is_ok());
+        drop(first);
+        assert!(short("light.a").await.is_ok());
+        let _other = turn("light.c").await;
+        assert!(!TURNS.lock().unwrap().contains_key("light.a"));
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use mcp_core::args::{opt_i64, opt_str, req_str};
-use mcp_core::audit::old_value;
+use mcp_core::audit::{old_value, turn};
 use mcp_core::error::McpError;
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::validate_no_control_chars;
@@ -267,7 +267,23 @@ impl ToolHandler for AddRewriteTool {
         let domain = validate_rewrite_domain(req_str(&args, "domain")?)?;
         let answer = validate_rewrite_answer(req_str(&args, "answer")?)?;
         let payload = json!({ "domain": domain, "answer": answer });
-        let change = json!({ "object": domain, "old": Value::Null, "new": payload });
+        let _turn = turn(&domain).await;
+        // One domain can have several entries, the new one comes on top.
+        let old = old_value(async {
+            let list = self
+                .0
+                .request(Method::GET, "/control/rewrite/list", &[], None)
+                .await
+                .ok()?;
+            let same = |r: &&Value| {
+                let there = r["domain"].as_str();
+                there.is_some_and(|there| there.eq_ignore_ascii_case(&domain))
+            };
+            let there: Vec<&Value> = list.as_array()?.iter().filter(same).collect();
+            Some(json!((!there.is_empty()).then_some(there)))
+        })
+        .await;
+        let change = json!({ "object": domain, "old": old, "new": payload });
         let ticket = self
             .0
             .audit()
@@ -307,6 +323,7 @@ impl ToolHandler for DeleteRewriteTool {
         let domain = validate_rewrite_domain(req_str(&args, "domain")?)?;
         let answer = validate_rewrite_answer(req_str(&args, "answer")?)?;
         let payload = json!({ "domain": domain, "answer": answer });
+        let _turn = turn(&domain).await;
         // AdGuard Home answers OK also if there is no such rule, then `old` is null.
         let old = old_value(async {
             let list = self
@@ -371,6 +388,7 @@ impl ToolHandler for ToggleProtectionTool {
             json!({ "enabled": false })
         };
 
+        let _turn = turn("protection").await;
         let old = old_value(async {
             let now = self
                 .0
@@ -429,6 +447,7 @@ impl ToolHandler for ToggleFilteringTool {
             ));
         }
         let payload = json!({ "enabled": enabled, "interval": interval });
+        let _turn = turn("filtering").await;
         let old = old_value(async {
             let now = self
                 .0
@@ -491,6 +510,7 @@ impl ToolHandler for AddCustomRuleTool {
             return Err(McpError::Validation("rule must not be empty".to_string()));
         }
 
+        let _turn = turn("user rules").await;
         let status = self
             .0
             .request(Method::GET, "/control/filtering/status", &[], None)

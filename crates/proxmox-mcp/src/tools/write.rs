@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use mcp_core::args::{opt_bool_or, opt_i64, req_i64, req_str};
-use mcp_core::audit::old_value;
+use mcp_core::audit::{old_value, only_length, turn};
 use mcp_core::error::McpError;
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
 use mcp_core::validate::{
@@ -48,6 +48,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                 }
                 let guest = format!("/nodes/{}/qemu/{v}", encode(&n));
                 let target = format!("{n}/qemu/{v}");
+                let _turn = turn(&guest).await;
                 c.audited_post(
                     "proxmox_vm_power",
                     &target,
@@ -97,6 +98,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                 }
                 let guest = format!("/nodes/{}/lxc/{v}", encode(&n));
                 let target = format!("{n}/lxc/{v}");
+                let _turn = turn(&guest).await;
                 c.audited_post(
                     "proxmox_container_power",
                     &target,
@@ -219,6 +221,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                     vec![]
                 };
                 let guest = format!("/nodes/{}/{gt}/{v}", encode(&n));
+                let _turn = turn(&guest).await;
                 c.audited_post(
                     "proxmox_rollback_snapshot",
                     &target,
@@ -280,12 +283,14 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                     vec![]
                 };
                 let snapshots = format!("/nodes/{}/{gt}/{v}/snapshot", encode(&n));
-                let old = old_value(async {
+                let _turn = turn(&snapshots).await;
+                let mut old = old_value(async {
                     let list = c.get(&snapshots, None).await.ok()?;
                     let same = |s: &&Value| s["name"] == snap;
                     Some(json!(list.as_array()?.iter().find(same)))
                 })
                 .await;
+                only_length(&mut old, "description");
                 c.audited_delete(
                     "proxmox_delete_snapshot",
                     &target,

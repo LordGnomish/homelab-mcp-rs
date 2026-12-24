@@ -1,7 +1,7 @@
 mod read;
 mod write;
 
-use mcp_core::audit::{old_value, AuditLogger};
+use mcp_core::audit::{old_value, turn, AuditLogger};
 use mcp_core::error::McpError;
 use mcp_core::protocol::ToolRegistry;
 use reqwest::Method;
@@ -84,6 +84,7 @@ pub(super) async fn audited_control_with_body(
         return Err(err);
     }
 
+    let _turn = turn(old_at).await;
     let old = old_value(async {
         let state = client.request(Method::GET, "/api/state", &[], false).await;
         setting(&state.ok()??, old_at)
@@ -93,7 +94,7 @@ pub(super) async fn audited_control_with_body(
         Method::DELETE => &Value::Null,
         _ => &args_summary,
     };
-    let change = json!({ "object": target, "old": old, "new": new, "args": args_summary });
+    let change = json!({ "object": target, "old": old, "new": new });
     let ticket = audit.intent(tool, target, &action, change).await?;
     let res = client
         .request_with_json(method, path, &[], body, false)
@@ -107,11 +108,15 @@ pub(super) async fn audited_control_with_body(
     }))
 }
 
-/// One setting from `/api/state`. evcc leaves `plan` out for a vehicle that has none.
+/// One setting from `/api/state`. evcc leaves out the plan of a vehicle and the limit for charging
+/// from the grid if there is none.
 fn setting(state: &Value, at: &str) -> Option<Value> {
     let found = state.pointer(at).cloned();
-    let vehicle = at.strip_suffix("/plan").and_then(|v| state.pointer(v));
-    found.or_else(|| vehicle.map(|_| Value::Null))
+    let without = match at {
+        "/batteryGridChargeLimit" => state.get("loadpoints"),
+        _ => at.strip_suffix("/plan").and_then(|v| state.pointer(v)),
+    };
+    found.or_else(|| without.map(|_| Value::Null))
 }
 
 pub(super) fn extract_pv_power(state: &Value) -> f64 {

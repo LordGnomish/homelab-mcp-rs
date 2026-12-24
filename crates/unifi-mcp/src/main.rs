@@ -33,6 +33,7 @@ async fn main() {
 mod tests {
     use std::collections::{HashMap, VecDeque};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -1216,6 +1217,25 @@ mod tests {
         answer.map_err(|e| e.to_string())
     }
 
+    /// The error of a call and its outcome in the audit log.
+    async fn failed(handle: &MockHandle, tool: &str, args: Value) -> (String, Value) {
+        static RUNS: AtomicU64 = AtomicU64::new(0);
+        let run = RUNS.fetch_add(1, Ordering::Relaxed);
+        let path = test_audit_path(&format!("firewall-failed-{run}"));
+        let (base, _) = spawn_mock_with_handle(handle.clone()).await;
+        let audit = AuditLogger::with_file(SERVICE_NAME, path.clone());
+        let client = UniFiClient::new_for_test_with_audit(base, "example-unifi-key", audit);
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, Arc::new(client));
+        let answer = reg.get(tool).unwrap().call(args).await;
+        let events = read_audit_events(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(events.len(), 2, "{tool}");
+        let error = answer.unwrap_err().to_string();
+        assert!(events[1]["details"]["error"] == error, "{tool}");
+        (error, events[1]["outcome"].clone())
+    }
+
     fn create_with(more: Value) -> Value {
         let mut args = base_create();
         for (key, value) in more.as_object().unwrap() {
@@ -1798,10 +1818,8 @@ mod tests {
         assert_eq!(results[0]["details"]["policy_id"], "pol-created-1");
         assert_eq!(results[1]["details"]["policy_id"], "pol-created-2");
         assert_eq!(results[2]["target"], "user-1");
-        assert_eq!(
-            results[2]["details"]["changed"],
-            json!({ "enabled": { "from": true, "to": false } })
-        );
+        assert_eq!(results[2]["details"]["old"], json!({ "enabled": true }));
+        assert_eq!(results[2]["details"]["new"], json!({ "enabled": false }));
         assert!(events.iter().any(|e| e["phase"] == "intent"));
         assert_eq!(handle.policy("pol-created-1")["enabled"], true);
         let _ = std::fs::remove_file(&path);
@@ -1854,11 +1872,12 @@ mod tests {
         for (tool, args, words) in cases {
             // the read-back is an empty 200
             let handle = v11().faults("GET", &[None, Some(Fault::NotDone(200))]);
-            let error = call(&handle, tool, args).await.unwrap_err();
+            let (error, outcome) = failed(&handle, tool, args).await;
             assert!(
                 error.contains(words) && !error.contains("It is active"),
                 "{tool}: {error}"
             );
+            assert_eq!(outcome, "unknown", "{tool}");
         }
     }
 
@@ -1904,12 +1923,14 @@ mod tests {
                 ("DELETE", "delete_firewall_policy", id.clone()),
             ] {
                 let handle = v11().faults(method, &[Some(NotDone(code))]);
-                let error = call(&handle, tool, args).await.unwrap_err();
+                let (error, outcome) = failed(&handle, tool, args).await;
                 assert_eq!(
                     error.contains("can still arrive"),
                     !refused,
                     "{tool} {code}: {error}"
                 );
+                let expected = if refused { "error" } else { "unknown" };
+                assert_eq!(outcome, expected, "{tool} {code}");
             }
         }
     }
@@ -1977,15 +1998,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_policy_that_differs_once_it_is_on_is_switched_off_again() {
+        let create = "create_firewall_policy";
         let handle = v11().on_store(|p| {
             if p["enabled"] == true {
                 p["connectionStateFilter"] = json!(["NEW"]);
             }
         });
-        call(&handle, "create_firewall_policy", base_create())
-            .await
-            .unwrap_err();
+        let (_, outcome) = failed(&handle, create, base_create()).await;
         assert_eq!(handle.policy("pol-created-1")["enabled"], false);
+        assert_eq!(outcome, "error");
+
+        let another = create_with(json!({ "name": "Another policy" }));
+        let handle = handle.faults("PUT", &[None, Some(Fault::NotDone(500))]);
+        let (error, outcome) = failed(&handle, create, another).await;
+        assert!(error.contains("may be active"), "{error}");
+        assert_eq!(outcome, "unknown");
     }
 
     #[test]
@@ -2030,14 +2057,8 @@ mod tests {
         let events = read_audit_events(&path);
         let results: Vec<_> = events.iter().filter(|e| e["phase"] != "intent").collect();
         assert_eq!(results.len(), 3);
-        assert_eq!(
-            results[0]["details"]["sent"]["name"],
-            "Allow lab to gateway"
-        );
-        assert_eq!(
-            results[1]["details"]["deleted"]["name"],
-            "Allow IoT to Printer"
-        );
+        assert_eq!(results[0]["details"]["new"]["name"], "Allow lab to gateway");
+        assert_eq!(results[1]["details"]["old"]["name"], "Allow IoT to Printer");
         let error = results[1]["details"]["error"].as_str().unwrap_or("");
         assert!(error.contains("still there"), "{error}");
         assert_eq!(results[2]["outcome"], "blocked");

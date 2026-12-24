@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use mcp_core::args::{req_bool, req_str};
-use mcp_core::audit::old_value;
+use mcp_core::audit::{old_value, turn};
 use mcp_core::error::McpError;
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
 use mcp_core::validate::validate_no_control_chars;
@@ -49,18 +49,13 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
 
                 let target = format!("server:{sid}");
                 let path = format!("/servers/{sid}/actions/{action}");
+                let _turn = turn(&target).await;
                 let old = old_value(async {
                     let now = c.get(&format!("/servers/{sid}"), None).await.ok()?;
                     Some(json!({ "status": now.pointer("/server/status")? }))
                 })
                 .await;
-                let change = json!({
-                    "object": target,
-                    "server_id": sid,
-                    "old": old,
-                    "new": { "action": action },
-                    "action": action,
-                });
+                let change = json!({ "object": target, "old": old, "new": { "action": action } });
                 let ticket = c
                     .audit()
                     .intent("power_action_server", &target, &action, change)
@@ -100,6 +95,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 }
 
                 let target = format!("server:{sid}");
+                let _turn = turn(&target).await;
                 let server_resp = c.get(&format!("/servers/{sid}"), None).await?;
                 let real_name = server_resp
                     .pointer("/server/name")
@@ -150,8 +146,6 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
 
                 let change = json!({
                     "object": target,
-                    "server_id": sid,
-                    "server_name": real_name,
                     "old": { "id": sid, "name": real_name },
                     "new": Value::Null,
                 });
@@ -204,6 +198,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 }
 
                 let target = format!("server:{sid}");
+                let _turn = turn(&target).await;
                 let server_resp = c.get(&format!("/servers/{sid}"), None).await?;
                 let real_name = server_resp
                     .pointer("/server/name")
@@ -245,11 +240,9 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 let old_type = old_type.unwrap_or_else(|| json!("unknown"));
                 let change = json!({
                     "object": target,
-                    "server_id": sid,
                     "server_name": real_name,
                     "old": { "server_type": old_type },
                     "new": body,
-                    "server_type": server_type,
                 });
                 let ticket = c
                     .audit()
@@ -295,13 +288,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     "type": "snapshot",
                     "description": description,
                 });
-                let change = json!({
-                    "object": target,
-                    "server_id": sid,
-                    "old": Value::Null,
-                    "new": body,
-                    "description": description,
-                });
+                let change = json!({ "object": target, "old": Value::Null, "new": body });
                 let ticket = c
                     .audit()
                     .intent(
@@ -343,6 +330,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 validate_protection_flags(delete, rebuild)?;
 
                 let target = format!("server:{sid}");
+                let _turn = turn(&target).await;
                 let server_resp = c.get(&format!("/servers/{sid}"), None).await?;
                 let real_name = server_resp
                     .pointer("/server/name")
@@ -381,12 +369,9 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 let old = server_resp.pointer("/server/protection").cloned();
                 let change = json!({
                     "object": target,
-                    "server_id": sid,
                     "server_name": real_name,
                     "old": old.unwrap_or_else(|| json!("unknown")),
                     "new": body,
-                    "delete": delete,
-                    "rebuild": rebuild,
                 });
                 let ticket = c
                     .audit()

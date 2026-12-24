@@ -28,6 +28,14 @@ fn no_answer(message: String) -> McpError {
     }
 }
 
+/// Bridge answered NO or BAD, so nothing has changed. Only for a move that is not certain.
+fn refused(line: &str) -> McpError {
+    McpError::Upstream {
+        status: 400,
+        message: format!("IMAP command failed: {line}"),
+    }
+}
+
 const MAX_LINE_BYTES: usize = 64 * 1024;
 /// SEARCH responses list matching UIDs on one line. A large mailbox can exceed
 /// `MAX_LINE_BYTES`; keep a higher bounded cap so listing/search stay usable
@@ -491,7 +499,7 @@ impl ImapSession {
                 });
             }
             if line.starts_with(&no_prefix) || line.starts_with(&bad_prefix) {
-                return Err(upstream_err(format!("IMAP command failed: {line}")));
+                return Err(refused(&line));
             }
 
             if line.starts_with('*') {
@@ -545,9 +553,7 @@ impl ImapSession {
                     break;
                 }
                 if line.starts_with(&format!("{tag} ")) {
-                    return Err(upstream_err(format!(
-                        "IMAP server rejected literal continuation: {line}"
-                    )));
+                    return Err(refused(&line));
                 }
             }
             self.write_all_timeout(literals[i]).await?;
@@ -1055,9 +1061,11 @@ impl ImapSession {
             ));
         }
 
-        let selected = self.mailbox_command("SELECT", mailbox).await?;
-        require_matching_uid_validity(&selected, uid_validity)?;
-        let exists = self.command(&format!("UID FETCH {uid} (UID)")).await?;
+        let selected = self.mailbox_command("SELECT", mailbox).await;
+        let selected = selected.map_err(McpError::before_write)?;
+        require_matching_uid_validity(&selected, uid_validity).map_err(McpError::before_write)?;
+        let exists = self.command(&format!("UID FETCH {uid} (UID)")).await;
+        let exists = exists.map_err(McpError::before_write)?;
         let found = exists
             .untagged
             .iter()
@@ -1081,13 +1089,18 @@ impl ImapSession {
             if let (Err(McpError::Upstream { status, message }), Some(s)) = (&stored, seen) {
                 return Err(McpError::Upstream {
                     status: *status,
-                    message: format!("seen is {s} now, but flagged was not set: {message}"),
+                    message: format!("seen is {s} now, but flagged failed: {message}"),
                 });
             }
             stored?;
         }
 
-        let flags = self.flags_of(uid).await?;
+        let unread = |e| {
+            no_answer(format!(
+                "the flags were set, but could not be read back: {e}"
+            ))
+        };
+        let flags = self.flags_of(uid).await.map_err(unread)?;
         Ok(FlagsResult {
             mailbox: mailbox.to_string(),
             uid,

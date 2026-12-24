@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mcp_core::args::{opt_i64, opt_str, req_str};
-use mcp_core::audit::old_value;
+use mcp_core::audit::{old_value, turn};
 use mcp_core::error::McpError;
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::{validate_no_control_chars, validate_positive_i64};
@@ -339,6 +339,7 @@ impl ToolHandler for UpdateDocumentMetadataTool {
 
         let path = format!("/api/documents/{doc_id}/");
         let target = doc_id.to_string();
+        let _turn = turn(&path).await;
         let old = old_value(async {
             let now = self.0.request(Method::GET, &path, &[], None).await.ok()?;
             let field = |key: &String| Some((key.clone(), now.get(key)?.clone()));
@@ -404,6 +405,7 @@ impl ToolHandler for AssignDocumentTagsTool {
         }
 
         let path = format!("/api/documents/{doc_id}/");
+        let _turn = turn(&path).await;
         let old_tags: Value;
         let final_tags: Vec<i64> = if mode == "set" {
             old_tags = old_value(async {
