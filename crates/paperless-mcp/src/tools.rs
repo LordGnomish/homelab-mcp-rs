@@ -538,11 +538,13 @@ impl ToolHandler for AssignDocumentTagsTool {
             v
         } else {
             let existing = self.0.request(Method::GET, &path, &[], None).await?;
-            let mut current: Vec<i64> = existing
-                .get("tags")
-                .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
-                .unwrap_or_default();
+            let Some(tags) = existing.get("tags").and_then(|v| v.as_array()) else {
+                return Err(McpError::Upstream {
+                    status: 502,
+                    message: "the current tag list is missing".to_string(),
+                });
+            };
+            let mut current: Vec<i64> = tags.iter().filter_map(|x| x.as_i64()).collect();
             if mode == "add" {
                 current.extend(tag_ids.iter().copied());
                 current.sort_unstable();

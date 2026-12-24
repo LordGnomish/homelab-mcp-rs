@@ -74,6 +74,7 @@ impl PaperlessClient {
         body: Option<&Value>,
     ) -> Result<Value, McpError> {
         let url = format!("{}{path}", self.base_url);
+        let kind = mcp_core::upstream::kind_for_method(&method);
         let mut req = self
             .http
             .request(method, &url)
@@ -85,33 +86,31 @@ impl PaperlessClient {
             req = req.json(payload);
         }
 
-        let resp = req.send().await.map_err(|e| McpError::Upstream {
-            status: 502,
-            message: format!("Paperless-ngx request failed: {e}"),
-        })?;
-        let status = resp.status();
-        let text = mcp_core::upstream::read_text(resp)
-            .await
-            .unwrap_or_default();
-        if !status.is_success() {
-            return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: text.chars().take(400).collect(),
-            });
+        Self::finish(req, kind).await
+    }
+
+    async fn finish(
+        req: reqwest::RequestBuilder,
+        kind: mcp_core::upstream::CallKind,
+    ) -> Result<Value, McpError> {
+        let answer = mcp_core::upstream::send(req, kind).await?;
+        if !answer.success() {
+            return Err(mcp_core::upstream::status_error(&answer));
         }
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_str(&text)
-            .map_err(|e| McpError::Internal(format!("Invalid Paperless-ngx JSON: {e}")))
+        mcp_core::upstream::parse_json(&answer, kind, Value::Null)
     }
 }
 
 #[async_trait]
 impl HealthProbe for PaperlessClient {
     async fn check(&self) -> (bool, bool) {
-        let ok = self
-            .request(Method::GET, "/api/statistics/", &[], None)
+        let url = format!("{}/api/statistics/", self.base_url);
+        let req = self
+            .http
+            .get(&url)
+            .header("Authorization", format!("Token {}", self.api_token))
+            .header("Accept", "application/json");
+        let ok = Self::finish(req, mcp_core::upstream::CallKind::Health)
             .await
             .is_ok();
         (true, ok)

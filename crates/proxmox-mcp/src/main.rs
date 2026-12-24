@@ -36,7 +36,10 @@ mod tests {
     use mcp_core::audit::AuditLogger;
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::server::HealthProbe;
-    use mcp_core::test_support::{assert_answers, MarkedUpstream, R5_SECRET_MARKER as MARKER};
+    use mcp_core::test_support::{
+        assert_answers, assert_cut_off_answers, CutOffUpstream, MarkedUpstream,
+        R5_SECRET_MARKER as MARKER,
+    };
     use serde_json::{json, Value};
 
     use crate::SERVICE_NAME;
@@ -727,5 +730,18 @@ mod tests {
             ],
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_answer_is_an_error_and_no_write_follows() {
+        let upstream = CutOffUpstream::spawn().await;
+        let client = Arc::new(ProxmoxClient::new_for_test(
+            upstream.base.clone(),
+            "mcp@pve!test",
+            "00000000-0000-0000-0000-000000000000",
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        assert_cut_off_answers(SERVICE_NAME, &reg, &upstream).await;
     }
 }

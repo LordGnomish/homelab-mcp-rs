@@ -163,6 +163,7 @@ impl UniFiClient {
     ) -> Result<Value, McpError> {
         let (base, key) = self.require_local("local_request")?;
         let url = format!("{base}{path}");
+        let kind = mcp_core::upstream::kind_for_method(&method);
         let mut req = self
             .http_local
             .request(method, &url)
@@ -174,7 +175,7 @@ impl UniFiClient {
         if let Some(body) = json_body {
             req = req.json(body);
         }
-        send_json(req).await
+        send_json(req, kind).await
     }
 
     pub async fn cloud_get(
@@ -196,7 +197,7 @@ impl UniFiClient {
         if let Some(q) = query {
             req = req.query(q);
         }
-        send_json(req).await
+        send_json(req, mcp_core::upstream::CallKind::Read).await
     }
 
     pub async fn integration_get(
@@ -231,42 +232,15 @@ impl UniFiClient {
     }
 }
 
-/// What to say when no complete answer came. The address of the gateway stays out of it.
-fn no_answer(e: reqwest::Error) -> McpError {
-    let message = if e.is_timeout() {
-        "the gateway did not answer in time".to_string()
-    } else {
-        format!("no complete answer from the gateway: {}", e.without_url())
-    };
-    McpError::Upstream {
-        status: 502,
-        message,
+async fn send_json(
+    req: reqwest::RequestBuilder,
+    kind: mcp_core::upstream::CallKind,
+) -> Result<Value, McpError> {
+    let answer = mcp_core::upstream::send(req, kind).await?;
+    if !answer.success() {
+        return Err(mcp_core::upstream::status_error(&answer));
     }
-}
-
-async fn send_json(req: reqwest::RequestBuilder) -> Result<Value, McpError> {
-    let resp = req.send().await.map_err(no_answer)?;
-    let status = resp.status();
-    let body = mcp_core::upstream::read_text(resp).await;
-    if !status.is_success() {
-        let excerpt: String = body.unwrap_or_default().chars().take(240).collect();
-        return Err(McpError::Upstream {
-            status: status.as_u16(),
-            message: if excerpt.is_empty() {
-                status.canonical_reason().unwrap_or("error").to_string()
-            } else {
-                excerpt
-            },
-        });
-    }
-    let text = body.map_err(no_answer)?;
-    if text.trim().is_empty() {
-        return Ok(serde_json::json!({ "ok": true }));
-    }
-    serde_json::from_str(&text).map_err(|_| McpError::Upstream {
-        status: 502,
-        message: "Invalid JSON response from UniFi API".to_string(),
-    })
+    mcp_core::upstream::parse_json(&answer, kind, serde_json::json!({ "ok": true }))
 }
 
 #[async_trait]

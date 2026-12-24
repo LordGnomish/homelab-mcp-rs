@@ -194,8 +194,12 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let devices_res = c
                     .local_request(Method::GET, &format!("/proxy/network/api/s/{s}/stat/device"), None, None)
                     .await?;
-                let empty = Vec::new();
-                let devices = devices_res.get("data").and_then(|v| v.as_array()).unwrap_or(&empty);
+                let Some(devices) = devices_res.get("data").and_then(|v| v.as_array()) else {
+                    return Err(McpError::Upstream {
+                        status: 502,
+                        message: "the device list is missing".to_string(),
+                    });
+                };
                 let Some(dev) = find_device(devices, &target_dev) else {
                     return Err(McpError::NotFound(format!("Switch not found: {target_dev}")));
                 };
@@ -346,8 +350,12 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let users_res = c
                     .local_request(Method::GET, &format!("/proxy/network/api/s/{s}/rest/user"), None, None)
                     .await?;
-                let empty = Vec::new();
-                let users = users_res.get("data").and_then(|v| v.as_array()).unwrap_or(&empty);
+                let Some(users) = users_res.get("data").and_then(|v| v.as_array()) else {
+                    return Err(McpError::Upstream {
+                        status: 502,
+                        message: "the client list is missing".to_string(),
+                    });
+                };
                 let Some(user) = users.iter().find(|u| {
                     u.get("mac")
                         .and_then(|m| m.as_str())

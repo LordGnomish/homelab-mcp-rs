@@ -17,7 +17,10 @@ mod tests {
     use mcp_core::audit::AuditLogger;
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::server::{build_router, ServerConfig};
-    use mcp_core::test_support::{assert_answers, MarkedUpstream, R5_SECRET_MARKER as MARKER};
+    use mcp_core::test_support::{
+        assert_answers, assert_cut_off_answers, CutOffUpstream, MarkedUpstream,
+        R5_SECRET_MARKER as MARKER,
+    };
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
@@ -1198,5 +1201,13 @@ mod tests {
             ],
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_answer_is_an_error_and_no_write_follows() {
+        let upstream = CutOffUpstream::spawn().await;
+        let (reg, _) =
+            build_test_registry(upstream.base.clone(), None, AuditLogger::new(SERVICE_NAME));
+        assert_cut_off_answers(SERVICE_NAME, &reg, &upstream).await;
     }
 }

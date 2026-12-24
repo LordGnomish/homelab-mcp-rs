@@ -115,6 +115,7 @@ impl HetznerClient {
         }
 
         let url = format!("{}{path}", self.base_url);
+        let kind = mcp_core::upstream::kind_for_method(&method);
         let mut req = self
             .http
             .request(method, &url)
@@ -128,35 +129,11 @@ impl HetznerClient {
             req = req.json(body);
         }
 
-        let resp = req.send().await.map_err(|e| McpError::Upstream {
-            status: 502,
-            message: format!("Hetzner API transport error: {e}"),
-        })?;
-
-        let status = resp.status();
-        let text = mcp_core::upstream::read_text(resp)
-            .await
-            .unwrap_or_default();
-        if !status.is_success() {
-            let excerpt: String = text.chars().take(240).collect();
-            return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: if excerpt.is_empty() {
-                    status.canonical_reason().unwrap_or("error").to_string()
-                } else {
-                    excerpt
-                },
-            });
+        let answer = mcp_core::upstream::send(req, kind).await?;
+        if !answer.success() {
+            return Err(mcp_core::upstream::status_error(&answer));
         }
-
-        if text.trim().is_empty() {
-            return Ok(json!({ "status": "ok" }));
-        }
-
-        serde_json::from_str(&text).map_err(|_| McpError::Upstream {
-            status: 502,
-            message: "Invalid JSON response from Hetzner Cloud API".to_string(),
-        })
+        mcp_core::upstream::parse_json(&answer, kind, json!({ "status": "ok" }))
     }
 
     /// Perform an HTTP GET against the Hetzner Cloud API.

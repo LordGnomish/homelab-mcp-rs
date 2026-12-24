@@ -639,17 +639,118 @@ async fn run_program(
 
 async fn ask(address: &str, method: &str, params: Value) -> Value {
     let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-    reqwest::Client::builder()
+    let req = reqwest::Client::builder()
         .no_proxy()
         .build()
         .expect("http client")
         .post(format!("http://{address}/mcp"))
         .bearer_auth("example-token")
-        .json(&request)
-        .send()
+        .json(&request);
+    let answer = crate::upstream::send(req, crate::upstream::CallKind::Health)
         .await
-        .expect("answer")
-        .json()
-        .await
-        .expect("json answer")
+        .expect("answer");
+    serde_json::from_str(&answer.text).expect("json answer")
+}
+
+/// Fake upstream that cuts every answer off after the first byte.
+pub struct CutOffUpstream {
+    pub base: String,
+    requests: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl CutOffUpstream {
+    pub async fn spawn() -> Self {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&requests);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind cut-off");
+        let base = format!("http://{}", listener.local_addr().expect("local_addr"));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = tokio::io::AsyncReadExt::read(&mut socket, &mut buf)
+                        .await
+                        .unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let mut parts = head.split_whitespace();
+                    let method = parts.next().unwrap_or("GET").to_string();
+                    let path = parts.next().unwrap_or("/").to_string();
+                    log.lock().unwrap().push((method, path));
+                    let reply = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{";
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, reply).await;
+                });
+            }
+        });
+        Self { base, requests }
+    }
+
+    pub fn clear(&self) {
+        self.requests.lock().unwrap().clear();
+    }
+
+    pub fn writes_after_a_read(&self) -> bool {
+        let reqs = self.requests.lock().unwrap();
+        let Some(first) = reqs.first() else {
+            return false;
+        };
+        let first_is_read = first.0 == "GET" || first.0 == "PROPFIND";
+        first_is_read
+            && reqs
+                .iter()
+                .skip(1)
+                .any(|(method, _)| method != "GET" && method != "PROPFIND")
+    }
+}
+
+/// Every tool gets a cut-off answer. Each one that reads it says error, and no write follows a read.
+pub async fn assert_cut_off_answers(
+    service_name: &str,
+    reg: &ToolRegistry,
+    upstream: &CutOffUpstream,
+) {
+    let tools = reg.list();
+    assert!(
+        !tools.is_empty(),
+        "{service_name}: registry must have at least one tool"
+    );
+    for def in &tools {
+        upstream.clear();
+        let args = Value::Object(minimal_required_args(&def.input_schema));
+        let result = reg
+            .dispatch(
+                service_name,
+                "0.1.0",
+                JsonRpcRequest {
+                    jsonrpc: "2.0".to_string(),
+                    id: Some(json!(1)),
+                    method: "tools/call".to_string(),
+                    params: Some(json!({ "name": def.name, "arguments": args })),
+                },
+            )
+            .await
+            .expect("tools/call must return a response");
+        if let Some(err) = result.error {
+            panic!(
+                "{}: cut-off call was refused as JSON-RPC: {err:?}",
+                def.name
+            );
+        }
+        let body = result.result.expect("tools/call result");
+        assert_eq!(
+            body["isError"], true,
+            "{service_name}/{}: cut-off answer must be an error, got {body}",
+            def.name
+        );
+        assert!(
+            !upstream.writes_after_a_read(),
+            "{service_name}/{}: a write followed a cut-off read",
+            def.name
+        );
+    }
 }

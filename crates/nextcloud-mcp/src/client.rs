@@ -270,28 +270,12 @@ impl NextcloudClient {
 
     pub async fn get_status(&self) -> Result<Value, McpError> {
         let url = format!("{}/status.php", self.base_url);
-        let resp = self
-            .http
-            .get(&url)
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .map_err(|e| McpError::Upstream {
-                status: 502,
-                message: format!("Nextcloud status request failed: {e}"),
-            })?;
-        let status = resp.status();
-        let body = mcp_core::upstream::read_text(resp)
-            .await
-            .unwrap_or_default();
-        if !status.is_success() {
-            return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: body.chars().take(300).collect(),
-            });
+        let req = self.http.get(&url).header("Accept", "application/json");
+        let answer = mcp_core::upstream::send(req, mcp_core::upstream::CallKind::Health).await?;
+        if !answer.success() {
+            return Err(mcp_core::upstream::status_error(&answer));
         }
-        serde_json::from_str(&body)
-            .map_err(|e| McpError::Internal(format!("Invalid Nextcloud status JSON: {e}")))
+        mcp_core::upstream::parse_json(&answer, mcp_core::upstream::CallKind::Health, Value::Null)
     }
 
     pub async fn ocs_request(
@@ -305,6 +289,7 @@ impl NextcloudClient {
         let mut all_query = query.to_vec();
         all_query.push(("format".to_string(), "json".to_string()));
 
+        let kind = mcp_core::upstream::kind_for_method(&method);
         let mut req = self
             .http
             .request(method, &url)
@@ -317,22 +302,11 @@ impl NextcloudClient {
             req = req.form(fields);
         }
 
-        let resp = req.send().await.map_err(|e| McpError::Upstream {
-            status: 502,
-            message: format!("Nextcloud OCS request failed: {e}"),
-        })?;
-        let status = resp.status();
-        let text = mcp_core::upstream::read_text(resp)
-            .await
-            .unwrap_or_default();
-        if !status.is_success() {
-            return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: text.chars().take(400).collect(),
-            });
+        let answer = mcp_core::upstream::send(req, kind).await?;
+        if !answer.success() {
+            return Err(mcp_core::upstream::status_error(&answer));
         }
-        serde_json::from_str(&text)
-            .map_err(|e| McpError::Internal(format!("Invalid OCS JSON response: {e}")))
+        mcp_core::upstream::parse_json(&answer, kind, Value::Null)
     }
 
     pub async fn propfind(&self, normalized_path: &str, depth: u8) -> Result<Vec<Value>, McpError> {
@@ -350,30 +324,24 @@ impl NextcloudClient {
   </d:prop>
 </d:propfind>"#;
 
-        let resp = self
+        let req = self
             .http
             .request(method, &url)
             .header("Authorization", &self.auth_header)
             .header("Depth", depth.to_string())
             .header("Content-Type", "application/xml; charset=utf-8")
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| McpError::Upstream {
-                status: 502,
-                message: format!("Nextcloud WebDAV PROPFIND failed: {e}"),
-            })?;
-        let status = resp.status();
-        let text = mcp_core::upstream::read_text(resp)
-            .await
-            .unwrap_or_default();
-        if !status.is_success() && status.as_u16() != 207 {
+            .body(body);
+        let answer = mcp_core::upstream::send(req, mcp_core::upstream::CallKind::Read).await?;
+        if !answer.success() && answer.status != 207 {
+            return Err(mcp_core::upstream::status_error(&answer));
+        }
+        if answer.text.trim().is_empty() {
             return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: text.chars().take(400).collect(),
+                status: answer.status,
+                message: "the answer is empty".to_string(),
             });
         }
-        parse_propfind_xml(&text)
+        parse_propfind_xml(&answer.text)
     }
 
     pub async fn mkcol(&self, normalized_path: &str) -> Result<u16, McpError> {
@@ -385,27 +353,15 @@ impl NextcloudClient {
         let url = self.webdav_url(normalized_path);
         let method = Method::from_bytes(b"MKCOL")
             .map_err(|e| McpError::Internal(format!("Invalid WebDAV method: {e}")))?;
-        let resp = self
+        let req = self
             .http
             .request(method, &url)
-            .header("Authorization", &self.auth_header)
-            .send()
-            .await
-            .map_err(|e| McpError::Upstream {
-                status: 502,
-                message: format!("Nextcloud WebDAV MKCOL failed: {e}"),
-            })?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = mcp_core::upstream::read_text(resp)
-                .await
-                .unwrap_or_default();
-            return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: text.chars().take(300).collect(),
-            });
+            .header("Authorization", &self.auth_header);
+        let answer = mcp_core::upstream::send(req, mcp_core::upstream::CallKind::Write).await?;
+        if !answer.success() {
+            return Err(mcp_core::upstream::status_error(&answer));
         }
-        Ok(status.as_u16())
+        Ok(answer.status)
     }
 
     pub async fn move_path(
@@ -428,29 +384,17 @@ impl NextcloudClient {
         let dst_url = self.webdav_url(dest_normalized);
         let method = Method::from_bytes(b"MOVE")
             .map_err(|e| McpError::Internal(format!("Invalid WebDAV method: {e}")))?;
-        let resp = self
+        let req = self
             .http
             .request(method, &src_url)
             .header("Authorization", &self.auth_header)
             .header("Destination", dst_url)
-            .header("Overwrite", if overwrite { "T" } else { "F" })
-            .send()
-            .await
-            .map_err(|e| McpError::Upstream {
-                status: 502,
-                message: format!("Nextcloud WebDAV MOVE failed: {e}"),
-            })?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = mcp_core::upstream::read_text(resp)
-                .await
-                .unwrap_or_default();
-            return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: text.chars().take(300).collect(),
-            });
+            .header("Overwrite", if overwrite { "T" } else { "F" });
+        let answer = mcp_core::upstream::send(req, mcp_core::upstream::CallKind::Write).await?;
+        if !answer.success() {
+            return Err(mcp_core::upstream::status_error(&answer));
         }
-        Ok(status.as_u16())
+        Ok(answer.status)
     }
 }
 

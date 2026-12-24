@@ -32,7 +32,10 @@ mod tests {
     use axum::routing::get;
     use axum::{Json, Router};
     use mcp_core::protocol::ToolRegistry;
-    use mcp_core::test_support::{assert_answers, MarkedUpstream, R5_SECRET_MARKER as MARKER};
+    use mcp_core::test_support::{
+        assert_answers, assert_cut_off_answers, CutOffUpstream, MarkedUpstream,
+        R5_SECRET_MARKER as MARKER,
+    };
     use serde_json::{json, Value};
 
     use metrics_mcp::client::{parse_uptime_kuma_exposition, MetricsClient};
@@ -247,5 +250,17 @@ monitor_cert_is_valid{monitor_name="web-edge",monitor_type="http",monitor_url="h
             ],
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_answer_is_an_error_and_no_write_follows() {
+        let upstream = CutOffUpstream::spawn().await;
+        let client = Arc::new(MetricsClient::new_for_test(
+            Some(upstream.base.clone()),
+            Some(format!("{}/metrics", upstream.base)),
+        ));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        assert_cut_off_answers("metrics-mcp", &reg, &upstream).await;
     }
 }

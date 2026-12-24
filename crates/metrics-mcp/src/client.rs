@@ -91,22 +91,11 @@ impl MetricsClient {
         if let Some(ref tok) = self.prometheus_bearer {
             req = req.header("Authorization", format!("Bearer {tok}"));
         }
-        let resp = req.send().await.map_err(|e| McpError::Upstream {
-            status: 502,
-            message: format!("Prometheus/VictoriaMetrics request failed: {e}"),
-        })?;
-        let status = resp.status();
-        let text = mcp_core::upstream::read_text(resp)
-            .await
-            .unwrap_or_default();
-        if !status.is_success() {
-            return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: text.chars().take(400).collect(),
-            });
+        let answer = mcp_core::upstream::send(req, mcp_core::upstream::CallKind::Read).await?;
+        if !answer.success() {
+            return Err(mcp_core::upstream::status_error(&answer));
         }
-        serde_json::from_str(&text)
-            .map_err(|e| McpError::Internal(format!("Invalid Prometheus JSON response: {e}")))
+        mcp_core::upstream::parse_json(&answer, mcp_core::upstream::CallKind::Read, Value::Null)
     }
 
     pub async fn fetch_uptime_kuma_metrics(&self) -> Result<String, McpError> {
@@ -117,21 +106,11 @@ impl MetricsClient {
         if let Some(ref auth) = self.uptime_kuma_auth_header {
             req = req.header("Authorization", auth);
         }
-        let resp = req.send().await.map_err(|e| McpError::Upstream {
-            status: 502,
-            message: format!("Uptime Kuma /metrics request failed: {e}"),
-        })?;
-        let status = resp.status();
-        let text = mcp_core::upstream::read_text(resp)
-            .await
-            .unwrap_or_default();
-        if !status.is_success() {
-            return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: text.chars().take(300).collect(),
-            });
+        let answer = mcp_core::upstream::send(req, mcp_core::upstream::CallKind::Read).await?;
+        if !answer.success() {
+            return Err(mcp_core::upstream::status_error(&answer));
         }
-        Ok(text)
+        mcp_core::upstream::parse_text(&answer, mcp_core::upstream::CallKind::Read)
     }
 }
 

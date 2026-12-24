@@ -27,10 +27,27 @@ impl HomeAssistantClient {
         query: &[(&str, String)],
         body: Option<&Value>,
     ) -> Result<Value, McpError> {
+        let kind = if method == Method::GET || path == "/api/config/core/check_config" {
+            mcp_core::upstream::CallKind::Read
+        } else {
+            mcp_core::upstream::CallKind::Write
+        };
+        self.request_json_kind(method, path, query, body, kind)
+            .await
+    }
+
+    async fn request_json_kind(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+        kind: mcp_core::upstream::CallKind,
+    ) -> Result<Value, McpError> {
         let url = format!("{}{}", self.config.base_url, path);
         let mut req = self
             .http
-            .request(method.clone(), &url)
+            .request(method, &url)
             .bearer_auth(&self.config.token)
             .header(reqwest::header::ACCEPT, "application/json");
 
@@ -41,49 +58,25 @@ impl HomeAssistantClient {
             req = req.json(payload);
         }
 
-        let resp = req.send().await.map_err(|e| {
-            let msg = if e.is_timeout() {
-                format!("Home Assistant {method} {path} timed out")
-            } else {
-                format!("Home Assistant {method} {path} connection failed")
-            };
-            McpError::Upstream {
-                status: 502,
-                message: msg,
-            }
-        })?;
-
-        let status = resp.status();
-        let text = mcp_core::upstream::read_text(resp)
-            .await
-            .unwrap_or_default();
-
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(McpError::NotFound(format!(
-                "Home Assistant resource not found: {path}"
-            )));
+        let answer = mcp_core::upstream::send(req, kind).await?;
+        if answer.status == 404 {
+            return Err(McpError::NotFound(
+                "Home Assistant resource not found".to_string(),
+            ));
         }
-        if !status.is_success() {
+        if !answer.success() {
             return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: sanitize_error_body(&text),
+                status: answer.status,
+                message: sanitize_error_body(&answer.text),
             });
         }
-
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return Ok(json!({ "ok": true }));
+        if answer.text.trim_start().starts_with('<') {
+            return Err(McpError::Upstream {
+                status: answer.status,
+                message: "Home Assistant answered with a web page, not with data".to_string(),
+            });
         }
-        match serde_json::from_str::<Value>(trimmed) {
-            Ok(v) => Ok(v),
-            Err(_) if trimmed.starts_with('<') => Err(McpError::Upstream {
-                status: 502,
-                message: format!(
-                    "Home Assistant {method} {path} answered with a web page, not with data"
-                ),
-            }),
-            Err(_) => Ok(json!({ "text": trimmed.chars().take(4096).collect::<String>() })),
-        }
+        mcp_core::upstream::parse_json(&answer, kind, json!({ "ok": true }))
     }
 
     pub async fn request_text(
@@ -95,42 +88,34 @@ impl HomeAssistantClient {
         let url = format!("{}{}", self.config.base_url, path);
         let mut req = self
             .http
-            .request(method.clone(), &url)
+            .request(method, &url)
             .bearer_auth(&self.config.token);
 
         if let Some(payload) = body {
             req = req.json(payload);
         }
 
-        let resp = req.send().await.map_err(|e| {
-            let msg = if e.is_timeout() {
-                format!("Home Assistant {method} {path} timed out")
-            } else {
-                format!("Home Assistant {method} {path} connection failed")
-            };
-            McpError::Upstream {
-                status: 502,
-                message: msg,
-            }
-        })?;
-
-        let status = resp.status();
-        let text = mcp_core::upstream::read_text(resp)
-            .await
-            .unwrap_or_default();
-        if !status.is_success() {
+        let kind = mcp_core::upstream::CallKind::Read;
+        let answer = mcp_core::upstream::send(req, kind).await?;
+        if !answer.success() {
             return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: sanitize_error_body(&text),
+                status: answer.status,
+                message: sanitize_error_body(&answer.text),
             });
         }
-        Ok(text)
+        mcp_core::upstream::parse_text(&answer, kind)
     }
 
     pub async fn check_health(&self) -> bool {
-        self.request_json(Method::GET, "/api/", &[], None)
-            .await
-            .is_ok()
+        self.request_json_kind(
+            Method::GET,
+            "/api/",
+            &[],
+            None,
+            mcp_core::upstream::CallKind::Health,
+        )
+        .await
+        .is_ok()
     }
 
     pub fn owner_devices(&self) -> &[String] {

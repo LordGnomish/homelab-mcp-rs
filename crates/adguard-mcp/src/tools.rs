@@ -614,15 +614,16 @@ impl ToolHandler for AddCustomRuleTool {
             .0
             .request(Method::GET, "/control/filtering/status", &[], None)
             .await?;
-        let mut rules: Vec<String> = status
-            .get("user_rules")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let Some(current) = status.get("user_rules").and_then(|v| v.as_array()) else {
+            return Err(McpError::Upstream {
+                status: 502,
+                message: "the current rule list is missing".to_string(),
+            });
+        };
+        let mut rules: Vec<String> = current
+            .iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect();
 
         let already_present = rules.iter().any(|r| r == &rule);
         if !already_present {

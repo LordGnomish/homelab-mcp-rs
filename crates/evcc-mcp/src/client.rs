@@ -43,30 +43,21 @@ impl EvccClient {
         }
 
         let login_url = format!("{}/api/auth/login", self.config.base_url);
-        let resp = self
+        let req = self
             .http
             .post(&login_url)
             .header(reqwest::header::ACCEPT, "application/json")
-            .json(&json!({ "password": password }))
-            .send()
-            .await
-            .map_err(|e| McpError::Upstream {
-                status: 502,
-                message: format!("evcc login request failed: {e}"),
-            })?;
+            .json(&json!({ "password": password }));
+        let answer = mcp_core::upstream::send(req, mcp_core::upstream::CallKind::Write).await?;
 
-        if !resp.status().is_success() {
+        if !answer.success() {
             return Err(McpError::Upstream {
-                status: resp.status().as_u16(),
+                status: answer.status,
                 message: "evcc password authentication failed".to_string(),
             });
         }
 
-        if let Some(set_cookie) = resp
-            .headers()
-            .get(reqwest::header::SET_COOKIE)
-            .and_then(|v| v.to_str().ok())
-        {
+        if let Some(set_cookie) = answer.set_cookie {
             let cookie_pair = set_cookie
                 .split(';')
                 .next()
@@ -120,58 +111,38 @@ impl EvccClient {
             req = req.header(reqwest::header::COOKIE, cookie);
         }
 
-        let resp = req.send().await.map_err(|e| {
-            let msg = if e.is_timeout() {
-                format!("evcc {method} {path} timed out")
-            } else {
-                format!("evcc {method} {path} connection failed")
-            };
-            McpError::Upstream {
-                status: 502,
-                message: msg,
-            }
-        })?;
-
-        let status = resp.status();
-        if allow_404 && status == reqwest::StatusCode::NOT_FOUND {
+        let kind = mcp_core::upstream::kind_for_method(&method);
+        let answer = mcp_core::upstream::send(req, kind).await?;
+        if allow_404 && answer.status == 404 {
             return Ok(None);
         }
 
-        if status == reqwest::StatusCode::UNAUTHORIZED && self.config.password.is_some() {
+        if answer.status == 401 && self.config.password.is_some() {
             *self.session_cookie.write().await = None;
         }
 
-        let body_text = mcp_core::upstream::read_text(resp)
-            .await
-            .unwrap_or_default();
-        if !status.is_success() {
-            let detail = extract_sanitized_error(&body_text);
+        if !answer.success() {
+            let detail = extract_sanitized_error(&answer.text);
             return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: format!("evcc {method} {path} failed: {detail}"),
+                status: answer.status,
+                message: format!("evcc request failed: {detail}"),
             });
         }
 
-        let trimmed = body_text.trim();
-        if trimmed.is_empty() {
-            return Ok(Some(json!({ "ok": true })));
+        if answer.text.trim_start().starts_with('<') {
+            return Err(McpError::Upstream {
+                status: answer.status,
+                message: "evcc answered with a web page, not with data".to_string(),
+            });
         }
-
-        match serde_json::from_str::<Value>(trimmed) {
-            // Older versions, such as 0.200, pack their answers into `result`.
-            Ok(mut v) if method == Method::GET && v.get("result").is_some() => {
-                Ok(Some(v["result"].take()))
-            }
-            Ok(v) => Ok(Some(v)),
-            Err(_) if trimmed.starts_with('<') => Err(McpError::Upstream {
-                status: 502,
-                message: format!("evcc {method} {path} answered with a web page, not with data"),
-            }),
-            Err(_) => {
-                let snippet: String = trimmed.chars().take(500).collect();
-                Ok(Some(json!({ "ok": true, "text": snippet })))
+        let parsed = mcp_core::upstream::parse_json(&answer, kind, json!({ "ok": true }))?;
+        // Older versions, such as 0.200, pack their answers into `result`.
+        if method == Method::GET {
+            if let Some(result) = parsed.get("result") {
+                return Ok(Some(result.clone()));
             }
         }
+        Ok(Some(parsed))
     }
 
     pub async fn check_health(&self) -> bool {

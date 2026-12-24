@@ -817,12 +817,18 @@ impl ToolHandler for RenderTemplateTool {
             .request_text(Method::POST, "/api/template", Some(&payload))
             .await;
         // The text has no field names, so compare it with what is secret now. An error quotes values.
-        let states = self
-            .client
-            .request_json(Method::GET, "/api/states", &[], None)
-            .await?;
+        let secrets: Vec<String> = {
+            let states = self
+                .client
+                .request_json(Method::GET, "/api/states", &[], None)
+                .await?;
+            secrets_in(&states)
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        };
         let hide = |mut text: String| {
-            for secret in secrets_in(&states) {
+            for secret in &secrets {
                 text = hide_value(&text, secret);
             }
             text
@@ -906,12 +912,15 @@ impl ToolHandler for ListErrorLogSummaryTool {
             .request_text(Method::GET, "/api/error_log", None)
             .await?;
 
-        let all_lines: Vec<&str> = raw.lines().collect();
         let mut critical_count = 0usize;
         let mut error_count = 0usize;
         let mut warning_count = 0usize;
+        let mut total_lines = 0usize;
+        let keep = max_lines + 50;
+        let mut tail_lines: Vec<String> = Vec::new();
 
-        for line in &all_lines {
+        for line in raw.lines() {
+            total_lines += 1;
             if line.contains(" CRITICAL ") {
                 critical_count += 1;
             } else if line.contains(" ERROR ") {
@@ -919,11 +928,15 @@ impl ToolHandler for ListErrorLogSummaryTool {
             } else if line.contains(" WARNING ") {
                 warning_count += 1;
             }
+            tail_lines.push(line.to_string());
+            if tail_lines.len() > keep {
+                tail_lines.remove(0);
+            }
         }
+        drop(raw);
 
         // An entry can have several lines and can begin before the tail.
-        let start = all_lines.len().saturating_sub(max_lines + 50);
-        let entries = hide_logged_secrets(&all_lines[start..].join("\n"));
+        let entries = hide_logged_secrets(&tail_lines.join("\n"));
         let lines: Vec<&str> = entries.lines().collect();
         let tail: Vec<String> = lines[lines.len().saturating_sub(max_lines)..]
             .iter()
@@ -931,7 +944,7 @@ impl ToolHandler for ListErrorLogSummaryTool {
             .collect();
 
         Ok(json!({
-            "total_lines": all_lines.len(),
+            "total_lines": total_lines,
             "critical_count": critical_count,
             "error_count": error_count,
             "warning_count": warning_count,

@@ -136,6 +136,7 @@ impl ProxmoxClient {
         }
 
         let url = format!("{}/api2/json{}", self.base_url, path);
+        let kind = mcp_core::upstream::kind_for_method(&method);
         let mut req = self
             .http
             .request(method, &url)
@@ -149,33 +150,11 @@ impl ProxmoxClient {
             req = req.form(form);
         }
 
-        let resp = req.send().await.map_err(|e| McpError::Upstream {
-            status: 502,
-            message: format!("Proxmox transport error: {e}"),
-        })?;
-
-        let status = resp.status();
-        let body_text = mcp_core::upstream::read_text(resp)
-            .await
-            .unwrap_or_default();
-
-        if !status.is_success() {
-            let excerpt: String = body_text.chars().take(240).collect();
-            return Err(McpError::Upstream {
-                status: status.as_u16(),
-                message: if excerpt.is_empty() {
-                    status.canonical_reason().unwrap_or("error").to_string()
-                } else {
-                    excerpt
-                },
-            });
+        let answer = mcp_core::upstream::send(req, kind).await?;
+        if !answer.success() {
+            return Err(mcp_core::upstream::status_error(&answer));
         }
-
-        let parsed: Value = serde_json::from_str(&body_text).map_err(|_| McpError::Upstream {
-            status: 502,
-            message: "Invalid JSON response from Proxmox API".to_string(),
-        })?;
-
+        let parsed = mcp_core::upstream::parse_json(&answer, kind, Value::Null)?;
         Ok(parsed.get("data").cloned().unwrap_or(parsed))
     }
 
