@@ -61,7 +61,7 @@ If a server does not stay up, its log names the wrong setting, for example `dock
 
 Run `git checkout` with the version that you wrote down, and then `docker compose up -d --build`. Before you update again, run `git checkout main`. Without Docker, put the old program file back and restart it.
 
-There is nothing to convert, and the new settings can stay. But the old version does not know them, so every server can change things again, also with `MCP_READ_ONLY: "true"`. Only the older names of section 1 prevent that. Stop the other servers that must not change anything, for example with `docker compose stop unifi-mcp`. Connect your assistant again.
+There is nothing to convert, and the new settings can stay. But the old version does not know them, so every server can change things again, also with `MCP_READ_ONLY: "true"`. Only the older names of section 1 prevent that. Stop the other servers that must not change anything, for example with `docker compose stop unifi-mcp`. With the old version home-assistant and nextcloud can also reach other people again, so leave these two stopped unless you want that. Connect your assistant again.
 
 ## 5. Calls that are different
 
