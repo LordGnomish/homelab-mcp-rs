@@ -115,6 +115,10 @@ impl HomeAssistantClient {
     pub fn allowed_entities(&self) -> &[String] {
         &self.config.allowed_entities
     }
+
+    pub fn templates_enabled(&self) -> bool {
+        self.config.templates
+    }
 }
 
 fn sanitize_error_body(body: &str) -> String {

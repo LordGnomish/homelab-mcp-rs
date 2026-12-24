@@ -301,6 +301,24 @@ mod tests {
         owner_devices: Vec<String>,
         allowed_actions: Vec<String>,
     ) -> (ToolRegistry, HomeAssistantClient) {
+        build_test_registry_with_templates(
+            base_url,
+            token,
+            audit,
+            owner_devices,
+            allowed_actions,
+            false,
+        )
+    }
+
+    fn build_test_registry_with_templates(
+        base_url: String,
+        token: &str,
+        audit: AuditLogger,
+        owner_devices: Vec<String>,
+        allowed_actions: Vec<String>,
+        templates: bool,
+    ) -> (ToolRegistry, HomeAssistantClient) {
         let cfg = HomeAssistantConfig {
             base_url,
             token: token.to_string(),
@@ -309,11 +327,20 @@ mod tests {
             owner_devices,
             allowed_actions,
             allowed_entities: Vec::new(),
+            templates,
         };
         let client = HomeAssistantClient::new(cfg).unwrap();
         let mut reg = ToolRegistry::new();
         register_tools(&mut reg, client.clone(), audit);
         (reg, client)
+    }
+
+    fn build_test_registry_for_templates(
+        base_url: String,
+        token: &str,
+        audit: AuditLogger,
+    ) -> (ToolRegistry, HomeAssistantClient) {
+        build_test_registry_with_templates(base_url, token, audit, Vec::new(), Vec::new(), true)
     }
 
     #[test]
@@ -416,17 +443,49 @@ mod tests {
             .iter()
             .filter(|d| !d.annotations.read_only_hint && d.annotations.destructive_hint)
             .count();
-        assert_eq!(ro_count, 11);
+        assert_eq!(ro_count, 10);
         assert_eq!(write_count, 2);
+        assert!(reg.get("render_template").is_none());
         assert!(reg.get("fire_event").is_none());
         assert!(reg.get("run_script").is_none());
         assert!(reg.get("trigger_automation").is_none());
     }
 
     #[tokio::test]
+    async fn render_template_is_listed_only_when_templates_are_on() {
+        let (base_url, _) = spawn_mock_ha().await;
+        let (off, _) = build_test_registry(
+            base_url.clone(),
+            MOCK_HA_TOKEN,
+            AuditLogger::new(SERVICE_NAME),
+        );
+        assert!(off.get("render_template").is_none());
+        assert_eq!(off.len(), TOOL_COUNT);
+
+        let (on, _) = build_test_registry_for_templates(
+            base_url,
+            MOCK_HA_TOKEN,
+            AuditLogger::new(SERVICE_NAME),
+        );
+        assert!(on.get("render_template").is_some());
+        assert_eq!(on.len(), TOOL_COUNT + 1);
+        let rendered = on
+            .get("render_template")
+            .unwrap()
+            .call(json!({ "template": "{{ 1 + 1 }}" }))
+            .await
+            .unwrap();
+        assert_eq!(rendered["rendered"], "rendered:{{ 1 + 1 }}");
+    }
+
+    #[tokio::test]
     async fn read_only_tools_and_filters_work() {
         let (base_url, _) = spawn_mock_ha().await;
-        let (reg, _) = build_test_registry(base_url, MOCK_HA_TOKEN, AuditLogger::new(SERVICE_NAME));
+        let (reg, _) = build_test_registry_for_templates(
+            base_url,
+            MOCK_HA_TOKEN,
+            AuditLogger::new(SERVICE_NAME),
+        );
 
         let cfg = reg
             .get("get_config")
@@ -538,7 +597,11 @@ mod tests {
     #[tokio::test]
     async fn a_template_shows_no_current_secret() {
         let (base_url, _) = spawn_mock_ha().await;
-        let (reg, _) = build_test_registry(base_url, MOCK_HA_TOKEN, AuditLogger::new(SERVICE_NAME));
+        let (reg, _) = build_test_registry_for_templates(
+            base_url,
+            MOCK_HA_TOKEN,
+            AuditLogger::new(SERVICE_NAME),
+        );
         let render = reg.get("render_template").unwrap();
         for (template, shown) in [
             (
@@ -1089,6 +1152,7 @@ mod tests {
             owner_devices: texts(&["notify.owner_phone"]),
             allowed_actions: texts(&["script.lamp", "script.other", "automation.lamp"]),
             allowed_entities: texts(list),
+            templates: false,
         });
         let mut reg = ToolRegistry::new();
         let audit = AuditLogger::with_file(SERVICE_NAME, file.clone());
@@ -1309,20 +1373,46 @@ mod tests {
     #[tokio::test]
     async fn all_tools_reject_unknown_field_with_zero_upstream_calls() {
         let (base, _port, hits) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
-        let (reg, _client) =
-            build_test_registry(base, "example-ha-token", AuditLogger::new(SERVICE_NAME));
+        let (reg, _client) = build_test_registry(
+            base.clone(),
+            "example-ha-token",
+            AuditLogger::new(SERVICE_NAME),
+        );
         mcp_core::test_support::assert_all_tools_enforce_schema(SERVICE_NAME, &reg, &hits).await;
+        let (reg_templates, _) = build_test_registry_for_templates(
+            base,
+            "example-ha-token",
+            AuditLogger::new(SERVICE_NAME),
+        );
+        mcp_core::test_support::assert_all_tools_enforce_schema(
+            SERVICE_NAME,
+            &reg_templates,
+            &hits,
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn every_tool_is_named_and_cannot_send_to_a_person() {
         let (refuse_base, _port, hits) =
             mcp_core::test_support::spawn_counting_tcp_upstream().await;
-        let (refuse_reg, _) =
-            build_test_registry(refuse_base, MOCK_HA_TOKEN, AuditLogger::new(SERVICE_NAME));
+        let (refuse_reg, _) = build_test_registry_for_templates(
+            refuse_base,
+            MOCK_HA_TOKEN,
+            AuditLogger::new(SERVICE_NAME),
+        );
         let (allow_base, mock) = spawn_mock_ha().await;
-        let (allow_reg, _) =
-            build_test_registry(allow_base, MOCK_HA_TOKEN, AuditLogger::new(SERVICE_NAME));
+        let (allow_reg, _) = build_test_registry_for_templates(
+            allow_base,
+            MOCK_HA_TOKEN,
+            AuditLogger::new(SERVICE_NAME),
+        );
+
+        let (default_base, _) = spawn_mock_ha().await;
+        let (default_reg, _) =
+            build_test_registry(default_base, MOCK_HA_TOKEN, AuditLogger::new(SERVICE_NAME));
+        assert!(default_reg.get("render_template").is_none());
+        assert_eq!(default_reg.len(), TOOL_COUNT);
 
         let listed: Vec<String> = refuse_reg.list().into_iter().map(|d| d.name).collect();
         let table = [
@@ -1370,8 +1460,8 @@ mod tests {
             ),
         ];
 
-        assert_eq!(listed.len(), TOOL_COUNT);
-        assert_eq!(table.len(), TOOL_COUNT);
+        assert_eq!(listed.len(), TOOL_COUNT + 1);
+        assert_eq!(table.len(), TOOL_COUNT + 1);
         for name in &listed {
             assert!(
                 table.iter().any(|(tool, _, _)| tool == name),
@@ -1642,7 +1732,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let (reg, _) = build_test_registry(base_url, MOCK_HA_TOKEN, AuditLogger::new(SERVICE_NAME));
+        let (reg, _) = build_test_registry_for_templates(
+            base_url,
+            MOCK_HA_TOKEN,
+            AuditLogger::new(SERVICE_NAME),
+        );
         let (one, last) = (json!({ "limit": 1 }), json!({ "max_lines": 3 }));
         let template = json!({ "template": "x" });
         for (tool, args, field, shown) in [
@@ -1676,7 +1770,8 @@ mod tests {
         };
         let upstream = MarkedUpstream::spawn(empty, &[]).await;
         let audit = AuditLogger::new(SERVICE_NAME);
-        let (reg, _) = build_test_registry(upstream.base.clone(), MOCK_HA_TOKEN, audit);
+        let (reg, _) =
+            build_test_registry_for_templates(upstream.base.clone(), MOCK_HA_TOKEN, audit);
         let template = json!({ "template": "x" });
         let rendered = reg.get("render_template").unwrap().call(template).await;
         assert!(rendered.unwrap()["rendered"] == "");
@@ -1701,12 +1796,13 @@ mod tests {
     async fn tools_show_their_fields_and_no_secret() {
         const FREE: &[&str] = &["attributes", "unit_system", "fields"];
         let upstream = MarkedUpstream::spawn(marked_answer, FREE).await;
-        let (reg, _) = build_test_registry_with_lists(
+        let (reg, _) = build_test_registry_with_templates(
             upstream.base.clone(),
             MOCK_HA_TOKEN,
             AuditLogger::new(SERVICE_NAME),
             Vec::new(),
             vec!["script.movie".to_string(), "automation.dusk".to_string()],
+            true,
         );
         let all = Some("");
         assert_answers(
@@ -1775,12 +1871,13 @@ mod tests {
     #[tokio::test]
     async fn a_broken_answer_is_an_error_and_no_write_follows() {
         let upstream = BrokenUpstream::spawn().await;
-        let (reg, client) = build_test_registry_with_lists(
+        let (reg, client) = build_test_registry_with_templates(
             upstream.base.clone(),
             MOCK_HA_TOKEN,
             AuditLogger::new(SERVICE_NAME),
             Vec::new(),
             vec!["script.movie".to_string(), "automation.dusk".to_string()],
+            true,
         );
         let probe = HomeAssistantHealthProbe::new(client);
         assert_health(&probe, &upstream, &["", "OK\n"]).await;

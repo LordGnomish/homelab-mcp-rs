@@ -196,18 +196,20 @@ fn list_by_name(map: &Value, kind: &str) -> Value {
         .collect()
 }
 
-/// Tool count with writes on when `HOME_ASSISTANT_ALLOWED_ACTIONS` is empty:
-/// 11 read-only tools plus `call_service` and `set_input_helper`.
-pub const TOOL_COUNT: usize = 13;
+/// Tool count with writes on when `HOME_ASSISTANT_ALLOWED_ACTIONS` is empty
+/// and `HOME_ASSISTANT_TEMPLATES` is off: 10 read-only tools plus `call_service`
+/// and `set_input_helper`.
+pub const TOOL_COUNT: usize = 12;
 
 /// Register Home Assistant MCP tools. `run_script` and `trigger_automation` are
 /// listed only when `HOME_ASSISTANT_ALLOWED_ACTIONS` names at least one matching ID.
+/// `render_template` is listed only when `HOME_ASSISTANT_TEMPLATES` is a clear yes.
 pub fn register_tools(
     registry: &mut ToolRegistry,
     client: HomeAssistantClient,
     audit: AuditLogger,
 ) {
-    // Read-only tools (11)
+    // Read-only tools (10 by default, 11 with templates)
     registry.register(GetConfigTool {
         client: client.clone(),
     });
@@ -232,9 +234,11 @@ pub fn register_tools(
     registry.register(GetCalendarEventsTool {
         client: client.clone(),
     });
-    registry.register(RenderTemplateTool {
-        client: client.clone(),
-    });
+    if client.templates_enabled() {
+        registry.register(RenderTemplateTool {
+            client: client.clone(),
+        });
+    }
     registry.register(CheckConfigTool {
         client: client.clone(),
     });

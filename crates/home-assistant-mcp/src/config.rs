@@ -7,6 +7,8 @@ pub const SERVICE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_PORT: u16 = 8774;
 pub const DEFAULT_HA_URL: &str = "http://127.0.0.1:8123";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 15;
+/// Owner switch for `render_template`. Off unless it is a clear yes.
+pub const TEMPLATES_ENV: &str = "HOME_ASSISTANT_TEMPLATES";
 
 #[derive(Debug, Clone)]
 pub struct HomeAssistantConfig {
@@ -20,6 +22,8 @@ pub struct HomeAssistantConfig {
     pub allowed_actions: Vec<String>,
     /// Entity IDs that writes may change. Empty means no extra restriction.
     pub allowed_entities: Vec<String>,
+    /// Whether `render_template` is listed and callable. Off by default.
+    pub templates: bool,
 }
 
 impl HomeAssistantConfig {
@@ -60,6 +64,7 @@ impl HomeAssistantConfig {
         let allowed_entities = std::env::var_os("HOME_ASSISTANT_ALLOWED_ENTITIES");
         let allowed_entities =
             parse_allowed_entities(&allowed_entities.unwrap_or_default().to_string_lossy())?;
+        let templates = parse_templates()?;
 
         Ok(Self {
             base_url,
@@ -69,7 +74,18 @@ impl HomeAssistantConfig {
             owner_devices,
             allowed_actions,
             allowed_entities,
+            templates,
         })
+    }
+}
+
+/// `render_template` is off unless `HOME_ASSISTANT_TEMPLATES` is a clear yes.
+/// A value that is not a clear yes or no stops the start, as in R3.
+pub fn parse_templates() -> Result<bool, McpError> {
+    // `var_os`, because `var` reports a value that is not valid text like one that is not set.
+    match std::env::var_os(TEMPLATES_ENV) {
+        None => Ok(false),
+        Some(raw) => mcp_core::read_only::parse_clear_bool(TEMPLATES_ENV, &raw.to_string_lossy()),
     }
 }
 
@@ -86,4 +102,65 @@ pub fn validate_base_url(raw: &str) -> Result<String, McpError> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard;
+
+    impl EnvGuard {
+        fn clear() -> Self {
+            std::env::remove_var(TEMPLATES_ENV);
+            std::env::set_var("HOME_ASSISTANT_TOKEN", "example-token");
+            Self
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var(TEMPLATES_ENV);
+            std::env::remove_var("HOME_ASSISTANT_TOKEN");
+        }
+    }
+
+    #[test]
+    fn templates_are_off_unless_the_setting_is_a_clear_yes() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvGuard::clear();
+
+        assert!(!parse_templates().unwrap());
+        assert!(!HomeAssistantConfig::from_env().unwrap().templates);
+
+        for yes in ["yes", "YES", " true ", "1"] {
+            std::env::set_var(TEMPLATES_ENV, yes);
+            assert!(parse_templates().unwrap(), "{yes}");
+            assert!(HomeAssistantConfig::from_env().unwrap().templates, "{yes}");
+        }
+        for no in ["no", "No", "false", "0"] {
+            std::env::set_var(TEMPLATES_ENV, no);
+            assert!(!parse_templates().unwrap(), "{no}");
+            assert!(!HomeAssistantConfig::from_env().unwrap().templates, "{no}");
+        }
+        for bad in ["", "maybe", "on", "2"] {
+            std::env::set_var(TEMPLATES_ENV, bad);
+            assert!(parse_templates().is_err(), "{bad}");
+            assert!(HomeAssistantConfig::from_env().is_err(), "{bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_templates_value_that_is_not_valid_text_stops_the_start() {
+        use std::os::unix::ffi::OsStrExt;
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvGuard::clear();
+        std::env::set_var(TEMPLATES_ENV, std::ffi::OsStr::from_bytes(b"yes\xff"));
+        assert!(parse_templates().is_err());
+        assert!(HomeAssistantConfig::from_env().is_err());
+    }
 }
