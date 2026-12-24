@@ -137,9 +137,7 @@ const DNS_FIELDS: &[&str] = &[
     "metadata.{origin,source}",
 ];
 const TRAFFIC_LIST_FIELDS: &[&str] = &["id", "name", "type", "items.{type,value,start,stop}"];
-const WAN_FIELDS: &[&str] = &["id", "name"];
-const VPN_SERVER_FIELDS: &[&str] = &["id", "name", "enabled", "type", "metadata.{origin,source}"];
-const VPN_TUNNEL_FIELDS: &[&str] = &["id", "name", "type", "metadata.{origin,source}"];
+const WAN_AND_VPN_FIELDS: &[&str] = &["id", "name", "enabled", "type", "metadata.{origin,source}"];
 // The older API has no published format.
 const PORT_FIELDS: &[&str] = &[
     "port_idx",
@@ -693,9 +691,9 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     c.integration_get(&p_tun, None)
                 )?;
                 Ok(json!({
-                    "wans": project_page(wans, WAN_FIELDS),
-                    "vpnServers": project_page(servers, VPN_SERVER_FIELDS),
-                    "siteToSiteTunnels": project_page(tunnels, VPN_TUNNEL_FIELDS)
+                    "wans": project_page(wans, WAN_AND_VPN_FIELDS),
+                    "vpnServers": project_page(servers, WAN_AND_VPN_FIELDS),
+                    "siteToSiteTunnels": project_page(tunnels, WAN_AND_VPN_FIELDS)
                 }))
             })
         },

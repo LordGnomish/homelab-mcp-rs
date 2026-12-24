@@ -1,18 +1,22 @@
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use mcp_core::audit::AuditLogger;
 use mcp_core::error::McpError;
-use mcp_core::project::{hide_secrets_in_text, project, secret_values, REDACTED};
+use mcp_core::project::{field_is_secret, names_a_secret, project, secret_values, REDACTED};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
+use regex::Regex;
 use reqwest::Method;
 use serde_json::{json, Map, Value};
 use urlencoding::encode;
 
 use crate::client::HomeAssistantClient;
 use crate::validate::{
-    allowed_actions_for_domain, authorize_call_service, sanitize_log_line, validate_domain,
-    validate_entity_id, validate_entity_with_domain, validate_iso_timestamp, validate_prefix,
-    validate_service, validate_template, ALLOWED_CALL_SERVICE_DOMAINS, INPUT_HELPER_DOMAINS,
-    SENSITIVE_DOMAINS,
+    allowed_actions_for_domain, authorize_call_service, hide_logged_secrets, sanitize_log_line,
+    validate_domain, validate_entity_id, validate_entity_with_domain, validate_iso_timestamp,
+    validate_prefix, validate_service, validate_template, ALLOWED_CALL_SERVICE_DOMAINS,
+    INPUT_HELPER_DOMAINS, SENSITIVE_DOMAINS,
 };
 
 /// The names of attributes come from the integrations, so any name passes with a single value.
@@ -26,24 +30,45 @@ const STATE_FIELDS: &[&str] = &[
     "context.{id,parent_id,user_id}",
 ];
 
-/// A text field in password mode hides its text on the screen, so it stays out of answers too.
-fn hides_its_text(state: &Value) -> bool {
-    state["attributes"]["mode"] == "password"
+/// True for a text field that is in password mode or named after a secret. A field in an unknown
+/// mode counts too.
+fn hides_its_text(entity_id: &str, state: &Value) -> bool {
+    let (domain, name) = entity_id.split_once('.').unwrap_or_default();
+    matches!(domain, "input_text" | "text")
+        && (state["attributes"]["mode"] != "text" || names_a_secret(name))
 }
 
-/// One state, or all states of one entity. A history names the mode only in some of them.
-fn project_ha_state(raw: Value) -> Value {
-    let mut shown = project(raw, STATE_FIELDS);
-    let mut states = match &mut shown {
-        Value::Array(states) => states.iter_mut().collect(),
-        state => vec![state],
-    };
-    if states.iter().any(|state| hides_its_text(state)) {
-        for state in &mut states {
-            state["state"] = json!(REDACTED);
-        }
+/// Home Assistant does not store the mode with a history or a logbook, so ask for the state now.
+/// Without an answer the text stays hidden.
+async fn text_is_hidden(client: &HomeAssistantClient, entity_id: &str) -> bool {
+    if !hides_its_text(entity_id, &Value::Null) {
+        return false; // not a text field
     }
-    shown
+    let path = format!("/api/states/{}", encode(entity_id));
+    let now = client.request_json(Method::GET, &path, &[], None).await;
+    hides_its_text(entity_id, &now.unwrap_or_default())
+}
+
+/// That a field has no text is not a secret.
+fn has_text(state: &Value) -> bool {
+    let has_none = matches!(state.as_str(), Some("" | "unknown" | "unavailable"));
+    !has_none && !state.is_null()
+}
+
+/// Hides `state` in one state, or in all states of a history.
+fn hide_states(value: &mut Value) {
+    if let Value::Array(states) = value {
+        states.iter_mut().for_each(hide_states);
+    } else if let Some(state) = value.get_mut("state").filter(|state| has_text(state)) {
+        *state = json!(REDACTED);
+    }
+}
+
+fn project_ha_state(mut raw: Value) -> Value {
+    if hides_its_text(raw["entity_id"].as_str().unwrap_or(""), &raw) {
+        hide_states(&mut raw);
+    }
+    project(raw, STATE_FIELDS)
 }
 
 fn project_ha_states(raw: Value) -> Value {
@@ -53,15 +78,52 @@ fn project_ha_states(raw: Value) -> Value {
     }
 }
 
-/// What Home Assistant holds as a secret now: tokens in attributes and texts of password fields.
+/// What Home Assistant holds as a secret now: tokens in attributes and texts of hidden fields.
 /// Shorter texts are left alone, they are part of too many words.
 fn secrets_in(states: &Value) -> Vec<&str> {
-    let entities = states.as_array().into_iter().flatten();
-    let texts = entities.filter(|state| hides_its_text(state));
     let mut secrets = secret_values(states);
-    secrets.extend(texts.filter_map(|state| state["state"].as_str()));
-    secrets.retain(|text| text.len() >= 4 && !["unknown", "unavailable"].contains(text));
+    for state in states.as_array().into_iter().flatten() {
+        let (id, text) = (state["entity_id"].as_str(), &state["state"]);
+        if hides_its_text(id.unwrap_or(""), state) && has_text(text) {
+            secrets.extend(text.as_str());
+        }
+    }
+    secrets.retain(|text| text.len() >= 4);
+    // The longest first, because one secret can be a part of another.
+    secrets.sort_by_key(|text| Reverse(text.len()));
     secrets
+}
+
+/// Puts the marker in the place of a secret, also where its signs are quoted or encoded. A PIN
+/// inside a longer number, or a word inside a longer word, is something else.
+fn hide_value(text: &str, secret: &str) -> String {
+    let in_all_forms = |sign: char| {
+        let plain = regex::escape(sign.encode_utf8(&mut [0; 4]));
+        if sign.is_ascii_alphanumeric() {
+            return plain;
+        }
+        format!(
+            r"(?:\\*{plain}|(?:\\u[[:xdigit:]]{{4}})+|(?:%[[:xdigit:]]{{2}})+|&#?[[:alnum:]]+;)"
+        )
+    };
+    let Ok(pattern) = Regex::new(&secret.chars().map(in_all_forms).collect::<String>()) else {
+        return text.replace(secret, REDACTED);
+    };
+    let is_number = secret.chars().all(|c| c.is_ascii_digit());
+    let is_word = secret.chars().all(char::is_alphabetic);
+    let goes_on = |next: Option<char>| {
+        next.is_some_and(|c| is_number && c.is_ascii_digit() || is_word && c.is_alphabetic())
+    };
+    let (mut hidden, mut done) = (String::new(), 0);
+    for found in pattern.find_iter(text) {
+        let (before, after) = (&text[..found.start()], &text[found.end()..]);
+        if !goes_on(before.chars().next_back()) && !goes_on(after.chars().next()) {
+            hidden += &text[done..found.start()];
+            hidden += REDACTED;
+            done = found.end();
+        }
+    }
+    hidden + &text[done..]
 }
 
 /// `{ "turn_on": {...} }` becomes `[{ "service": "turn_on", ... }]`, and its fields the same way. The
@@ -74,6 +136,12 @@ fn list_by_name(map: &Value, kind: &str) -> Value {
             let mut entry = entry.clone();
             if let Some(fields) = entry.get("fields") {
                 entry["fields"] = list_by_name(fields, "field");
+            }
+            // The name is a value now, so the core cannot see that these belong to a `password`.
+            for text in ["default", "example"] {
+                if field_is_secret(name, &entry[text]) {
+                    entry[text] = json!(REDACTED);
+                }
             }
             entry[kind] = json!(name);
             entry
@@ -508,7 +576,7 @@ impl ToolHandler for GetHistoryTool {
             None => "/api/history/period".to_string(),
         };
 
-        let mut query = vec![("filter_entity_id", entity_id)];
+        let mut query = vec![("filter_entity_id", entity_id.clone())];
         if let Some(et) = end_time {
             query.push(("end_time", et));
         }
@@ -519,11 +587,14 @@ impl ToolHandler for GetHistoryTool {
             query.push(("significant_changes_only", "1".to_string()));
         }
 
-        let raw = self
+        let mut raw = self
             .client
             .request_json(Method::GET, &path, &query, None)
             .await?;
-        Ok(project_ha_states(raw))
+        if text_is_hidden(&self.client, &entity_id).await {
+            hide_states(&mut raw);
+        }
+        Ok(project(raw, STATE_FIELDS))
     }
 }
 
@@ -580,11 +651,23 @@ impl ToolHandler for GetLogbookTool {
             .client
             .request_json(Method::GET, &path, &query, None)
             .await?;
-        // An entry does not say whether a text field is in password mode.
+        // An entry has the state of its entity, and of the entity that was the reason for it.
+        let mut is_hidden = BTreeMap::new();
         for entry in raw.as_array_mut().into_iter().flatten() {
-            let id = entry["entity_id"].as_str().unwrap_or("");
-            if id.starts_with("input_text.") || id.starts_with("text.") {
-                entry["state"] = json!(REDACTED);
+            for (id, state) in [
+                ("entity_id", "state"),
+                ("context_entity_id", "context_state"),
+            ] {
+                let Some(id) = entry[id].as_str().map(str::to_string) else {
+                    continue;
+                };
+                if !is_hidden.contains_key(&id) {
+                    let hidden = text_is_hidden(&self.client, &id).await;
+                    is_hidden.insert(id.clone(), hidden);
+                }
+                if is_hidden[&id] && has_text(&entry[state]) {
+                    entry[state] = json!(REDACTED);
+                }
             }
         }
         Ok(project(
@@ -729,19 +812,29 @@ impl ToolHandler for RenderTemplateTool {
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let template = validate_template(require_str(&args, "template")?)?;
         let payload = json!({ "template": template });
-        let mut rendered = self
+        let rendered = self
             .client
             .request_text(Method::POST, "/api/template", Some(&payload))
-            .await?;
-        // The text has no field names, so compare it with what is secret now.
+            .await;
+        // The text has no field names, so compare it with what is secret now. An error quotes values.
         let states = self
             .client
             .request_json(Method::GET, "/api/states", &[], None)
             .await?;
-        for secret in secrets_in(&states) {
-            rendered = rendered.replace(secret, REDACTED);
+        let hide = |mut text: String| {
+            for secret in secrets_in(&states) {
+                text = hide_value(&text, secret);
+            }
+            text
+        };
+        match rendered {
+            Ok(text) => Ok(json!({ "rendered": hide(text) })),
+            Err(McpError::Upstream { status, message }) => Err(McpError::Upstream {
+                status,
+                message: hide(message),
+            }),
+            Err(other) => Err(other),
         }
-        Ok(json!({ "rendered": rendered }))
     }
 }
 
@@ -771,13 +864,7 @@ impl ToolHandler for CheckConfigTool {
             .client
             .request_json(Method::POST, "/api/config/core/check_config", &[], None)
             .await?;
-        let mut checked = project(raw, &["result", "errors", "warnings"]);
-        for name in ["errors", "warnings"] {
-            if let Some(text) = checked[name].as_str() {
-                checked[name] = json!(hide_secrets_in_text(text));
-            }
-        }
-        Ok(checked)
+        Ok(project(raw, &["result", "{errors,warnings}.~"]))
     }
 }
 
@@ -834,8 +921,11 @@ impl ToolHandler for ListErrorLogSummaryTool {
             }
         }
 
-        let start = all_lines.len().saturating_sub(max_lines);
-        let tail: Vec<String> = all_lines[start..]
+        // An entry can have several lines and can begin before the tail.
+        let start = all_lines.len().saturating_sub(max_lines + 50);
+        let entries = hide_logged_secrets(&all_lines[start..].join("\n"));
+        let lines: Vec<&str> = entries.lines().collect();
+        let tail: Vec<String> = lines[lines.len().saturating_sub(max_lines)..]
             .iter()
             .map(|l| sanitize_log_line(l))
             .collect();

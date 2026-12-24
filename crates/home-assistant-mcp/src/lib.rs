@@ -26,9 +26,9 @@ mod tests {
     use crate::config::{HomeAssistantConfig, SERVICE_NAME, SERVICE_VERSION};
     use crate::tools::{register_tools, TOOL_COUNT};
     use crate::validate::{
-        authorize_call_service, is_allowed_call_service_domain, parse_allowed_actions,
-        parse_owner_devices, sanitize_log_line, validate_domain, validate_entity_id,
-        validate_event_type, ALLOWED_CALL_SERVICE_DOMAINS,
+        authorize_call_service, hide_logged_secrets, is_allowed_call_service_domain,
+        parse_allowed_actions, parse_owner_devices, sanitize_log_line, validate_domain,
+        validate_entity_id, validate_event_type, ALLOWED_CALL_SERVICE_DOMAINS,
     };
 
     const MOCK_HA_TOKEN: &str = "example-ha-long-lived-token-12345";
@@ -92,7 +92,12 @@ mod tests {
                             { "entity_id": "light.kitchen", "state": "off" },
                             { "entity_id": "sensor.outdoor_temperature", "state": "12.5" },
                             { "entity_id": "camera.door", "attributes": { "access_token": "example-camera-token" } },
-                            { "entity_id": "input_text.wifi", "state": "example-wifi-text", "attributes": { "mode": "password" } }
+                            { "entity_id": "input_text.wifi", "state": "example-wifi-text", "attributes": { "mode": "password" } },
+                            { "entity_id": "text.guest_wifi_password", "state": "example-wifi-text-2", "attributes": { "mode": "text" } },
+                            { "entity_id": "text.quoted", "state": "a\"b\\c", "attributes": { "mode": "password" } },
+                            { "entity_id": "text.door", "state": "8152", "attributes": { "mode": "password" } },
+                            { "entity_id": "text.empty", "state": "unknown", "attributes": { "mode": "password" } },
+                            { "entity_id": "sensor.cloud", "state": "ok", "attributes": { "token_type": "home", "api_key": "summer" } }
                         ])),
                     )
                 }),
@@ -188,6 +193,10 @@ mod tests {
                         return (StatusCode::UNAUTHORIZED, "Unauthorized".to_string());
                     }
                     let tpl = body["template"].as_str().unwrap_or("");
+                    if let Some(value) = tpl.strip_prefix("fails with ") {
+                        let error = format!("ValueError: int got invalid input '{value}'");
+                        return (StatusCode::BAD_REQUEST, json!({ "message": error }).to_string());
+                    }
                     (StatusCode::OK, format!("rendered:{tpl}"))
                 }),
             )
@@ -487,14 +496,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tpl["rendered"], "rendered:{{ 1 + 1 }}");
-        let tpl = reg
-            .get("render_template")
-            .unwrap()
-            .call(json!({ "template": "12.5 example-camera-token example-wifi-text" }))
-            .await
-            .unwrap();
-        assert_eq!(tpl["rendered"], "rendered:12.5 [REDACTED] [REDACTED]");
-
         let chk = reg
             .get("check_config")
             .unwrap()
@@ -516,6 +517,93 @@ mod tests {
         assert!(!tail_str.contains("super-secret-xyz"));
         assert!(!tail_str.contains("abc123"));
         assert!(tail_str.contains("[REDACTED]"));
+    }
+
+    /// The mock renders a template to its own text, so the template is what Home Assistant answers.
+    #[tokio::test]
+    async fn a_template_shows_no_current_secret() {
+        let (base_url, _) = spawn_mock_ha().await;
+        let (reg, _) = build_test_registry(base_url, MOCK_HA_TOKEN, AuditLogger::new(SERVICE_NAME));
+        let render = reg.get("render_template").unwrap();
+        for (template, shown) in [
+            (
+                "12.5 example-camera-token example-wifi-text example-wifi-text-2",
+                "rendered:12.5 [REDACTED] [REDACTED] [REDACTED]",
+            ),
+            // Neither a longer number nor an everyday word is a secret.
+            (
+                "at home, 18152.7 kWh, 81520 h, midsummer, summers, unknown",
+                "rendered:at home, 18152.7 kWh, 81520 h, midsummer, summers, unknown",
+            ),
+            (
+                "PIN8152, 8152 h, a summer",
+                "rendered:PIN[REDACTED], [REDACTED] h, a [REDACTED]",
+            ),
+            // The signs of a secret as a list, `to_json`, `tojson`, `urlencode` and `escape` write them.
+            (
+                r#"a"b\c ['a"b\\c'] "a\"b\\c" "a\u0022b\u005cc" a%22b%5Cc a&#34;b\c"#,
+                r#"rendered:[REDACTED] ['[REDACTED]'] "[REDACTED]" "[REDACTED]" [REDACTED] [REDACTED]"#,
+            ),
+        ] {
+            let answer = render.call(json!({ "template": template })).await;
+            assert_eq!(answer.unwrap()["rendered"], shown);
+        }
+        let template = json!({ "template": "fails with example-wifi-text" });
+        let error = render.call(template).await.unwrap_err().to_string();
+        assert!(error.contains("400") && error.contains("invalid input '[REDACTED]'"));
+    }
+
+    #[test]
+    fn a_log_line_of_home_assistant_shows_no_secret() {
+        let command = "[homeassistant.components.shell_command] Error running command: `curl";
+        let sensor = "[homeassistant.components.command_line] Command failed (with return code 1):";
+        let webhook = "[homeassistant.components.webhook]";
+        for (line, shown) in [
+            (
+                format!("{command} -u me:abc http://192.0.2.9/`, return code: 7"),
+                format!("{command} [REDACTED]`, return code: 7"),
+            ),
+            (
+                format!("{command} -u me:abc `cat a`, after: 60s"),
+                format!("{command} [REDACTED]`, after: 60s"),
+            ),
+            (
+                format!("{sensor} curl -u me:abc http://192.0.2.9/"),
+                format!("{sensor} curl [REDACTED]"),
+            ),
+            (format!("{sensor} reboot"), format!("{sensor} reboot")),
+            (
+                format!("{webhook} Webhook abc only supports POST methods"),
+                format!("{webhook} Webhook [REDACTED] only supports POST methods"),
+            ),
+            (
+                format!("{webhook} Received remote request for local webhook abc"),
+                format!("{webhook} Received remote request for local webhook [REDACTED]"),
+            ),
+            (
+                "Cannot reach http://192.0.2.9:8123/api/webhook/abc".to_string(),
+                "Cannot reach http://192.0.2.9:8123/api/webhook/[REDACTED]".to_string(),
+            ),
+            (
+                "SamsungTVWSBridge has provided a new token abc".to_string(),
+                "SamsungTVWSBridge has provided a new token [REDACTED]".to_string(),
+            ),
+            (
+                "Invalid value: abc de (length range 8 - 100)".to_string(),
+                "Invalid value: [REDACTED] (length range 8 - 100)".to_string(),
+            ),
+            (
+                "Value abc for text.door is too short (minimum length 8)".to_string(),
+                "Value [REDACTED] for text.door is too short (minimum length 8)".to_string(),
+            ),
+        ] {
+            assert_eq!(sanitize_log_line(&line), shown);
+        }
+        let next = "2026-12-21 10:00:01 ERROR next";
+        assert_eq!(
+            hide_logged_secrets(&format!("{sensor} curl -o a\n  -u me:abc\n{next}")),
+            format!("{sensor} curl [REDACTED]\n{next}")
+        );
     }
 
     #[tokio::test]
@@ -1120,13 +1208,20 @@ mod tests {
         let password = json!({
             "entity_id": "input_text.wifi", "state": MARKER, "attributes": { "mode": "password", "max": 64 }
         });
+        let named = json!({
+            "entity_id": "text.guest_wifi_password", "state": MARKER, "attributes": { "mode": "text" }
+        });
         match path.trim_start_matches("/api/") {
             "config" => json!({
                 "location_name": "Example Home", "version": "2026.12.0", "unit_system": { "length": "km" }
             }),
             "states/camera.door" => camera,
             "states/input_text.wifi" => password,
-            "history/period" => json!([[password, { "state": MARKER, "last_changed": "2026-12-21T11:00:00Z" }]]),
+            // The recorder does not store the mode.
+            "history/period" => json!([[
+                { "entity_id": "input_text.wifi", "state": MARKER, "attributes": { "friendly_name": "WiFi" } },
+                { "state": MARKER, "last_changed": "2026-12-21T11:00:00Z" }
+            ]]),
             "logbook" => json!([
                 { "entity_id": "light.living_room", "state": "on", "context_name": "Evening lights",
                   "context_entity_id": "automation.evening", "context_message": "triggered by sunset" },
@@ -1142,14 +1237,65 @@ mod tests {
             }),
             "services" => json!([{ "domain": "lcn", "services": {
                 "send_keys": { "name": "Send keys", "fields": { "keys": { "required": true } } },
-                "set_pin": { "fields": { "pin": { "required": true } } }
+                "set_pin": { "fields": { "pin": { "required": true, "default": MARKER, "example": MARKER } } }
             } }]),
             "template" => json!(format!("{{'access_token': '{MARKER}'}}")),
             "error_log" => json!(format!(
                 "2026-12-21 10:00:00 ERROR (MainThread) [stream] rtsp://me:{MARKER}@192.0.2.30/live\n\
-                 2026-12-21 10:00:01 ERROR (MainThread) [mqtt] got {{'user': 'me', 'password': '{MARKER}'}}"
+                 2026-12-21 10:00:01 ERROR (MainThread) [mqtt] got {{'user': 'me', 'password': '{MARKER}'}}\n\
+                 2026-12-21 10:00:02 ERROR (MainThread) [homeassistant.components.shell_command] \
+                 Error running command: `curl -o a\n  -u me:{MARKER}\n`, return code: 7"
             )),
-            _ => json!([camera, player, password]),
+            _ => json!([camera, player, password, named]),
+        }
+    }
+
+    /// History and logbook do not say in which mode a text field is.
+    #[tokio::test]
+    async fn history_and_logbook_ask_for_the_mode_of_a_text_field() {
+        const NO_TEXT: [&str; 3] = ["unknown", "unavailable", ""];
+        fn answer(path: &str) -> Value {
+            let entry = |id: &str| json!({ "entity_id": id, "state": "typed" });
+            let mode = |mode: &str| json!({ "state": "typed", "attributes": { "mode": mode } });
+            match path.trim_start_matches("/api/") {
+                "history/period" => {
+                    let states = ["typed"].into_iter().chain(NO_TEXT);
+                    json!([states
+                        .map(|state| json!({ "state": state }))
+                        .collect::<Value>()])
+                }
+                "logbook" => json!([
+                    { "entity_id": "automation.a", "context_entity_id": "text.door", "context_state": "typed" },
+                    entry("text.door"), entry("text.label"), entry("input_text.door_pin"),
+                    entry("text.gone"), entry("sensor.door"),
+                    { "entity_id": "text.door", "message": "was renamed" }
+                ]),
+                "states/text.door" => mode("password"),
+                "states/text.label" | "states/input_text.door_pin" => mode("text"),
+                _ => json!({ "message": "Entity not found." }),
+            }
+        }
+        let upstream = MarkedUpstream::spawn(answer, &[]).await;
+        let audit = AuditLogger::new(SERVICE_NAME);
+        let (reg, _) = build_test_registry(upstream.base.clone(), MOCK_HA_TOKEN, audit);
+        let logbook = reg.get("get_logbook").unwrap().call(json!({})).await;
+        let logbook = logbook.unwrap();
+        assert_eq!(logbook[0]["context_state"], "[REDACTED]");
+        assert!(logbook[6].get("state").is_none());
+        for (i, id, shown) in [
+            (1, "text.door", "[REDACTED]"),
+            (2, "text.label", "typed"),
+            (3, "input_text.door_pin", "[REDACTED]"),
+            (4, "text.gone", "[REDACTED]"),
+            (5, "sensor.door", "typed"),
+        ] {
+            assert_eq!(logbook[i]["state"], shown, "logbook: {id}");
+            let args = json!({ "entity_id": id });
+            let history = reg.get("get_history").unwrap().call(args).await.unwrap();
+            assert_eq!(history[0][0]["state"], shown, "history: {id}");
+            for (i, none) in NO_TEXT.iter().enumerate() {
+                assert_eq!(history[0][i + 1]["state"], *none, "history: {id}");
+            }
         }
     }
 
@@ -1183,12 +1329,13 @@ mod tests {
                 ("get_state", json!({ "entity_id": "camera.door" }), all),
                 ("get_state", json!({ "entity_id": "input_text.wifi" }), all),
                 ("list_services", json!({}), None),
+                // These two also read the state of the text field, so look at their own answer only.
                 (
                     "get_history",
                     json!({ "entity_id": "input_text.wifi" }),
-                    all,
+                    Some("/0"),
                 ),
-                ("get_logbook", json!({}), all),
+                ("get_logbook", json!({}), Some("/0")),
                 ("list_calendars", json!({}), all),
                 (
                     "get_calendar_events",
@@ -1202,6 +1349,7 @@ mod tests {
                 ("check_config", json!({}), Some("/result")),
                 ("render_template", json!({ "template": "x" }), None),
                 ("list_error_log_summary", json!({}), None),
+                ("list_error_log_summary", json!({ "max_lines": 2 }), None),
                 // These answer with the states that they changed.
                 (
                     "call_service",

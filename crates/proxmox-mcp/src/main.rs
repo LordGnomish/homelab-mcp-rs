@@ -576,7 +576,7 @@ mod tests {
             }
             "/qemu/100/config" => json!({
                 "name": "nas", "cores": 4, "startup": "order=1", "lock": "backup", "parent": "before-update",
-                "cpulimit": 2, "template": 1,
+                "cpulimit": 2, "template": 1, "description": format!("Login: me\nPassword: {MARKER}"),
                 "net0": "virtio=BC:24:11:00:00:01", "net4": "virtio=BC:24:11:00:00:05",
                 "scsi0": "tank:vm-100-disk-0", "scsi12": "tank:vm-100-disk-12", "virtio2": "tank:vm-100-disk-2",
                 "sata1": "tank:vm-100-disk-3", "unused0": "tank:vm-100-disk-4", "ipconfig1": "ip=dhcp",
@@ -587,6 +587,7 @@ mod tests {
             }),
             "/lxc/104/config" => json!({
                 "hostname": "hub", "unprivileged": 1, "lock": "backup", "parent": "before-update",
+                "description": format!("https://192.0.2.7/ API key: {MARKER}"),
                 "net4": "name=eth4", "mp0": "/tank/a,mp=/a", "mp9": "/tank/b,mp=/b", "dev0": "/dev/ttyUSB0",
                 "env": format!("DB={MARKER}"), "entrypoint": MARKER, "hookscript": MARKER,
                 "lxc": [["lxc.environment", MARKER]]
@@ -605,13 +606,22 @@ mod tests {
                 "attributes": [{ "id": "5", "name": "Reallocated_Sector_Ct", "raw": "0", "threshold": 10 }]
             }),
             "/qemu/100/snapshot" => {
-                json!([{ "name": "before-update", "snaptime": 1, "running": 1 }])
+                json!([
+                    { "name": "before-update", "snaptime": 1, "running": 1 },
+                    { "name": "b", "description": format!("root password: {MARKER}") }
+                ])
             }
-            "/tasks" => json!([{ "upid": UPID, "type": "qmstart", "status": "OK" }]),
-            path if path.ends_with("/log") => json!([{ "n": 1, "t": "TASK OK" }]),
-            path if path.ends_with("/status") => {
-                json!({ "upid": UPID, "status": "stopped", "exitstatus": "OK" })
-            }
+            "/tasks" => json!([
+                { "upid": UPID, "type": "qmstart", "status": "OK" },
+                { "upid": UPID, "status": format!("command 'kvm -spice port=1,password={MARKER}' failed") }
+            ]),
+            path if path.ends_with("/log") => json!([
+                { "n": 1, "t": format!("mount -o username=me,password={MARKER},vers=3.0") },
+                { "n": 2, "t": "TASK OK" }
+            ]),
+            path if path.ends_with("/status") => json!({
+                "upid": UPID, "status": "stopped", "exitstatus": format!("start failed: token={MARKER}")
+            }),
             _ => panic!("no answer for {path}"),
         };
         json!({ "data": data })

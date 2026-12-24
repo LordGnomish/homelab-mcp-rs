@@ -116,10 +116,10 @@ pub async fn assert_answers(
         };
         let result = reg.dispatch("test", "0.1.0", req).await.unwrap().result;
         let result = result.unwrap_or_else(|| panic!("{name} was refused"));
-        assert_eq!(result["isError"], false, "{name}: {result}");
+        assert_eq!(result["isError"], false, "{name} answers with an error");
         assert!(
             !result.to_string().contains(R5_SECRET_MARKER),
-            "{name} lets the marker through: {result}"
+            "{name} lets the marker through"
         );
         let Some(part) = part else { continue };
         let text = result["content"][0]["text"].as_str().unwrap();
@@ -136,7 +136,7 @@ pub async fn assert_answers(
         for leaf in wanted {
             assert!(
                 shown.iter().any(|shown| shown.ends_with(&leaf)),
-                "{name} does not show{leaf}: {text}"
+                "{name} does not show{leaf}"
             );
         }
     }

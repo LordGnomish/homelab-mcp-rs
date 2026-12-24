@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 
 use mcp_core::error::McpError;
-use mcp_core::project::hide_secrets_in_text;
+use mcp_core::project::{hide_secrets_in_text, REDACTED};
 use regex::Regex;
 
 /// Device and helper domains that `call_service` may invoke.
@@ -423,8 +423,33 @@ fn authorize_owner_notify(
     ))
 }
 
+/// Home Assistant writes these into its log without a name before the secret: a command that failed,
+/// the id of a webhook, the new token of a TV, and a text that its field did not take.
+fn re_logged_secrets() -> &'static [Regex; 3] {
+    static RE: OnceLock<[Regex; 3]> = OnceLock::new();
+    RE.get_or_init(|| {
+        [
+            // Over all its lines, to the return code or to the next entry of the log.
+            r"(?s)(components\.(?:shell_command|command_line)[\w.]*\] [^:`\n]*command[^:`\n]*: `?[^\s`]+ ).+?(`, (?:after|return code): |`?$|\n\d{4}-\d\d-\d\d )",
+            r#"(components\.webhook\] .*?webhook '?|/api/webhook/|provided a new token )[^\s'"?]+()"#,
+            r"(Invalid value: |\bValue ).+( \(length range | for text\.)",
+        ]
+        .map(|entry| Regex::new(&format!("(?i){entry}")).expect("valid log regex"))
+    })
+}
+
+/// Hides what only Home Assistant writes. Needs all lines of an entry.
+pub fn hide_logged_secrets(log: &str) -> String {
+    let mut log = log.to_string();
+    for re in re_logged_secrets() {
+        let hidden = re.replace_all(&log, format!("${{1}}{REDACTED}${{2}}"));
+        log = hidden.into_owned();
+    }
+    log
+}
+
 pub fn sanitize_log_line(line: &str) -> String {
-    hide_secrets_in_text(line)
+    hide_secrets_in_text(&hide_logged_secrets(line))
         .chars()
         .filter(|c| !c.is_control() || *c == ' ')
         .take(500)

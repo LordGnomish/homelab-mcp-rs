@@ -981,7 +981,7 @@ mod tests {
         assert_eq!(read_calls.load(Ordering::SeqCst), 1);
     }
 
-    struct SecretEchoTool;
+    struct SecretEchoTool(ToolAnnotations);
 
     #[async_trait]
     impl ToolHandler for SecretEchoTool {
@@ -990,7 +990,7 @@ mod tests {
                 name: "secret_echo".to_string(),
                 description: "Returns a payload that still contains secret keys".to_string(),
                 input_schema: json!({ "type": "object", "properties": { "fail": { "type": "boolean" } } }),
-                annotations: ToolAnnotations::read_only(),
+                annotations: self.0.clone(),
             }
         }
 
@@ -1015,12 +1015,16 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_drops_secret_keys_from_tool_answers() {
-        let mut reg = ToolRegistry::new();
-        reg.register(SecretEchoTool);
-        for (args, is_error, kept) in [
-            (json!({}), false, ["edge-01", "nested.wifiPassword"]),
-            (json!({ "fail": true }), true, ["500", "not ready"]),
+        let good = (json!({}), false, ["edge-01", "nested.wifiPassword"]);
+        let failed = (json!({ "fail": true }), true, ["500", "not ready"]);
+        for (annotations, (args, is_error, kept)) in [
+            (ToolAnnotations::read_only(), good.clone()),
+            (ToolAnnotations::read_only(), failed.clone()),
+            (ToolAnnotations::control(), good),
+            (ToolAnnotations::control(), failed),
         ] {
+            let mut reg = ToolRegistry::new();
+            reg.register(SecretEchoTool(annotations));
             let resp = reg
                 .dispatch("test", "0.1.0", make_req("secret_echo", args))
                 .await
@@ -1028,8 +1032,8 @@ mod tests {
             let result = resp.result.unwrap();
             assert_eq!(result["isError"], is_error);
             let text = result["content"].to_string();
-            assert!(!text.contains("R5SECRETMARKER9f3a"), "{text}");
-            assert!(kept.iter().all(|kept| text.contains(kept)), "{text}");
+            assert!(!text.contains("R5SECRETMARKER9f3a"));
+            assert!(kept.iter().all(|kept| text.contains(kept)));
         }
     }
 }

@@ -8,8 +8,9 @@
 //! - `scsi[n]`: a name with a number at its end
 //! - `labels.*`: any name, for maps whose names come from the home
 //! - `source.**`: everything below, for a part that is only right as a whole
+//! - `description.~`: a text that a person or a program wrote, without the secrets in it
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
@@ -19,27 +20,34 @@ use crate::error::McpError;
 
 /// Stands where a secret was.
 pub const REDACTED: &str = "[REDACTED]";
-/// Here an object carries the names of its missing fields until [`finish`] collects them.
-const LEFT_OUT: &str = "left_out";
-const MAX_NAMES: usize = 40;
+/// Here an object carries the names of its missing fields until [`finish`] collects them. It starts
+/// with a zero character, so it is not a name that an upstream uses.
+const LEFT_OUT: &str = "\0left_out";
+/// The upstream chooses the names of missing fields, so they have a limit: one of them, and all.
+const MAX_NAME: usize = 100;
+const MAX_NAMES: usize = 3000;
 
 const SECRET_WORDS: &str =
     "passwords?|passwd|passphrases?|psk|secrets?|token|credentials?|cookies?";
-/// `key` with a word before it, also in one word such as `sshkey`. Not `monkey`.
-const SECRET_KEYS: &str = "(?:[_-]|access|api|app|auth|encryption|host|license|master|private|public|secret|session|shared|ssh|wg)key";
+/// A `key` after one of these words is a secret, also in one word such as `sshkey`. Not `monkey`.
+const SECRET_KEYS: &str = "access|api|app|auth|encryption|host|license|master|private|public|secret|session|shared|ssh|wg";
+/// Only as whole words. Not `mapping`, `spinning` or `status_code`.
+const SECRET_SHORT_WORDS: &str = "pwd|passcode|pin_?code|pin|t?otp|session_?id|webhook_?(id|url)|(access|alarm|door|lock|security|unlock|user)_?code";
 
 fn static_regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("static regex")
 }
 
-/// True when a field name names a secret. Whole words count, so `total_tokens` and `keyboard` pass.
-/// `key` alone is the name of an entry or a label. `api_key` and `wgKey` name a key.
-pub fn key_is_secret(name: &str) -> bool {
-    static SECRET: LazyLock<Regex> = LazyLock::new(|| {
-        static_regex(&format!(
-            r"({SECRET_WORDS}|{SECRET_KEYS}|(^|_)(pwd|pin|pincode|otp|session_?id|webhook_(id|url)))\d*(_|$)"
-        ))
-    });
+/// The one list of names for the answers, the audit log and the texts. Whole words count, so
+/// `total_tokens` and `keyboard` pass. `more` is what counts only in one of these places.
+fn secret_names(more: &str) -> Regex {
+    static_regex(&format!(
+        r"({SECRET_WORDS}|({SECRET_KEYS})_?key|(^|_)({SECRET_SHORT_WORDS}))\d*(_|$)|(^|_)(pass|authorization)$|{more}"
+    ))
+}
+
+/// `wifiPassword`, `wifi-password` and `WIFI password` are all `wifi_password`.
+fn words_of(name: &str) -> String {
     let mut words = String::with_capacity(name.len() + 4);
     let mut last = '_';
     let mut chars = name.chars().peekable();
@@ -51,22 +59,48 @@ pub fn key_is_secret(name: &str) -> bool {
         words.extend(if c.is_alphanumeric() { c } else { '_' }.to_lowercase());
         last = c;
     }
-    name.starts_with("x_") || name.starts_with("X_") || SECRET.is_match(&words)
+    // The number of links without a password is no password.
+    words.replace("_no_password", "")
+}
+
+/// `key` alone is the name of an entry or a label. `api_key` and `wgKey` name a key.
+static FIELD: LazyLock<Regex> = LazyLock::new(|| secret_names(r"_key\d*(_|$)"));
+
+/// True when a name names a secret.
+pub fn names_a_secret(name: &str) -> bool {
+    FIELD.is_match(&words_of(name))
+}
+
+/// True when a field must not be shown. UniFi starts the names of its secrets with `x_`. That there
+/// is no password is not a secret.
+pub fn field_is_secret(name: &str, value: &Value) -> bool {
+    let has_none = value.is_null() || value.is_boolean() || value == "";
+    !has_none && (name.starts_with("x_") || name.starts_with("X_") || names_a_secret(name))
 }
 
 /// Hides the password and the secret parameters of every URL in a text.
 fn hide_in_urls(text: &str) -> String {
-    static LOGIN: LazyLock<Regex> = LazyLock::new(|| static_regex(r"(://[^/\s:@]*:)[^/\s]+@"));
+    // An address with its port stays. After any other `:` stands a port, if the URL ends with it, or
+    // a password. The password goes to the last `@`, or to the end of a text that was cut off.
+    static LOGIN: LazyLock<Regex> = LazyLock::new(|| {
+        static_regex(
+            r#"://(?:\d+\.){3}\d+:\d+|://[^/\s:\[]*:\d{1,5}(?:["<>|\\]|(?:[^\w/\s@][^/\s@]*)?$)|(://[^/\s:\[]*:)(?:[^/\s]+(@)|[^/\s]+$)"#,
+        )
+    });
     static PARAMETER: LazyLock<Regex> =
         LazyLock::new(|| static_regex(r#"([?&#;])([^=&#;?\s]+)=([^&#\s"'<>]+)"#));
-    let text = LOGIN.replace_all(text, format!("${{1}}{REDACTED}@"));
+    // Other keys, such as `trackingKey`, belong to the link and not to a login.
+    static SECRET: LazyLock<Regex> = LazyLock::new(|| secret_names(r"^key$|(^|_)(sig|signature)$"));
+    let text = LOGIN.replace_all(text, |found: &Captures| match found.get(1) {
+        None => found[0].to_string(),
+        Some(user) => {
+            let at = found.get(2).map_or("", |at| at.as_str());
+            format!("{}{REDACTED}{at}", user.as_str())
+        }
+    });
     PARAMETER
         .replace_all(&text, |found: &Captures| {
-            let name = found[2].to_ascii_lowercase();
-            let signs = ["key", "sig", "signature"]
-                .iter()
-                .any(|end| name.ends_with(end));
-            if signs || key_is_secret(&found[2]) {
+            if SECRET.is_match(&words_of(&found[2])) {
                 format!("{}{}={REDACTED}", &found[1], &found[2])
             } else {
                 found[0].to_string()
@@ -75,29 +109,54 @@ fn hide_in_urls(text: &str) -> String {
         .into_owned()
 }
 
-/// Hides secrets in a log line or an error text: `password=...`, `'api_key': '...'`,
-/// `Authorization: ...` and what is secret in a URL.
+/// Hides secrets in a log line, a note or an error text: `password=...`, `'api_key': '...'`,
+/// `Authorization: Bearer ...` and what is secret in a URL. The names are those of the fields.
 pub fn hide_secrets_in_text(text: &str) -> String {
-    static PAIR: LazyLock<Regex> = LazyLock::new(|| {
+    static NAME: LazyLock<Regex> = LazyLock::new(|| {
         static_regex(&format!(
-            r#"(?i)((?:(?:{SECRET_WORDS}|{SECRET_KEYS}|pwd|authorization)\w*|\bpin(?:_?code)?)\\?["']?\s*[:=]\s*)(?:\\?"[^"]*"?|\\?'[^']*'?|(?:(?:bearer|basic)\s+)?[^\s,;&"'}})\]]+)"#
+            r#"(?i)((?:\b(?:{SECRET_KEYS})\s)?[\w-]+)\\?["']?\s*(?:=>|[:=])\s*"#
         ))
+    });
+    static VALUE: LazyLock<Regex> = LazyLock::new(|| {
+        static_regex(
+            r#"(?is)^(?:b?"(?:[^"\\]|\\.)*"?|b?'(?:[^'\\]|\\.)*'?|\\"[^"]*"?|\\'[^']*'?|[\[{][^\]}]*[\]}]?|(?:(?:apikey|basic|bearer|digest|token)\s+)?[^\s,;&"'})\]]+)"#,
+        )
     });
     static BEARER: LazyLock<Regex> =
         LazyLock::new(|| static_regex(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"));
-    let hidden = format!("${{1}}{REDACTED}");
-    let text = PAIR.replace_all(text, hidden.as_str());
-    let text = BEARER.replace_all(&text, hidden.as_str());
-    hide_in_urls(&text)
+    const NO_SECRET: [&str; 7] = ["", "\"\"", "''", "null", "none", "true", "false"];
+    let mut hidden = String::with_capacity(text.len());
+    let mut done = 0;
+    for found in NAME.captures_iter(text) {
+        let start = found.get(0).map_or(0, |pair| pair.end());
+        if start < done || !names_a_secret(&found[1]) {
+            continue;
+        }
+        let rest = &text[start..];
+        let value = VALUE.find(rest).map_or("", |value| value.as_str());
+        if !NO_SECRET.contains(&value.to_ascii_lowercase().as_str()) {
+            hidden += &text[done..start];
+            hidden += REDACTED;
+            done = start + value.len();
+        }
+    }
+    hidden += &text[done..];
+    let hidden = BEARER.replace_all(&hidden, format!("${{1}}{REDACTED}"));
+    hide_in_urls(&hidden)
 }
 
-/// Every text that stands under a secret name.
+/// Every text whose name ends as the name of a secret. Under `token_type` stands an everyday word.
 pub fn secret_values(value: &Value) -> Vec<&str> {
+    let names_the_secret = |name: &str| {
+        let words = words_of(name);
+        let last = FIELD.find_iter(&words).last();
+        last.is_some_and(|found| found.end() == words.len())
+    };
     match value {
         Value::Object(map) => map
             .iter()
             .flat_map(|(name, child)| match child.as_str() {
-                Some(text) if key_is_secret(name) => vec![text],
+                Some(text) if names_the_secret(name) => vec![text],
                 _ => secret_values(child),
             })
             .collect(),
@@ -148,7 +207,10 @@ fn pick(value: Value, fields: &[&str]) -> Option<Value> {
             }
             Some(Value::Object(out))
         }
-        value => (value.is_null() || fields.contains(&"")).then_some(value),
+        Value::String(text) if fields.contains(&"~") => Some(hide_secrets_in_text(&text).into()),
+        value => {
+            (value.is_null() || fields.contains(&"") || fields.contains(&"~")).then_some(value)
+        }
     }
 }
 
@@ -195,29 +257,42 @@ pub fn project_results_page(value: Value, items: &[&str]) -> Value {
     project_named_list(value, "results", items, PAGE_FIELDS)
 }
 
-/// The second net, for every answer: takes out each field that names a secret and hides secrets in
+/// The names of the missing fields, by the place where they are missing.
+type Missing = BTreeMap<String, BTreeSet<String>>;
+
+/// A name as it stands in our own text. A name that could be more than a name is quoted.
+fn shown_name(name: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-.[]".contains(c);
+    if !name.is_empty() && name.len() <= MAX_NAME && name.chars().all(plain) {
+        return name.to_string();
+    }
+    let name: String = hide_in_urls(name).chars().take(MAX_NAME).collect();
+    json!(name).to_string()
+}
+
+/// The second net, for every answer: takes out each field that holds a secret and hides secrets in
 /// URLs. `missing` gets the names of these fields and of those that a list left out.
-fn drop_secrets(value: &mut Value, at: &str, missing: &mut BTreeSet<String>) {
+fn drop_secrets(value: &mut Value, at: &str, missing: &mut Missing) {
     match value {
         Value::Object(map) => {
-            let path = |name: &str| match at {
-                "" => name.to_string(),
-                _ => format!("{at}.{name}"),
-            };
-            if let Some(Value::Array(names)) = map.remove(LEFT_OUT) {
-                missing.extend(names.iter().filter_map(Value::as_str).map(path));
+            let mut names = BTreeSet::new();
+            if let Some(Value::Array(left_out)) = map.remove(LEFT_OUT) {
+                names.extend(left_out.iter().filter_map(Value::as_str).map(shown_name));
             }
             map.retain(|name, child| {
-                let at = path(name);
-                // As a text this is a header. UniFi has an object with this name for its guests.
-                let header = child.is_string() && name.eq_ignore_ascii_case("authorization");
-                if header || key_is_secret(name) {
-                    missing.insert(at);
+                // UniFi has an object with this name for its guests. As a text it is a header.
+                let guest = name == "authorization" && child.is_object();
+                if field_is_secret(name, child) && !guest {
+                    names.insert(shown_name(name));
                     return false;
                 }
-                drop_secrets(child, &at, missing);
+                let dot = if at.is_empty() { "" } else { "." };
+                drop_secrets(child, &format!("{at}{dot}{}", shown_name(name)), missing);
                 true
             });
+            if !names.is_empty() {
+                missing.entry(at.to_string()).or_default().extend(names);
+            }
         }
         Value::Array(items) => {
             let at = format!("{at}[]");
@@ -230,6 +305,34 @@ fn drop_secrets(value: &mut Value, at: &str, missing: &mut BTreeSet<String>) {
     }
 }
 
+/// `a, b, c.{d,e} and 5 more`: the names at the top come first.
+fn list_names(missing: &Missing) -> String {
+    let (mut groups, mut room, mut more) = (Vec::new(), MAX_NAMES, 0);
+    for (at, names) in missing {
+        let mut fit = Vec::new();
+        room = room.saturating_sub(at.len() + 4);
+        for name in names {
+            if name.len() + 2 > room {
+                more += 1;
+                continue;
+            }
+            room -= name.len() + 2;
+            fit.push(name.as_str());
+        }
+        groups.push(match (at.as_str(), fit.as_slice()) {
+            (_, []) => continue,
+            ("", _) => fit.join(", "),
+            (at, [name]) => format!("{at}.{name}"),
+            (at, _) => format!("{at}.{{{}}}", fit.join(",")),
+        });
+    }
+    let names = groups.join(", ");
+    if more == 0 {
+        return names;
+    }
+    format!("{names} and {more} more")
+}
+
 fn has_nothing(value: &Value) -> bool {
     match value {
         Value::Null => true,
@@ -239,16 +342,13 @@ fn has_nothing(value: &Value) -> bool {
     }
 }
 
-/// The texts that go out for an answer: the answer itself, and the names of what is missing in it.
-/// If a read has none of the listed fields, the upstream sent something else. That is an error.
+/// The texts that go out for an answer: the answer itself, the names of what is missing in it, and
+/// what the marker means. If a read has none of the listed fields, the upstream sent something else.
+/// That is an error.
 pub fn finish(mut answer: Value, is_read: bool) -> Result<Vec<String>, McpError> {
-    let mut missing = BTreeSet::new();
+    let mut missing = Missing::new();
     drop_secrets(&mut answer, "", &mut missing);
-    let first: Vec<&str> = missing.iter().map(String::as_str).take(MAX_NAMES).collect();
-    let mut names = first.join(", ");
-    if missing.len() > MAX_NAMES {
-        names += &format!(" and {} more", missing.len() - MAX_NAMES);
-    }
+    let names = list_names(&missing);
     if is_read && !missing.is_empty() && has_nothing(&answer) {
         return Err(McpError::Upstream {
             status: 502,
@@ -264,12 +364,16 @@ pub fn finish(mut answer: Value, is_read: bool) -> Result<Vec<String>, McpError>
             "Not shown, because secret or not on the list of this tool: {names}"
         ));
     }
+    if texts[0].contains(REDACTED) {
+        texts.push(format!("{REDACTED} stands where a secret was taken out."));
+    }
     Ok(texts)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::AuditLogger;
 
     /// The answer as it goes out, and the names of what is missing.
     fn shown(answer: Value) -> (Value, String) {
@@ -279,61 +383,67 @@ mod tests {
         (serde_json::from_str(&texts[0]).unwrap(), note)
     }
 
+    /// The answers, the audit log and the texts take their names from the same list.
     #[test]
-    fn a_name_is_a_secret_by_whole_words() {
-        for name in [
-            "x_aes_gcm",
-            "X_Fingerprint",
-            "password",
-            "wifiPassword",
-            "cipassword",
-            "passwd",
-            "passphrase",
-            "wpaPsk",
-            "x-api-key",
-            "API_KEY",
-            "apiKey",
-            "public_key",
-            "wgPrivateKey",
-            "preSharedKey",
-            "syslog_key",
-            "authkey",
-            "sshkey",
-            "access_token",
-            "guestToken",
-            "X-Plex-Token",
-            "client_secret",
-            "SecretValue",
-            "credentials",
-            "session_cookie",
-            "sessionId",
-            "webhook_url",
-            "pin_code",
-        ] {
-            assert!(key_is_secret(name), "{name}");
+    fn one_table_of_names_for_answers_log_and_texts() {
+        let hidden = "password wifiPassword cipassword passwd passphrase psk wpaPsk password2 \
+            x-api-key API_KEY apiKey public_key wgPrivateKey preSharedKey syslog_key ssh_key \
+            authkey sshkey access_token guestToken X-Plex-Token client_secret SecretValue \
+            credentials session_cookie sessionId webhook_id webhook_url pin wifi_pin pin_code \
+            PINCode pincode pwd mqtt_pass passcode otp totp unlock_code Authorization \
+            proxy-authorization";
+        let kept = "key key_id keys send_keys ssh_keys keyspace keyboard keypad_lockout monkey \
+            hockey-tablet keyvalueservice.icloud.com total_tokens tokenized secretary spinning \
+            mapping bypass pass_count passwordless num_shares_link_no_password xPosition \
+            sessionEnergy status_code country_code authorizationMethod";
+        let is_hidden = |name: &str| {
+            let field = json!({ name: "abc" });
+            let log = AuditLogger::redact_value(&field);
+            let (answer, _) = shown(json!({ "ok": 1, "map": field }));
+            let text = hide_secrets_in_text(&format!("{name}=abc"));
+            [
+                answer["map"].get(name).is_none(),
+                log[name] == REDACTED,
+                !text.contains("abc"),
+            ]
+        };
+        for name in hidden.split_whitespace() {
+            assert_eq!(is_hidden(name), [true; 3], "answer, log, text: {name}");
         }
-        for name in [
-            "key",
-            "key_id",
-            "keys",
-            "send_keys",
-            "ssh_keys",
-            "keyspace",
-            "keyboard",
-            "keypad_lockout",
-            "monkey",
-            "hockey-tablet",
-            "keyvalueservice.icloud.com",
-            "total_tokens",
-            "tokenized",
-            "secretary",
-            "spinning",
-            "passwordless",
-            "xPosition",
-            "sessionEnergy",
-        ] {
-            assert!(!key_is_secret(name), "{name}");
+        for name in kept.split_whitespace() {
+            assert_eq!(is_hidden(name), [false; 3], "answer, log, text: {name}");
         }
+        // Only a field is a secret because of `x_`. In a text this can be a coordinate.
+        for name in ["x_aes_gcm", "X_Fingerprint"] {
+            assert_eq!(is_hidden(name), [true, true, false], "{name}");
+        }
+        // In a call it opens a lock, in an answer it is the number of an error.
+        assert_eq!(is_hidden("code"), [false, true, false]);
+    }
+
+    #[test]
+    fn that_there_is_no_secret_is_not_a_secret() {
+        for none in [json!(null), json!(false), json!(true), json!("")] {
+            let fields = json!({ "ok": 1, "password": none, "code": none });
+            assert_eq!(shown(fields.clone()), (fields.clone(), String::new()));
+            assert_eq!(AuditLogger::redact_value(&fields), fields);
+        }
+        for some in [json!("a"), json!(0), json!(["a"]), json!({ "a": 1 })] {
+            let (answer, note) = shown(json!({ "ok": 1, "password": some }));
+            assert_eq!((answer, note.as_str()), (json!({ "ok": 1 }), "password"));
+        }
+    }
+
+    #[test]
+    fn the_audit_log_hides_secrets_inside_of_texts() {
+        let error =
+            r#"upstream HTTP 500: {"password": "abc", "url": "https://me:abc@example.com"}"#;
+        let line = AuditLogger::redact_value(&json!({ "args": { "vmid": 100 }, "error": error }));
+        assert_eq!(line["args"]["vmid"], 100);
+        assert_eq!(
+            line["error"],
+            r#"upstream HTTP 500: {"password": [REDACTED], "url": "https://me:[REDACTED]@example.com"}"#
+        );
     }
 
     #[test]
@@ -356,9 +466,19 @@ mod tests {
             shown(json!({ "text": format!("open {url} now") })).0["text"],
             format!("open {clean} now")
         );
+        // In a link only the key of a login is a secret.
+        let link = json!({ "text": "https://example.com/t?trackingKey=1&projectKey=a&sort_key=b&turkey=c" });
+        assert_eq!(shown(link.clone()).0, link);
         for plain in [
             "https://192.0.2.9:8080/a?page=2&sort=name",
             "mail me@example.com? a=b",
+            r#"{"url":"http://nas.example.com:5000","mail":"me@example.com"}"#,
+            "cannot connect to http://192.0.2.9:8006",
+            "(see http://nas:8006).",
+            "http://192.0.2.9:8080,me@example.com",
+            "http://[2001:db8::1]:8006",
+            r#"password=[REDACTED], token: null, 'pin': None, "psk": "", otp=true, pwd=false, pass=''"#,
+            "total_tokens: 5, key: a, required key 'password' not provided, secrets.yaml:5: bad",
         ] {
             assert_eq!(hide_secrets_in_text(plain), plain);
         }
@@ -390,8 +510,33 @@ mod tests {
                 "GET /v1?access_token=abc&x=1 failed",
                 "GET /v1?access_token=[REDACTED]&x=1 failed",
             ),
+            (
+                "-H 'Authorization: Token abc' /cgi?user=me&pass=abc&x=1",
+                "-H 'Authorization: [REDACTED]' /cgi?user=me&pass=[REDACTED]&x=1",
+            ),
+            (
+                "session_id=abc, webhook_id: abc, wifiPin: 12, API key: abc",
+                "session_id=[REDACTED], webhook_id: [REDACTED], wifiPin: [REDACTED], API key: [REDACTED]",
+            ),
+            (
+                r#"password: "a\" pin=bc" ok, 'password' => 'a\'bc' ok, pin=b"abc" ok, pin=b'abc' ok"#,
+                "password: [REDACTED] ok, 'password' => [REDACTED] ok, pin=[REDACTED] ok, pin=[REDACTED] ok",
+            ),
+            (
+                r#"{"token": ["a", "b"], "psk": {"a": "b"}, "ok": 1}"#,
+                r#"{"token": [REDACTED], "psk": [REDACTED], "ok": 1}"#,
+            ),
+            (
+                r#"{\"password\":\"abc\",\"ok\":1} {\'password\': \'abc\', \'ok\': 1}"#,
+                r#"{\"password\":[REDACTED],\"ok\":1} {\'password\': [REDACTED], \'ok\': 1}"#,
+            ),
+            ("cut off https://me:abc", "cut off https://me:[REDACTED]"),
         ] {
             assert_eq!(hide_secrets_in_text(line), clean);
+        }
+        for scheme in ["ApiKey", "Basic", "Bearer", "Digest", "Token"] {
+            let line = hide_secrets_in_text(&format!("Authorization: {scheme} abc, ok"));
+            assert_eq!(line, "Authorization: [REDACTED], ok");
         }
     }
 
@@ -406,6 +551,7 @@ mod tests {
             "labels": { "room": "attic", "nested": { "a": 1 } },
             "source": { "filter": { "ports": [{ "from": 1 }] } },
             "uplink": { "deviceId": "gw" },
+            "description": "Login: me, password: abc", "lines": ["pin=12", "ok", 5],
             "extra": 1
         });
         let fields = [
@@ -418,6 +564,7 @@ mod tests {
             "labels.*",
             "source.**",
             "uplink",
+            "{description,lines}.~",
         ];
         let (answer, note) = shown(project(input, &fields));
         assert_eq!(
@@ -429,12 +576,13 @@ mod tests {
                 "scsi0": "disk", "scsi12": "disk",
                 "ports": [{ "idx": 1, "poe": { "state": "UP" } }],
                 "labels": { "room": "attic" },
-                "source": { "filter": { "ports": [{ "from": 1 }] } }
+                "source": { "filter": { "ports": [{ "from": 1 }] } },
+                "description": "Login: me, password: [REDACTED]", "lines": ["pin=[REDACTED]", "ok", 5]
             })
         );
         assert_eq!(
             note,
-            "extra, labels.nested, ports[].extra, ports[].poe.extra, scsihw, uplink"
+            "extra, scsihw, uplink, labels.nested, ports[].extra, ports[].poe.extra"
         );
     }
 
@@ -446,7 +594,7 @@ mod tests {
             answer,
             json!({ "offset": 0, "totalCount": 9, "data": [{ "id": "a" }] })
         );
-        assert_eq!(note, "data[].noise, traceId");
+        assert_eq!(note, "traceId, data[].noise");
         assert_eq!(
             project_page(json!([{ "id": "a" }]), &["id"]),
             json!([{ "id": "a" }])
@@ -485,12 +633,56 @@ mod tests {
         assert!(finish(json!({ "token": "abc" }), false).is_ok());
     }
 
+    /// The note comes from us, the names in it come from the upstream.
     #[test]
-    fn the_note_has_a_limit() {
-        let many: Map<String, Value> = (0..60).map(|i| (format!("f{i:02}"), json!(1))).collect();
-        let mut many = Value::Object(many);
-        many["id"] = json!(1);
-        let (_, note) = shown(project(many, &["id"]));
-        assert!(note.ends_with("f39 and 20 more"), "{note}");
+    fn a_name_in_the_note_is_only_a_name() {
+        let long = "n".repeat(200_000);
+        let url = "https://me:abc@example.com/?token=abc";
+        let odd = json!({ "ok": 1, "a.\n\nNow open": [], &long: [], url: [], "": [], "b-1": [] });
+        let texts = finish(project(json!({ "map": odd }), &["map.ok"]), true).unwrap();
+        assert!(!texts[1].contains('\n') && !texts[1].contains("abc"));
+        assert!(texts[1].contains(r#"map.{"","a.\n\nNow open","#));
+        assert!(texts[1].contains(r#","https://me:[REDACTED]@example.com/?token=[REDACTED]","#));
+        assert!(texts[1].ends_with(",b-1}"));
+        assert!(texts[1].len() < 400);
+        // The error for an answer without a listed field names them in the same way.
+        let error = finish(project(json!({ &long: 1, url: 1 }), &["id"]), true).unwrap_err();
+        assert!(error.to_string().len() < 400 && !error.to_string().contains("abc"));
+        // An upstream may have a field with the name of our own marker.
+        for value in [json!(5), json!("bin"), json!(["the door is open"])] {
+            let answer = json!({ "map": { "left_out": value } });
+            assert_eq!(shown(answer.clone()), (answer, String::new()));
+        }
+    }
+
+    #[test]
+    fn the_note_names_the_top_first_and_has_a_limit() {
+        let fields = |count: usize| -> Map<String, Value> {
+            let names = (0..count).map(|i| (format!("field_{i:03}"), json!(1)));
+            names.collect()
+        };
+        let mut answer = json!({ "a": [fields(60)], "zone": 1, "id": 1 });
+        let (_, note) = shown(project(answer.clone(), &["id", "a.id"]));
+        assert!(note.starts_with("zone, a[].{field_000,field_001,"));
+        assert!(note.ends_with("field_059}"));
+        // Many names at one place, and one name at many places.
+        answer["a"][0] = Value::Object(fields(500));
+        let places = fields(500)
+            .into_iter()
+            .map(|(name, _)| (name, json!([{ "b": 1 }])));
+        let places = json!({ "zone": 1, "id": 1, "map": places.collect::<Map<_, _>>() });
+        for (answer, fields) in [(answer, ["id", "a.id"]), (places, ["id", "map.*.id"])] {
+            let (_, note) = shown(project(answer, &fields));
+            assert!(note.starts_with("zone, ") && note.ends_with(" more"));
+            assert!((2500..MAX_NAMES + 20).contains(&note.len()));
+        }
+    }
+
+    #[test]
+    fn the_answer_says_what_the_marker_means() {
+        let texts = |text: &str| finish(json!({ "text": text }), true).unwrap();
+        assert_eq!(texts("https://example.com/?page=2").len(), 1);
+        let link = texts("https://example.com/?token=abc");
+        assert_eq!(link[1], "[REDACTED] stands where a secret was taken out.");
     }
 }
