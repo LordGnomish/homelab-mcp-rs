@@ -53,8 +53,8 @@ mod tests {
     use proton_mcp::tools;
     use proton_mcp::validate::{
         build_rfc5322_draft, format_imap_quoted, strip_html_to_text, validate_email_address,
-        validate_email_list, validate_header_value, validate_iso_date_to_imap, validate_limit,
-        validate_mailbox, validate_message_id, validate_offset, validate_search_term, validate_uid,
+        validate_header_value, validate_iso_date_to_imap, validate_limit, validate_mailbox,
+        validate_message_id, validate_offset, validate_search_term, validate_uid,
         validate_uid_batch, validate_uid_validity,
     };
 
@@ -80,11 +80,15 @@ mod tests {
             .collect()
     }
 
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     struct MockMessage {
         uid: u32,
         flags: Vec<String>,
         raw: Vec<u8>,
+        /// Recorded from the IMAP server of Bridge (gluon).
+        structure: String,
+        /// Number and content of the text part. Bridge has no answer for any other part.
+        text: (String, Vec<u8>),
     }
 
     struct MockBridgeState {
@@ -155,164 +159,28 @@ mod tests {
         mock_mailbox_name(rest.split('"').nth(1).unwrap_or(fallback))
     }
 
-    fn fetch_peek_part(upper: &str) -> Option<String> {
-        let start = upper.find("BODY.PEEK[")? + "BODY.PEEK[".len();
-        let rest = &upper[start..];
-        let end = rest.find(']')?;
-        let part = &rest[..end];
-        if part.is_empty() || part.contains("HEADER") {
-            None
+    /// The answers of Bridge to the two questions of `proton_get_message`. The first two lines
+    /// do not answer them, a server may add such lines at any time.
+    fn content_answer(m: &MockMessage, question: &str) -> Option<Vec<u8>> {
+        let (number, text) = &m.text;
+        let (name, literal, rest) = if question.ends_with("RFC822.HEADER BODYSTRUCTURE)") {
+            let end = m.raw.windows(4).position(|w| w == b"\r\n\r\n");
+            let header = &m.raw[..end.map_or(0, |at| at + 4)];
+            let structure = format!(" BODYSTRUCTURE {}", m.structure);
+            ("RFC822.HEADER".to_string(), header, structure)
+        } else if question.ends_with(&format!("(UID BODY.PEEK[{number}]<0.1048576>)")) {
+            let text = &text[..text.len().min(1_048_576)];
+            (format!("BODY[{number}]<0>"), text, String::new())
         } else {
-            Some(part.to_string())
-        }
-    }
-
-    fn rfc822_headers_and_body(raw: &[u8]) -> (&[u8], &[u8]) {
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            (&raw[..pos], &raw[pos + 4..])
-        } else {
-            (raw, &[])
-        }
-    }
-
-    fn header_field(headers: &str, name: &str) -> Option<String> {
-        for line in headers.split("\r\n") {
-            if let Some((key, value)) = line.split_once(':') {
-                if key.eq_ignore_ascii_case(name) {
-                    return Some(value.trim().to_string());
-                }
-            }
-        }
-        None
-    }
-
-    fn mime_param(header: &str, key: &str) -> Option<String> {
-        let lower = header.to_ascii_lowercase();
-        let needle = format!("{key}=");
-        let idx = lower.find(&needle)?;
-        let rest = header[idx + needle.len()..].trim();
-        if let Some(stripped) = rest.strip_prefix('"') {
-            let end = stripped.find('"')?;
-            Some(stripped[..end].to_string())
-        } else {
-            Some(
-                rest.split(';')
-                    .next()
-                    .unwrap_or(rest)
-                    .trim()
-                    .trim_matches('"')
-                    .to_string(),
-            )
-        }
-    }
-
-    fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-        haystack.windows(needle.len()).position(|w| w == needle)
-    }
-
-    fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
-        let marker = format!("--{boundary}");
-        let marker = marker.as_bytes();
-        let mut parts = Vec::new();
-        let mut search = body;
-        while let Some(start) = find_bytes(search, marker) {
-            let after = &search[start + marker.len()..];
-            if after.starts_with(b"--") {
-                break;
-            }
-            let after = after.strip_prefix(b"\r\n").unwrap_or(after);
-            if let Some(next) = find_bytes(after, marker) {
-                let mut part = &after[..next];
-                if let Some(stripped) = part.strip_suffix(b"\r\n") {
-                    part = stripped;
-                }
-                parts.push(part);
-                search = after;
-            } else {
-                break;
-            }
-        }
-        parts
-    }
-
-    fn bodystructure_for_part(raw: &[u8]) -> String {
-        let (headers_raw, body) = rfc822_headers_and_body(raw);
-        let headers = String::from_utf8_lossy(headers_raw);
-        let ctype = header_field(&headers, "Content-Type")
-            .unwrap_or_else(|| "text/plain; charset=utf-8".to_string());
-        let media = ctype
-            .split(';')
-            .next()
-            .unwrap_or("text/plain")
-            .trim()
-            .to_ascii_lowercase();
-        if let Some(boundary) = mime_param(&ctype, "boundary") {
-            let parts = split_multipart(body, &boundary);
-            let subtype = media
-                .split('/')
-                .nth(1)
-                .unwrap_or("mixed")
-                .to_ascii_uppercase();
-            let inner = parts
-                .iter()
-                .map(|part| bodystructure_for_part(part))
-                .collect::<Vec<_>>()
-                .join("");
-            return format!("({inner} \"{subtype}\")");
-        }
-        let (typ, subtype) = media.split_once('/').unwrap_or(("text", "plain"));
-        let typ_u = typ.to_ascii_uppercase();
-        let sub_u = subtype.to_ascii_uppercase();
-        let encoding = header_field(&headers, "Content-Transfer-Encoding")
-            .unwrap_or_else(|| "7BIT".to_string())
-            .to_ascii_uppercase();
-        let charset = mime_param(&ctype, "charset").unwrap_or_else(|| "utf-8".to_string());
-        let name = mime_param(&ctype, "name");
-        let disposition = header_field(&headers, "Content-Disposition");
-        let filename = disposition
-            .as_deref()
-            .and_then(|d| mime_param(d, "filename"))
-            .or(name.clone());
-        let params = if typ.eq_ignore_ascii_case("text") {
-            format!("(\"CHARSET\" \"{charset}\")")
-        } else if let Some(n) = &name {
-            format!("(\"NAME\" \"{n}\")")
-        } else {
-            "NIL".to_string()
+            return None;
         };
-        let size = body.len();
-        if typ.eq_ignore_ascii_case("text") {
-            let lines = body.iter().filter(|b| **b == b'\n').count().max(1);
-            format!("(\"{typ_u}\" \"{sub_u}\" {params} NIL NIL \"{encoding}\" {size} {lines})")
-        } else if disposition
-            .as_deref()
-            .is_some_and(|d| d.to_ascii_lowercase().starts_with("attachment"))
-            || filename.is_some()
-        {
-            let fname = filename.unwrap_or_else(|| "unnamed-attachment".to_string());
-            format!(
-                "(\"{typ_u}\" \"{sub_u}\" {params} NIL NIL \"{encoding}\" {size} NIL (\"ATTACHMENT\" (\"FILENAME\" \"{fname}\")))"
-            )
-        } else {
-            format!("(\"{typ_u}\" \"{sub_u}\" {params} NIL NIL \"{encoding}\" {size})")
-        }
-    }
-
-    fn message_part_bytes(raw: &[u8], part: &str) -> Option<Vec<u8>> {
-        let (headers_raw, body) = rfc822_headers_and_body(raw);
-        let headers = String::from_utf8_lossy(headers_raw);
-        let ctype = header_field(&headers, "Content-Type").unwrap_or_default();
-        if let Some(boundary) = mime_param(&ctype, "boundary") {
-            let parts = split_multipart(body, &boundary);
-            let idx: usize = part.parse().ok()?;
-            let selected = parts.get(idx.checked_sub(1)?)?;
-            let (_, part_body) = rfc822_headers_and_body(selected);
-            Some(part_body.to_vec())
-        } else if part == "1" {
-            Some(body.to_vec())
-        } else {
-            None
-        }
+        let (uid, flags, size) = (m.uid, m.flags.join(" "), m.raw.len());
+        let other = "* 9 FETCH (UID 999 BODY[] {5}\r\nother)\r\n";
+        let head = format!(
+            "{other}* 1 FETCH (UID {uid} FLAGS ({flags}))\r\n* 1 FETCH (UID {uid} FLAGS ({flags}) INTERNALDATE \"22-Dec-2026 10:00:00 +0000\" RFC822.SIZE {size} {name} {{{}}}\r\n",
+            literal.len()
+        );
+        Some([head.as_bytes(), literal, rest.as_bytes(), b")\r\n"].concat())
     }
 
     impl MockBridgeState {
@@ -356,11 +224,15 @@ mod tests {
                         uid: 101,
                         flags: vec!["\\Seen".to_string()],
                         raw: msg1.as_bytes().to_vec(),
+                        structure: r#"(("text" "plain" ("charset" "utf-8") NIL NIL "7BIT" 44 1 NIL NIL NIL NIL)("application" "pdf" ("name" "invoice.pdf") NIL NIL "base64" 12 NIL ("attachment" ("filename" "invoice.pdf")) NIL NIL) "mixed" ("boundary" "BOUND1") NIL NIL NIL)"#.to_string(),
+                        text: ("1".to_string(), b"Hello Bob, please find the invoice attached.".to_vec()),
                     },
                     MockMessage {
                         uid: 102,
                         flags: vec![],
                         raw: msg2.as_bytes().to_vec(),
+                        structure: r#"("text" "html" ("charset" "utf-8") NIL NIL "7BIT" 102 1 NIL NIL NIL NIL)"#.to_string(),
+                        text: ("1".to_string(), msg2.split_once("\r\n\r\n").unwrap().1.into()),
                     },
                 ],
             );
@@ -405,6 +277,7 @@ mod tests {
                         vec![]
                     },
                     raw: raw.clone(),
+                    ..Default::default()
                 });
             }
             state.mailboxes.insert("INBOX".to_string(), inbox);
@@ -643,6 +516,8 @@ mod tests {
                                 rest.split_whitespace().nth(1).unwrap_or("")
                             };
                             let wanted = parse_imap_id_set(id_part);
+                            let wants_body =
+                                upper.contains("BODY.PEEK[]") || upper.contains("HEADER.FIELDS");
                             if upper.ends_with("(UID)") {
                                 // A server may report other messages at any time.
                                 let _ = reader
@@ -663,49 +538,9 @@ mod tests {
                                 let flags_str = m.flags.join(" ");
                                 let older = u32::from(st.newest_has_lowest_uid) * m.uid;
                                 let year = 2026 - older;
-                                if upper.contains("BODYSTRUCTURE") {
-                                    let (headers, _) = rfc822_headers_and_body(&m.raw);
-                                    let structure = bodystructure_for_part(&m.raw);
-                                    let mut header_bytes = headers.to_vec();
-                                    header_bytes.extend_from_slice(b"\r\n\r\n");
-                                    let head = format!(
-                                        "* {} FETCH (UID {} FLAGS ({flags_str}) INTERNALDATE \"22-Dec-{year} 10:00:00 +0000\" RFC822.SIZE {} BODYSTRUCTURE {structure} BODY[HEADER] {{{}}}\r\n",
-                                        idx + 1,
-                                        m.uid,
-                                        m.raw.len(),
-                                        header_bytes.len()
-                                    );
-                                    let _ = reader.get_mut().write_all(head.as_bytes()).await;
-                                    let _ = reader.get_mut().write_all(&header_bytes).await;
-                                    let _ = reader.get_mut().write_all(b")\r\n").await;
-                                } else if let Some(part) = fetch_peek_part(&upper) {
-                                    let bytes =
-                                        message_part_bytes(&m.raw, &part).unwrap_or_default();
-                                    let head = format!(
-                                        "* {} FETCH (UID {} BODY[{part}] {{{}}}\r\n",
-                                        idx + 1,
-                                        m.uid,
-                                        bytes.len()
-                                    );
-                                    let _ = reader.get_mut().write_all(head.as_bytes()).await;
-                                    let _ = reader.get_mut().write_all(&bytes).await;
-                                    let _ = reader.get_mut().write_all(b")\r\n").await;
-                                } else if upper.contains("HEADER.FIELDS") {
-                                    let (headers, _) = rfc822_headers_and_body(&m.raw);
-                                    let mut header_bytes = headers.to_vec();
-                                    header_bytes.extend_from_slice(b"\r\n\r\n");
-                                    let head = format!(
-                                        "* {} FETCH (UID {} FLAGS ({flags_str}) INTERNALDATE \"22-Dec-{year} 10:00:00 +0000\" RFC822.SIZE {} BODY[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)] {{{}}}\r\n",
-                                        idx + 1,
-                                        m.uid,
-                                        m.raw.len(),
-                                        header_bytes.len()
-                                    );
-                                    let _ = reader.get_mut().write_all(head.as_bytes()).await;
-                                    let _ = reader.get_mut().write_all(&header_bytes).await;
-                                    let _ = reader.get_mut().write_all(b")\r\n").await;
-                                } else if upper.contains("BODY.PEEK[]") || upper.contains("BODY[]")
-                                {
+                                if let Some(answer) = content_answer(m, &upper) {
+                                    let _ = reader.get_mut().write_all(&answer).await;
+                                } else if wants_body {
                                     let head = format!(
                                         "* {} FETCH (UID {} FLAGS ({flags_str}) INTERNALDATE \"22-Dec-{year} 10:00:00 +0000\" RFC822.SIZE {} BODY[] {{{}}}\r\n",
                                         idx + 1,
@@ -753,6 +588,7 @@ mod tests {
                                 uid,
                                 flags: vec!["\\Draft".to_string(), "\\Seen".to_string()],
                                 raw: payload,
+                                ..Default::default()
                             });
                             let _ = reader
                                 .get_mut()
@@ -960,6 +796,8 @@ mod tests {
         assert!(validate_mailbox("INBOX*").is_err());
         assert!(validate_mailbox("INBOX%").is_err());
         assert!(validate_mailbox("INBOX\r\nEXPUNGE").is_err());
+        assert!(validate_mailbox(&"ü".repeat(256)).is_ok());
+        assert!(validate_mailbox(&"ü".repeat(257)).is_err());
 
         assert_eq!(validate_uid(1).unwrap(), 1);
         assert_eq!(validate_uid(u32::MAX as i64).unwrap(), u32::MAX);
@@ -998,16 +836,6 @@ mod tests {
             validate_email_address("to", "alice@example.com\r\nBcc: evil@attacker.tld").is_err()
         );
         assert!(validate_email_address("to", "not-an-email").is_err());
-        assert!(validate_email_address("to", "alice@example.com,bob@example.com").is_err());
-        assert!(validate_email_list(
-            "to",
-            &[
-                "alice@example.com".to_string(),
-                "carol@example.com".to_string()
-            ],
-            true
-        )
-        .is_ok());
         assert!(validate_header_value("subject", "Hello\r\nBcc: evil@attacker.tld", 998).is_err());
         assert!(validate_message_id("in_reply_to", "<abc@example.com>").is_ok());
         assert!(validate_message_id("in_reply_to", "<abc@example.com>\r\nX-Evil: 1").is_err());
@@ -1050,6 +878,12 @@ mod tests {
         assert!(txt.contains("A & B"));
         assert!(!txt.contains("evil()"));
         assert!(!txt.contains("display:none"));
+
+        // Lines and cells stay apart, or 2 pieces for 50,00 become 250,00.
+        let bill = "<p>2026</p><div>a<br>b</div><tr><td>2</td><td>50,00</td></tr><pre>c</pre>d";
+        let bill = strip_html_to_text(bill);
+        let words: Vec<&str> = bill.split_whitespace().collect();
+        assert_eq!(words, ["2026", "a", "b", "2", "50,00", "cd"]);
     }
 
     #[test]
@@ -1746,29 +1580,183 @@ mod tests {
         assert_eq!(msg_res["attachments"][0]["filename"], "invoice.pdf");
         assert_eq!(msg_res["attachments"][0]["mime_type"], "application/pdf");
 
+        assert_eq!(msg_res["seen"], true);
+        assert_eq!(msg_res["size_bytes"], 506);
+        assert_eq!(msg_res["internal_date"], "22-Dec-2026 10:00:00 +0000");
+
         let commands = state.lock().await.commands.clone();
-        assert!(
-            commands.iter().any(|c| c.contains("BODYSTRUCTURE")),
-            "{commands:?}"
+        let fetches: Vec<_> = commands.iter().filter(|c| c.contains("FETCH")).collect();
+        assert_eq!(
+            fetches,
+            [
+                "UID FETCH 101 (UID FLAGS INTERNALDATE RFC822.SIZE RFC822.HEADER BODYSTRUCTURE)",
+                "UID FETCH 101 (UID BODY.PEEK[1]<0.1048576>)",
+            ]
         );
-        assert!(
-            commands.iter().any(|c| c.contains("BODY.PEEK[1]")),
-            "{commands:?}"
-        );
-        assert!(
-            !commands
-                .iter()
-                .any(|c| c.contains("BODY.PEEK[]") || c.contains("BODY[]")),
-            "{commands:?}"
-        );
-        assert!(
-            !commands.iter().any(|c| c.contains("BODY.PEEK[2]")),
-            "attachment part must not be downloaded: {commands:?}"
-        );
-        assert!(
-            !commands.iter().any(|c| c.contains("JVBER")),
-            "attachment payload must not appear in recorded commands: {commands:?}"
-        );
+    }
+
+    /// What `proton_get_message` says about a mail for which Bridge has these answers.
+    async fn read_mail(
+        header: &str,
+        structure: &str,
+        text: (&str, &[u8]),
+    ) -> Result<Value, String> {
+        let mut state = MockBridgeState::sample();
+        let mail = MockMessage {
+            uid: 7,
+            raw: header.into(),
+            structure: structure.to_string(),
+            text: (text.0.to_string(), text.1.to_vec()),
+            ..Default::default()
+        };
+        state.mailboxes.insert("INBOX".to_string(), vec![mail]);
+        let bridge = spawn_mock_starttls_bridge(Arc::new(Mutex::new(state))).await;
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, true);
+        let client = ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap();
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, Arc::new(client));
+        let tool = reg.get("proton_get_message").unwrap();
+        let answer = tool.call(json!({ "uid": 7 })).await;
+        answer.map_err(|e| e.to_string())
+    }
+
+    const OUTER: &str = "From: Alice <alice@example.com>\r\nSubject: outer\r\n\r\n";
+    const HTML: &str = r#"("text" "html" ("charset" "utf-8") NIL NIL "7BIT" 12 1 NIL NIL NIL NIL)"#;
+    const PLAIN: &str =
+        r#"("text" "plain" ("charset" "utf-8") NIL NIL "7BIT" 5 1 NIL NIL NIL NIL)"#;
+
+    /// The structures were recorded from the IMAP server of Bridge (gluon). The one with the
+    /// empty list `()` is from a version of 2025, which writes less into them.
+    #[tokio::test]
+    async fn a_mail_shows_its_own_text_and_lists_everything_else() {
+        let html = ("1", &b"<p>OUTER</p>"[..], "text/html_stripped", "OUTER");
+        let file =
+            |name, kind, size| json!({ "filename": name, "mime_type": kind, "size_bytes": size });
+        let inner = |size| file("inner.eml", "message/rfc822", size);
+        for (name, structure, (part, loaded, source, text), files) in [
+            (
+                "attached mail with parts",
+                format!(
+                    r#"({HTML}({PLAIN}{HTML} "rfc822" NIL ("attachment" ("filename" "inner.eml")) NIL NIL) "mixed" ("boundary" "a") NIL NIL NIL)"#
+                ),
+                html,
+                json!([inner(Value::Null)]),
+            ),
+            (
+                "attached mail with one text",
+                format!(
+                    r#"({HTML}("message" "rfc822" NIL NIL NIL "7BIT" 112 (NIL "inner" (("Eve" NIL "eve" "example.com")) (("Eve" NIL "eve" "example.com")) (("Eve" NIL "eve" "example.com")) NIL NIL NIL NIL NIL){PLAIN} 6 NIL ("attachment" ("filename" "inner.eml")) NIL NIL) "mixed" ("boundary" "a") NIL NIL NIL)"#
+                ),
+                html,
+                json!([inner(json!(112))]),
+            ),
+            (
+                "the mail itself is an attached mail",
+                format!(r#"({PLAIN}{HTML} "rfc822" ("name" "inner.eml") NIL NIL NIL)"#),
+                ("", b"", "empty", ""),
+                json!([inner(Value::Null)]),
+            ),
+            (
+                "a text in two forms, a picture, files, and a type that Bridge cannot read",
+                format!(
+                    r#"((("text" "plain" ("charset" "iso-8859-9") NIL NIL "quoted-printable" 24 1 NIL NIL NIL NIL)({HTML}("image" "png" ("name" "logo.png") NIL NIL "base64" 80 NIL NIL NIL NIL) "related" ("boundary" "c") NIL NIL NIL) "alternative" ("boundary" "b") NIL NIL NIL)("application" "pdf" NIL NIL NIL "BASE64" 14014 NIL ("attachment" ("filename" "=?utf-8?q?=C3=9Cbersicht_M=C3=A4rz.pdf?=")) NIL NIL)("text" "plain" ("charset" "utf-8") NIL NIL "7BIT" 4 1 NIL ("inline" ("filename" "a \"b\" (1).txt")) NIL NIL)(NIL NIL NIL NIL NIL "7BIT" 1 NIL ("attachment" ("filename" "Scan 1.pdf")) NIL NIL) "mixed" ("boundary" "a") NIL NIL NIL)"#
+                ),
+                (
+                    "1.1",
+                    b"=DCbersicht =FEartlar=FD",
+                    "text/plain",
+                    "Übersicht şartları",
+                ),
+                json!([
+                    file("logo.png", "image/png", json!(58)),
+                    file("Übersicht März.pdf", "application/pdf", json!(10241)),
+                    file("a \"b\" (1).txt", "text/plain", json!(4)),
+                    file("Scan 1.pdf", "application/octet-stream", json!(1)),
+                ]),
+            ),
+            (
+                "a footer behind the text",
+                format!(r#"({HTML}{PLAIN} "mixed" ("boundary" "a") NIL NIL NIL)"#),
+                html,
+                json!([file("unnamed-attachment", "text/plain", json!(5))]),
+            ),
+            (
+                "a text file before the text",
+                format!(
+                    r#"(("text" "plain" () NIL NIL NIL 4 1 NIL ("attachment" ("filename" "log.txt")) NIL NIL){HTML} "mixed" ("boundary" "a") NIL NIL NIL)"#
+                ),
+                ("2", b"<p>OUTER</p>", "text/html_stripped", "OUTER"),
+                json!([file("log.txt", "text/plain", json!(4))]),
+            ),
+            (
+                "a text without a type",
+                r#"(NIL NIL NIL NIL NIL "7BIT" 5 NIL NIL NIL NIL)"#.to_string(),
+                ("1", b"OUTER", "text/plain", "OUTER"),
+                json!([]),
+            ),
+        ] {
+            let mail = read_mail(OUTER, &structure, (part, loaded)).await.unwrap();
+            for (field, want) in [
+                ("subject", json!("outer")),
+                ("body_source", json!(source)),
+                ("body_text", json!(text)),
+                ("body_truncated", json!(false)),
+                ("attachments", files),
+            ] {
+                assert!(mail[field] == want, "{name}: {field}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_text_that_does_not_come_is_an_error() {
+        let error = read_mail(OUTER, PLAIN, ("none", b"")).await.unwrap_err();
+        assert!(error.contains("did not return the text"));
+    }
+
+    /// Bridge returns no header if it cannot read one of its lines. The text is the whole mail.
+    #[tokio::test]
+    async fn sender_and_subject_are_found_if_bridge_returns_no_header() {
+        let whole = OUTER.replace("Subject", "Bad : 1\r\nSubject") + "text";
+        let mail = read_mail("", PLAIN, ("1", whole.as_bytes())).await.unwrap();
+        assert!(mail["from"] == json!(["Alice <alice@example.com>"]));
+        assert!(mail["subject"] == "outer");
+        assert!(mail["body_text"] == whole);
+    }
+
+    #[tokio::test]
+    async fn a_mail_may_not_be_nested_without_a_limit() {
+        let nested = |n: usize| {
+            let end = r#" "mixed" ("boundary" "a") NIL NIL NIL)"#;
+            format!("{}{PLAIN}{}", "(".repeat(n), end.repeat(n))
+        };
+        let number = ["1"; 64].join(".");
+        let mail = read_mail(OUTER, &nested(64), (&number, b"text")).await;
+        assert!(mail.unwrap()["body_text"] == "text");
+        let error = read_mail(OUTER, &nested(12_000), ("", b"")).await;
+        assert!(error.unwrap_err().contains("too deep"));
+    }
+
+    /// 1,500 pictures make a line of more than 64 KiB.
+    #[tokio::test]
+    async fn a_mail_with_very_many_attachments_is_read() {
+        let picture = r#"("image" "png" NIL NIL NIL "base64" 80 NIL NIL NIL NIL)"#.repeat(1_500);
+        let structure = format!(r#"({PLAIN}{picture} "mixed" NIL NIL NIL NIL)"#);
+        let mail = read_mail(OUTER, &structure, ("1", b"text")).await.unwrap();
+        assert!(mail["body_text"] == "text");
+        assert_eq!(mail["attachments"].as_array().unwrap().len(), 1_500);
+    }
+
+    /// The text is short once the tags are gone, so only the size tells that some is missing.
+    #[tokio::test]
+    async fn only_the_beginning_of_a_large_text_is_loaded_and_the_answer_says_so() {
+        for (tags, cut) in [(200_000, false), (300_000, true)] {
+            let html = format!("TEXT{}", "<br>".repeat(tags));
+            let mail = read_mail(OUTER, HTML, ("1", html.as_bytes())).await;
+            let mail = mail.unwrap();
+            assert!(mail["body_text"] == "TEXT");
+            assert_eq!(mail["body_truncated"], cut, "{tags}");
+        }
     }
 
     #[tokio::test]
@@ -1816,7 +1804,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_draft_rejects_multi_address_receiver_entries() {
+    async fn create_draft_takes_one_address_per_entry() {
         let state = Arc::new(Mutex::new(MockBridgeState::sample()));
         let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
         let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
@@ -1824,21 +1812,23 @@ mod tests {
             Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
+        let tool = reg.get("proton_create_draft").unwrap();
 
-        let err = reg
-            .get("proton_create_draft")
-            .unwrap()
-            .call(json!({
-                "to": ["alice@example.com,bob@example.com"],
+        let two = "alice@example.com,bob@example.com";
+        for (field, value) in [
+            ("to", json!([two])),
+            ("cc", json!([two])),
+            ("from", json!(two)),
+        ] {
+            let mut args = json!({
+                "to": ["alice@example.com"],
                 "subject": "Nope",
                 "body": "Should not append."
-            }))
-            .await;
-        assert!(err.is_err());
-        let commands = state.lock().await.commands.clone();
-        assert!(
-            !commands.iter().any(|c| c.starts_with("APPEND ")),
-            "{commands:?}"
-        );
+            });
+            args[field] = value;
+            let error = tool.call(args).await.unwrap_err().to_string();
+            assert!(error.contains("exactly one email address"), "{field}");
+        }
+        assert!(state.lock().await.commands.is_empty());
     }
 }

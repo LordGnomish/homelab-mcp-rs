@@ -198,7 +198,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
         reg,
         client,
         "proton_get_message",
-        "Fetch a full message by mailbox and UID: headers, bounded plain-text body (or stripped HTML fallback), and attachment metadata. Loads BODYSTRUCTURE and only the text part with BODY.PEEK, so unread messages stay unread and attachments are not downloaded.",
+        "Fetch a full message by mailbox and UID: headers, bounded plain-text body (or stripped HTML fallback), and attachment metadata. Loads only the text, attachments stay on the server. The message stays unread.",
         json!({
             "type": "object",
             "properties": {

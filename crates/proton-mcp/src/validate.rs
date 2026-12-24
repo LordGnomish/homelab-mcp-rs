@@ -44,7 +44,7 @@ pub fn validate_mailbox(name: &str) -> Result<String, McpError> {
         ));
     }
     let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_MAILBOX_LEN {
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_MAILBOX_LEN {
         return Err(McpError::Validation(format!(
             "mailbox must be 1..={MAX_MAILBOX_LEN} characters"
         )));
@@ -209,20 +209,6 @@ pub fn validate_iso_date_to_imap(field: &str, value: &str) -> Result<String, Mcp
     ))
 }
 
-fn email_entry_is_single_address(value: &str) -> bool {
-    if value.chars().any(|c| {
-        c.is_control()
-            || c.is_whitespace()
-            || matches!(
-                c,
-                ',' | ';' | '<' | '>' | '(' | ')' | '[' | ']' | '\\' | '"' | ':'
-            )
-    }) {
-        return false;
-    }
-    value.bytes().filter(|b| *b == b'@').count() == 1
-}
-
 /// Validate a single RFC 5322 email address (strictly rejecting CR/LF/control/header syntax).
 /// Each value is exactly one address: no lists, display names, or angle brackets.
 pub fn validate_email_address(field: &str, raw: &str) -> Result<String, McpError> {
@@ -237,14 +223,13 @@ pub fn validate_email_address(field: &str, raw: &str) -> Result<String, McpError
             "'{field}' must be a valid email address (1..=254 chars)"
         )));
     }
-    if !email_entry_is_single_address(trimmed) {
+    // Bridge drops the whole line of receivers if a piece between two dots is empty. A piece
+    // that starts with `=` can be an encoded word, which Bridge reads as another address.
+    let local = trimmed.split('@').next().unwrap_or_default();
+    let readable = |piece: &str| !piece.is_empty() && !piece.starts_with('=');
+    if !re_email().is_match(trimmed) || !local.split('.').all(readable) {
         return Err(McpError::Validation(format!(
-            "'{field}' must be exactly one email address"
-        )));
-    }
-    if !re_email().is_match(trimmed) {
-        return Err(McpError::Validation(format!(
-            "'{field}' contains an invalid email address: '{trimmed}'"
+            "'{field}' must be exactly one email address, not '{trimmed}'"
         )));
     }
     Ok(trimmed.to_string())
@@ -448,7 +433,7 @@ pub fn strip_html_to_text(html: &str) -> String {
     let re_style =
         RE_STYLE.get_or_init(|| Regex::new(r"(?is)<style[^>]*>.*?</style>").expect("valid regex"));
     let re_block = RE_BLOCK.get_or_init(|| {
-        Regex::new(r"(?i)</?(?:p|div|br|li|tr|h[1-6]|blockquote)[^>]*>").expect("valid regex")
+        Regex::new(r"(?i)</?(?:p|div|br|li|t[dhr]|h[1-6]|blockquote)\b[^>]*>").expect("valid regex")
     });
     let re_tag = RE_TAG.get_or_init(|| Regex::new(r"(?s)<[^>]+>").expect("valid regex"));
     let re_multi_nl = RE_MULTI_NL.get_or_init(|| Regex::new(r"\n{3,}").expect("valid regex"));
@@ -487,14 +472,14 @@ mod tests {
                 "to",
                 &[
                     "alice@example.com".to_string(),
-                    "bob.smith+tag@example.com".to_string()
+                    "bounce=bob.o'smith+tag@mail.example.com".to_string()
                 ],
                 true
             )
             .unwrap(),
             vec![
                 "alice@example.com".to_string(),
-                "bob.smith+tag@example.com".to_string()
+                "bounce=bob.o'smith+tag@mail.example.com".to_string()
             ]
         );
 
@@ -509,15 +494,25 @@ mod tests {
             "alice@example.com\tbob@example.com",
             "alice@@example.com",
             "not-an-email",
+            "alice..smith@example.com",
+            ".alice@example.com",
+            "alice.@example.com",
+            "=?UTF-8?Q?alice?=@example.com",
+            "alice.=?UTF-8?Q?smith?=@example.com",
         ] {
             assert!(
                 validate_email_address("to", bad).is_err(),
                 "must reject {bad:?}"
             );
-            assert!(
-                validate_email_list("cc", &[bad.to_string()], false).is_err(),
-                "list must reject {bad:?}"
-            );
+            let (good, bad_list) = (["alice@example.com".to_string()], [bad.to_string()]);
+            for (field, from, to, cc) in [
+                ("from", bad, &good, &good),
+                ("to", good[0].as_str(), &bad_list, &good),
+                ("cc", good[0].as_str(), &good, &bad_list),
+            ] {
+                let draft = build_rfc5322_draft(from, to, cc, "x", "y", None);
+                assert!(draft.is_err(), "{field} must reject {bad:?}");
+            }
         }
     }
 }

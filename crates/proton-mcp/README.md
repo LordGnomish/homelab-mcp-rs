@@ -15,11 +15,13 @@ Production-grade Streamable HTTP MCP server for **Proton Mail Bridge** over pinn
 
 ## Tools (8 total)
 
+Folder names are written as you see them in Proton Mail, for example `Folders/Übersicht`, in calls and in answers. The server translates them for Bridge.
+
 ### Read-Only (`readOnlyHint: true, destructiveHint: false`)
 1. `proton_list_mailboxes` — List folders and labels with message & unseen counts.
 2. `proton_list_messages` — List recent messages in a mailbox (bounded `limit` 1..50, optional `offset` and `unseen_only`). Newest means by arrival date, not by UID: the first sync of Bridge runs from the newest message to the oldest, so old mail has the high numbers. The dates are read in blocks of 5,000, so no line grows with the mailbox. Returns `uid_validity`.
 3. `proton_search_messages` — Search by `from`, `subject`, `text`, `since` / `before` (`YYYY-MM-DD`), `unseen_only` (strictly sanitized IMAP search). SEARCH result lines are accepted up to a bounded 2 MiB cap. The answer holds the newest `limit` matches by arrival date. Returns `uid_validity`.
-4. `proton_get_message` — Fetch headers, bounded plain-text body (or stripped HTML fallback), and attachment metadata. Reads `BODYSTRUCTURE` and only the text part (`BODY.PEEK`), so attachments stay on the server and unread state is preserved. Returns `uid_validity`. Folder names with letters outside ASCII use IMAP modified UTF-7 on the wire and Unicode in tool answers.
+4. `proton_get_message` — Fetch headers, bounded plain-text body (or stripped HTML fallback), and attachment metadata. Loads only the header and at most the first MiB of the text, attachments stay on the server. The message stays unread. The size of an attachment is calculated and can be a few bytes off. For an attached mail it can be `null`. Returns `uid_validity`.
 
 ### Audited Safe Writes (`readOnlyHint: false`)
 5. `proton_create_draft` — Create validated RFC 5322 draft and `APPEND` to `Drafts`.
