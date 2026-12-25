@@ -220,6 +220,17 @@ fn two_servers_with_one_folder_take_each_step_once() {
     }
 }
 
+#[test]
+fn a_send_without_a_result_is_not_certain_after_a_while() {
+    // The server that sends has ended in the middle, and nobody starts it again.
+    let (mut queue, id, dir) = waiting("ended");
+    yes(&mut open(&dir, START), &id, START).unwrap();
+    let limit = START + HALF_AN_HOUR + 10 * 60;
+    assert_eq!(queue.get(&id, limit - 1).unwrap().state, State::Sending);
+    let entry = queue.get(&id, limit).unwrap();
+    assert!(entry.state == State::NotCertain && entry.mail.is_some());
+}
+
 /// What five servers get if they all do this at the same moment.
 fn at_once<T: Send>(servers: &mut [Queue], act: impl Fn(&mut Queue) -> T + Sync) -> Vec<T> {
     let act = &act;

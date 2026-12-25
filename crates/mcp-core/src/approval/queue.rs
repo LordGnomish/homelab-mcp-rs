@@ -17,6 +17,7 @@ use crate::error::McpError;
 pub const MINUTES: u64 = 30;
 const MAX_WAITING: usize = 10;
 const DAY: u64 = 24 * 60 * 60;
+const ENDED: &str = "the server ended during the send";
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum State {
@@ -124,7 +125,7 @@ impl Queue {
             let sending = entries.iter_mut().filter(|e| e.state == State::Sending);
             let ended = sending.map(|entry| {
                 entry.state = State::NotCertain;
-                entry.problem = "the server ended during the send".to_string();
+                entry.problem = ENDED.to_string();
                 entry.clone()
             });
             Ok(ended.collect::<Vec<_>>())
@@ -368,6 +369,12 @@ fn tidy(entries: &mut Vec<Entry>, now: u64) -> bool {
         // From the future: the clock was set back, so nobody knows how old the mail is.
         if entry.open() && (now >= entry.expires() || entry.created > now + 60) {
             entry.state = State::Expired;
+        }
+        // No send takes ten minutes. Its server has ended, and nobody else knows the result.
+        if entry.state == State::Sending && now >= entry.expires() + 10 * 60 {
+            entry.state = State::NotCertain;
+            entry.problem = ENDED.to_string();
+            changed = true;
         }
         let needed = match entry.state {
             State::Waiting | State::Confirm | State::Sending => true,
