@@ -53,10 +53,18 @@ jobs:
       - name: Run unit tests
         run: cargo test --workspace --verbose
 
+  compose-check:
+    name: Example Compose
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Parse the example with the real Compose CLI
+        run: docker compose -f docker-compose.example.yml config --quiet
+
   docker:
     name: Docker Build, SBOM & Trivy
     runs-on: ubuntu-latest
-    needs: [hygiene, rust-check]
+    needs: [hygiene, rust-check, compose-check]
     strategy:
       fail-fast: false
       matrix:

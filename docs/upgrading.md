@@ -55,7 +55,9 @@ docker compose ps             # wait half a minute: every server has to be Up, n
 
 Without Docker, keep the old program file, put the new one in its place and restart it.
 
-`adguard-mcp` is gone: stop this container and take it out of your compose file.
+Before removing a server, identify its downstream clients and configuration references. Removing an MCP adapter does not remove the underlying service.
+
+`adguard-mcp` is gone: stop this container and take it out of your compose file, not the underlying DNS service.
 
 If a server does not stay up, its log names the wrong setting, for example `docker compose logs hetzner-mcp`. When all are up, connect your assistant (the MCP client) again, so that it reads the new list of tools.
 
