@@ -2,7 +2,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use mcp_core::args::{opt_i64, opt_str, req_str};
+use mcp_core::args::{opt_bool_or, opt_i64, opt_str, req_str};
 use mcp_core::audit::old_value;
 use mcp_core::error::McpError;
 use mcp_core::project::{project, project_named_list};
@@ -59,6 +59,72 @@ fn req_bool(args: &Value, key: &str) -> Result<bool, McpError> {
     args.get(key)
         .and_then(|v| v.as_bool())
         .ok_or_else(|| McpError::Validation(format!("Missing required boolean '{key}'")))
+}
+
+/// Names from AdGuard Home 0.107.77 and later. The older filter stays `response_status`.
+const QUERY_REASONS: &[&str] = &[
+    "NotFilteredNotFound",
+    "NotFilteredWhiteList",
+    "NotFilteredError",
+    "FilteredBlackList",
+    "FilteredSafeBrowsing",
+    "FilteredParental",
+    "FilteredInvalid",
+    "FilteredSafeSearch",
+    "FilteredBlockedService",
+    "Rewrite",
+    "RewriteEtcHosts",
+    "RewriteRule",
+];
+
+const RESPONSE_STATUSES: &[&str] = &[
+    "all",
+    "filtered",
+    "blocked",
+    "blocked_safebrowsing",
+    "blocked_parental",
+    "whitelisted",
+    "rewritten",
+    "safe_search",
+    "processed",
+];
+
+fn query_reasons(args: &Value) -> Result<Option<Vec<String>>, McpError> {
+    match args.get("reason") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(one)) => Ok(Some(vec![one.clone()])),
+        Some(Value::Array(items)) => {
+            if items.is_empty() {
+                return Err(McpError::Validation(
+                    "reason must name at least one filtering reason".to_string(),
+                ));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(name) = item.as_str() else {
+                    return Err(McpError::Validation(
+                        "'reason' items must be strings".to_string(),
+                    ));
+                };
+                out.push(name.to_string());
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(McpError::Validation(
+            "'reason' must be a string or a list of strings".to_string(),
+        )),
+    }
+}
+
+fn current_interval(status: &Value) -> Result<i64, McpError> {
+    status
+        .get("interval")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| {
+            McpError::Internal(
+                "the current filter interval is not readable, nothing was sent".into(),
+            )
+        })
 }
 
 // 1. get_status
@@ -167,13 +233,18 @@ impl ToolHandler for GetQueryLogTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "get_query_log".to_string(),
-            description: "Query recent AdGuard Home DNS query log entries with optional search/status filter."
+            description: "Query recent AdGuard Home DNS query log entries. Filter with search, with response_status (AdGuard Home before 0.107.77), or with reason (0.107.77 and later). Use one of those two filters, not both."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "search": { "type": "string" },
                     "response_status": { "type": "string", "enum": ["all", "filtered", "blocked", "blocked_safebrowsing", "blocked_parental", "whitelisted", "rewritten", "safe_search", "processed"] },
+                    "reason": {
+                        "description": "One filtering reason, or a list of them. Names from AdGuard Home 0.107.77: NotFilteredNotFound, NotFilteredWhiteList, NotFilteredError, FilteredBlackList, FilteredSafeBrowsing, FilteredParental, FilteredInvalid, FilteredSafeSearch, FilteredBlockedService, Rewrite, RewriteEtcHosts, RewriteRule.",
+                        "type": ["string", "array"],
+                        "items": { "type": "string", "enum": ["NotFilteredNotFound", "NotFilteredWhiteList", "NotFilteredError", "FilteredBlackList", "FilteredSafeBrowsing", "FilteredParental", "FilteredInvalid", "FilteredSafeSearch", "FilteredBlockedService", "Rewrite", "RewriteEtcHosts", "RewriteRule"] }
+                    },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 },
                     "offset": { "type": "integer", "minimum": 0, "maximum": 100000, "default": 0 }
                 }
@@ -190,24 +261,28 @@ impl ToolHandler for GetQueryLogTool {
                 query.push(("search".to_string(), clean));
             }
         }
-        if let Some(rs) = opt_str(&args, "response_status")? {
-            const ALLOWED: &[&str] = &[
-                "all",
-                "filtered",
-                "blocked",
-                "blocked_safebrowsing",
-                "blocked_parental",
-                "whitelisted",
-                "rewritten",
-                "safe_search",
-                "processed",
-            ];
-            if !ALLOWED.contains(&rs) {
+        let response_status = opt_str(&args, "response_status")?;
+        let reasons = query_reasons(&args)?;
+        if response_status.is_some() && reasons.is_some() {
+            return Err(McpError::Validation(
+                "use reason or response_status, not both".to_string(),
+            ));
+        }
+        if let Some(rs) = response_status {
+            if !RESPONSE_STATUSES.contains(&rs) {
                 return Err(McpError::Validation(
                     "Invalid response_status value".to_string(),
                 ));
             }
             query.push(("response_status".to_string(), rs.to_string()));
+        }
+        if let Some(reasons) = reasons {
+            for reason in reasons {
+                if !QUERY_REASONS.contains(&reason.as_str()) {
+                    return Err(McpError::Validation("Invalid reason value".to_string()));
+                }
+                query.push(("reason".to_string(), reason));
+            }
         }
         let limit = opt_i64(&args, "limit")?.unwrap_or(50);
         if !(1..=500).contains(&limit) {
@@ -457,13 +532,14 @@ impl ToolHandler for ToggleProtectionTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "toggle_protection".to_string(),
-            description: "Enable or disable AdGuard Home global DNS protection (optional pause duration in ms)."
+            description: "Enable or disable AdGuard Home global DNS protection (optional pause duration in ms). Switching protection off needs confirm_protection_off=true. The confirm stops slips; it is not an approval by the owner."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "enabled": { "type": "boolean" },
-                    "duration_ms": { "type": "integer", "minimum": 0, "maximum": 86400000 }
+                    "duration_ms": { "type": "integer", "minimum": 0, "maximum": 86400000 },
+                    "confirm_protection_off": { "type": "boolean", "default": false, "description": "Must be true to switch protection off. Not an approval by the owner." }
                 },
                 "required": ["enabled"]
             }),
@@ -473,6 +549,11 @@ impl ToolHandler for ToggleProtectionTool {
 
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let enabled = req_bool(&args, "enabled")?;
+        if !enabled && !opt_bool_or(&args, "confirm_protection_off", false)? {
+            return Err(McpError::Validation(
+                "switching protection off needs confirm_protection_off=true; the confirm is not an approval by the owner".to_string(),
+            ));
+        }
         let duration_ms = opt_i64(&args, "duration_ms")?.unwrap_or(0);
         if !(0..=86_400_000).contains(&duration_ms) {
             return Err(McpError::Validation(
@@ -522,13 +603,13 @@ impl ToolHandler for ToggleFilteringTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "toggle_filtering".to_string(),
-            description: "Enable or disable AdGuard Home DNS filtering and set filter update interval (hours)."
+            description: "Enable or disable AdGuard Home DNS filtering. interval_hours sets the filter update interval. If it is left out, the current interval stays."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "enabled": { "type": "boolean" },
-                    "interval_hours": { "type": "integer", "minimum": 1, "maximum": 168, "default": 24 }
+                    "interval_hours": { "type": "integer", "minimum": 1, "maximum": 168, "description": "Hours between filter updates. If it is left out, the current interval stays." }
                 },
                 "required": ["enabled"]
             }),
@@ -538,22 +619,42 @@ impl ToolHandler for ToggleFilteringTool {
 
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let enabled = req_bool(&args, "enabled")?;
-        let interval = opt_i64(&args, "interval_hours")?.unwrap_or(24);
-        if !(1..=168).contains(&interval) {
-            return Err(McpError::Validation(
-                "interval_hours must be 1..=168".to_string(),
-            ));
+        let given = opt_i64(&args, "interval_hours")?;
+        if let Some(interval) = given {
+            if !(1..=168).contains(&interval) {
+                return Err(McpError::Validation(
+                    "interval_hours must be 1..=168".to_string(),
+                ));
+            }
         }
+        // Without a new interval the current one has to be read, or the write would invent one.
+        let status = if given.is_none() {
+            Some(
+                self.0
+                    .request(Method::GET, "/control/filtering/status", &[], None)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let interval = match given {
+            Some(interval) => interval,
+            None => current_interval(status.as_ref().expect("status read"))?,
+        };
         let payload = json!({ "enabled": enabled, "interval": interval });
-        let old = old_value(async {
-            let now = self
-                .0
-                .request(Method::GET, "/control/filtering/status", &[], None)
-                .await
-                .ok()?;
-            Some(json!({ "enabled": now.get("enabled")?, "interval": now.get("interval") }))
-        })
-        .await;
+        let old = if let Some(now) = status {
+            json!({ "enabled": now.get("enabled"), "interval": now.get("interval") })
+        } else {
+            old_value(async {
+                let now = self
+                    .0
+                    .request(Method::GET, "/control/filtering/status", &[], None)
+                    .await
+                    .ok()?;
+                Some(json!({ "enabled": now.get("enabled")?, "interval": now.get("interval") }))
+            })
+            .await
+        };
         let change = json!({ "old": old, "new": payload });
         let ticket = self
             .0
