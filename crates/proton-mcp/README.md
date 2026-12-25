@@ -74,8 +74,8 @@ The page is only as safe as the login in front of it. An AI client that is signe
 
 5. Restart the server and let the assistant prepare three different mails to yourself, before it writes to anybody else.
    - Say no to the first one. Nothing comes.
-   - Say yes to the second one. It comes once and looks as it did on the page.
-   - Open the link of the third one in a browser that is not signed in. Cloudflare asks for your login first.
+   - Say yes to the second one. It comes once and looks as it did on the page. Go back in the browser and press again: no other mail comes.
+   - Open the link of the third one in a browser that is not signed in. Cloudflare asks for your login first, and with another e-mail address than yours the page stays closed.
    - The audit log has the lines of all three, without your address.
 
 The server checks signature, audience, issuer, time and address of every login itself. It refuses service tokens, every request with an `Authorization` header, and `/mcp` with a login of this application. If it refuses you, its log says why.
