@@ -976,7 +976,6 @@ pub async fn assert_every_part_is_checked(
 
 /// These write a list back that they have read, so without the list they send nothing.
 const LIST_WRITE_BACK: &[&str] = &[
-    "add_custom_rule",
     "assign_document_tags",
     "update_switch_port",
     "set_client_fixed_ip",

@@ -10,21 +10,6 @@ use serde_json::Value;
 /// Server, request, headers, body, and a part of the error. A body that is a text is a form. A row with
 /// `null` at the end is right.
 const REQUESTS: &str = r##"[
-["adguard-mcp", "GET /status", {}, null, "is not in the extract"],
-["adguard-mcp", "GET /control/querylog?limit=many", {}, null, "query.limit is not of type integer"],
-["adguard-mcp", "GET /control/querylog?limit=-1", {}, null, "query.limit is outside minimum"],
-["adguard-mcp", "GET /control/querylog?response_status=Blocked", {}, null, "query.response_status: \"Blocked\" is not published"],
-["adguard-mcp", "GET /control/querylog?reason=Rewrite,Blocked", {}, null, "query.reason[1]: \"Blocked\" is not published"],
-["adguard-mcp", "GET /control/querylog?status=blocked", {}, null, "query.status is not published"],
-["adguard-mcp", "POST /control/protection", {}, null, "body is not of type object"],
-["adguard-mcp", "POST /control/protection", {}, {"duration": 5}, "body.enabled is missing"],
-["adguard-mcp", "POST /control/protection", {}, {"enabled": "true"}, "body.enabled is not of type boolean"],
-["adguard-mcp", "POST /control/protection", {}, {"enabled": 1}, "body.enabled is not of type boolean"],
-["adguard-mcp", "POST /control/filtering/set_rules", {}, {"rules": "a,b"}, "body.rules is not of type array"],
-["adguard-mcp", "POST /control/rewrite/add", {}, "domain=a&answer=b", "takes JSON"],
-["adguard-mcp", "PUT /control/protection", {}, {"enabled": true}, "is not in the extract"],
-["adguard-mcp", "POST /control/protection", {"Content-Type": "text/plain"}, {"enabled": true}, "body is not of type object"],
-
 ["evcc-mcp", "POST /api/loadpoints/2/mode/solar", {}, null, "path.mode: \"solar\" is not published"],
 ["evcc-mcp", "POST /api/loadpoints/0/mode/pv", {}, null, "path.id is outside minimum"],
 ["evcc-mcp", "POST /api/loadpoints/2/phases/2", {}, null, "path.phases: \"2\" is not published"],

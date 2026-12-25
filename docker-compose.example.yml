@@ -197,33 +197,6 @@ services:
     mem_limit: 64m
     cpus: 0.5
 
-  adguard-mcp:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile
-      args:
-        BIN_NAME: adguard-mcp
-    container_name: adguard-mcp
-    restart: unless-stopped
-    read_only: true
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    ports:
-      - "127.0.0.1:8771:8771"
-    environment:
-      MCP_BIND_HOST: "0.0.0.0"
-      MCP_PORT: "8771"
-      MCP_BEARER_TOKEN: "${ADGUARD_MCP_BEARER_TOKEN}"
-      MCP_READ_ONLY: "${MCP_READ_ONLY:-true}"
-      MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,adguard-mcp.example.com"
-      ADGUARD_BASE_URL: "http://192.0.2.53:3000"
-      ADGUARD_USERNAME: "${ADGUARD_USERNAME}"
-      ADGUARD_PASSWORD: "${ADGUARD_PASSWORD}"
-    mem_limit: 64m
-    cpus: 0.5
-
   immich-mcp:
     build:
       context: .

@@ -55,6 +55,8 @@ docker compose ps             # wait half a minute: every server has to be Up, n
 
 Without Docker, keep the old program file, put the new one in its place and restart it.
 
+`adguard-mcp` is gone: stop this container and take it out of your compose file.
+
 If a server does not stay up, its log names the wrong setting, for example `docker compose logs hetzner-mcp`. When all are up, connect your assistant (the MCP client) again, so that it reads the new list of tools.
 
 ## 4. Go back
@@ -65,7 +67,7 @@ There is nothing to convert, and the new settings can stay. But the old version 
 
 ## 5. Calls that are different
 
-Your assistant learns them from the new list of tools. In prompts, workflows and scripts you have to change them yourself. The calls of adguard, evcc, metrics, paperless, proxmox and teslamate stay the same.
+Your assistant learns them from the new list of tools. In prompts, workflows and scripts you have to change them yourself. The calls of evcc, metrics, paperless, proxmox and teslamate stay the same.
 
 - **All servers:** an argument that a tool does not know is refused, and so is a number above its limit.
 - **hetzner:** `change_server_protection` is now `enable_server_protection` and `disable_server_protection`. Both take `server_id`, the second one also the exact name of the server in `confirm_server_name`. `get_server_metrics` needs `start` and `end`. `list_actions` shows only the actions of servers.
@@ -82,7 +84,6 @@ Your assistant learns them from the new list of tools. In prompts, workflows and
 ## 6. What your own programs notice
 
 - **Answers:** the data is still in `result.content[0].text`. More texts can follow, they name what is not shown, because each read tool now has a fixed list of fields. These answers look different:
-  - adguard `get_stats`: `{"name": "example.com", "value": 12}` instead of `{"example.com": 12}` in the `top_` lists.
   - immich: an album has no `owner` and `ownerId`, the owner is the first entry of `albumUsers`. `duration` is a number in milliseconds instead of a text.
   - home-assistant `list_services`: `services` and `fields` are lists, with the name in `service` and `field`.
   - nextcloud `list_shares`: without the link. `create_share` returns it in `url`, and next to it only `id`, `path`, `item_type`, `permissions`, `expiration`, `protected` and `note`.

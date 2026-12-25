@@ -9,7 +9,6 @@ members = [
     "crates/nextcloud-mcp",
     "crates/teslamate-mcp",
     "crates/paperless-mcp",
-    "crates/adguard-mcp",
     "crates/immich-mcp",
     "crates/metrics-mcp",
     "crates/proton-mcp",
