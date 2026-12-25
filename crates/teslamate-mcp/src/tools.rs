@@ -594,11 +594,13 @@ impl ToolHandler for GetVampireDrainTool {
         ToolDefinition {
             name: "get_vampire_drain".to_string(),
             description: concat!(
-                "Analyze parked/standby drain over the past N days (1..=365), clipped to the requested window. ",
+                "Analyze drain over the past N days (1..=365), clipped to the requested window. ",
+                "Connectivity states are split around actual drive, charging, and update intervals; ",
+                "activity starts one second after its start_date and open activity continues to evaluation time. ",
                 "battery_loss_pct is signed net percentage points: positive is loss and negative is gain. ",
-                "Each half-open parked interval needs distinct samples inside that interval, at most 15 minutes ",
-                "from both boundaries, ordered by timestamp and position id. Overlapping activity, future interval ",
-                "ends, stale or missing samples, and invalid battery levels or intervals are errors."
+                "Each remaining half-open segment needs distinct samples inside it, at most 15 minutes from ",
+                "both boundaries, ordered by timestamp and position id. Invalid intervals, overlapping states, ",
+                "future interval ends, and stale or missing samples are errors."
             )
             .to_string(),
             input_schema: json!({
@@ -628,6 +630,42 @@ impl ToolHandler for GetVampireDrainTool {
                     evaluated_at - make_interval(days => $2) AS window_start
                 FROM clock
             ),
+            activities AS (
+                SELECT d.car_id, d.start_date, d.end_date FROM drives d
+                UNION ALL
+                SELECT c.car_id, c.start_date, c.end_date FROM charging_processes c
+                UNION ALL
+                SELECT u.car_id, u.start_date, u.end_date FROM updates u
+            ),
+            activity_intervals AS (
+                SELECT
+                    a.car_id,
+                    a.start_date + INTERVAL '1 second' AS start_date,
+                    LEAST(COALESCE(a.end_date, w.evaluated_at), w.evaluated_at) AS end_date
+                FROM activities a
+                CROSS JOIN bounds w
+                WHERE a.car_id = $1
+                  AND (a.end_date IS NULL OR a.end_date > a.start_date)
+                  AND a.start_date < w.evaluated_at
+                  AND COALESCE(a.end_date, w.evaluated_at) > w.window_start
+            ),
+            activity_issues AS (
+                SELECT
+                    a.car_id,
+                    BOOL_OR(
+                        a.end_date IS NOT NULL
+                        AND (a.end_date < a.start_date OR a.end_date > w.evaluated_at)
+                    ) AS has_invalid_activity
+                FROM activities a
+                CROSS JOIN bounds w
+                WHERE a.car_id = $1
+                  AND a.start_date < w.evaluated_at
+                  AND (
+                      a.start_date >= w.window_start
+                      OR COALESCE(a.end_date, w.evaluated_at) > w.window_start
+                  )
+                GROUP BY a.car_id
+            ),
             parked AS (
                 SELECT
                     s.id,
@@ -650,37 +688,106 @@ impl ToolHandler for GetVampireDrainTool {
                   AND s.state IN ('asleep', 'online')
                   AND s.start_date < w.evaluated_at
                   AND COALESCE(s.end_date, w.evaluated_at) > w.window_start
+            ),
+            parked_boundaries AS (
+                SELECT
+                    p.id,
+                    p.car_id,
+                    p.state,
+                    p.has_future_end,
+                    p.has_overlap,
+                    b.boundary
+                FROM parked p
+                CROSS JOIN LATERAL (
+                    SELECT p.effective_start AS boundary
+                    UNION
+                    SELECT p.effective_end
+                    UNION
+                    SELECT a.start_date
+                    FROM activity_intervals a
+                    WHERE a.car_id = p.car_id
+                      AND a.start_date > p.effective_start
+                      AND a.start_date < p.effective_end
+                    UNION
+                    SELECT a.end_date
+                    FROM activity_intervals a
+                    WHERE a.car_id = p.car_id
+                      AND a.end_date > p.effective_start
+                      AND a.end_date < p.effective_end
+                ) b
+            ),
+            segments AS (
+                SELECT
+                    pb.id,
+                    pb.car_id,
+                    pb.state,
+                    pb.has_future_end,
+                    pb.has_overlap,
+                    pb.boundary AS segment_start,
+                    LEAD(pb.boundary) OVER (PARTITION BY pb.id ORDER BY pb.boundary) AS segment_end
+                FROM parked_boundaries pb
+            ),
+            segment_rows AS (
+                SELECT
+                    'segment' AS row_kind,
+                    s.state,
+                    (EXTRACT(EPOCH FROM (s.segment_end - s.segment_start)) / 3600.0)::double precision AS hours,
+                    start_sample.battery_level AS start_battery_level,
+                    end_sample.battery_level AS end_battery_level,
+                    s.has_future_end,
+                    s.has_overlap,
+                    COALESCE(start_sample.date > s.segment_start + INTERVAL '15 minutes', TRUE) AS start_sample_stale,
+                    COALESCE(end_sample.date < s.segment_end - INTERVAL '15 minutes', TRUE) AS end_sample_stale,
+                    COALESCE(end_sample.date <= start_sample.date, TRUE) AS insufficient_samples,
+                    s.segment_start,
+                    s.id
+                FROM segments s
+                LEFT JOIN LATERAL (
+                    SELECT pos.date, pos.battery_level
+                    FROM positions pos
+                    WHERE pos.car_id = s.car_id
+                      AND pos.date >= s.segment_start
+                      AND pos.date < s.segment_end
+                    ORDER BY pos.date ASC, pos.id ASC
+                    LIMIT 1
+                ) start_sample ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT pos.date, pos.battery_level
+                    FROM positions pos
+                    WHERE pos.car_id = s.car_id
+                      AND pos.date >= s.segment_start
+                      AND pos.date < s.segment_end
+                    ORDER BY pos.date DESC, pos.id DESC
+                    LIMIT 1
+                ) end_sample ON TRUE
+                WHERE s.segment_end IS NOT NULL
+                  AND s.segment_end > s.segment_start
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM activity_intervals a
+                      WHERE a.car_id = s.car_id
+                        AND a.start_date < s.segment_end
+                        AND a.end_date > s.segment_start
+                  )
             )
+            SELECT * FROM segment_rows
+            UNION ALL
             SELECT
-                p.state,
-                (EXTRACT(EPOCH FROM (p.effective_end - p.effective_start)) / 3600.0)::double precision AS hours,
-                start_sample.battery_level AS start_battery_level,
-                end_sample.battery_level AS end_battery_level,
-                p.has_future_end,
-                p.has_overlap,
-                COALESCE(start_sample.date > p.effective_start + INTERVAL '15 minutes', TRUE) AS start_sample_stale,
-                COALESCE(end_sample.date < p.effective_end - INTERVAL '15 minutes', TRUE) AS end_sample_stale,
-                COALESCE(end_sample.date <= start_sample.date, TRUE) AS insufficient_samples
-            FROM parked p
-            LEFT JOIN LATERAL (
-                SELECT pos.date, pos.battery_level
-                FROM positions pos
-                WHERE pos.car_id = p.car_id
-                  AND pos.date >= p.effective_start
-                  AND pos.date < p.effective_end
-                ORDER BY pos.date ASC, pos.id ASC
-                LIMIT 1
-            ) start_sample ON TRUE
-            LEFT JOIN LATERAL (
-                SELECT pos.date, pos.battery_level
-                FROM positions pos
-                WHERE pos.car_id = p.car_id
-                  AND pos.date >= p.effective_start
-                  AND pos.date < p.effective_end
-                ORDER BY pos.date DESC, pos.id DESC
-                LIMIT 1
-            ) end_sample ON TRUE
-            ORDER BY p.effective_start ASC, p.id ASC
+                'issue' AS row_kind,
+                NULL::text AS state,
+                NULL::double precision AS hours,
+                NULL::smallint AS start_battery_level,
+                NULL::smallint AS end_battery_level,
+                FALSE AS has_future_end,
+                FALSE AS has_overlap,
+                FALSE AS start_sample_stale,
+                FALSE AS end_sample_stale,
+                FALSE AS insufficient_samples,
+                NULL::timestamp AS segment_start,
+                NULL::bigint AS id
+            FROM activity_issues i
+            WHERE i.has_invalid_activity
+            ORDER BY row_kind ASC, segment_start ASC, id ASC
             "#,
         )
         .bind(car_id)
@@ -692,6 +799,15 @@ impl ToolHandler for GetVampireDrainTool {
 
         let mut totals: BTreeMap<String, DrainTotal> = BTreeMap::new();
         for row in rows {
+            let row_kind = row
+                .try_get::<String, _>("row_kind")
+                .map_err(|_| invalid_data("drain classification row"))?;
+            if row_kind == "issue" {
+                return Err(invalid_data("drive, charging, or update interval"));
+            }
+            if row_kind != "segment" {
+                return Err(invalid_data("drain classification row"));
+            }
             if required_flag(&row, "has_future_end")? {
                 return Err(invalid_data("future parked interval end"));
             }
@@ -749,6 +865,7 @@ impl ToolHandler for GetVampireDrainTool {
             "car_id": car_id,
             "days": days,
             "battery_loss_semantics": "signed_net_percentage_points",
+            "classification_contract": "states_minus_drive_charge_update_intervals_open_to_evaluation",
             "parked_states": breakdown,
         }))
     }

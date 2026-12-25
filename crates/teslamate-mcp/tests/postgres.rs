@@ -21,10 +21,10 @@ const EVALUATION_TIME: &str = "2026-01-31T12:00:00Z";
 const TEST_PASSWORD: &str = "example";
 const TEST_SCRAM_VERIFIER: &str = "SCRAM-SHA-256$4096:AAECAwQFBgcICQoLDA0ODw==$t6LKdmIhtQWQjuhAUw4Q70LeXj5ZSqNYeFadpq9Way0=:cz37fA6bmduFUaXx4IiJfE1p+mNBrzLBpzbA6yb9tc0=";
 
-/// The columns that the tools read, with the types that the migrations of TeslaMate 4.6.0 leave behind. Times
-/// are UTC without a zone and the integration clock is fixed at EVALUATION_TIME.
+/// The columns and interval contracts come from the supported TeslaMate v4.6.0 schema and states dashboard,
+/// validated on 2026-12-25. Times are UTC without a zone and the clock is fixed at EVALUATION_TIME.
 const TABLES: &str = "
-CREATE TYPE states_status AS ENUM ('online', 'offline', 'asleep', 'driving');
+CREATE TYPE states_status AS ENUM ('online', 'offline', 'asleep');
 CREATE TABLE cars (id smallint, name text, model varchar(255), trim_badging text, efficiency float);
 CREATE TABLE positions (id bigserial PRIMARY KEY, car_id smallint, date timestamp, latitude numeric(8,6), longitude numeric(9,6),
     odometer float, battery_level smallint, usable_battery_level smallint, rated_battery_range_km numeric(6,2),
@@ -44,15 +44,18 @@ CREATE TABLE updates (id integer, car_id smallint, version varchar(255), start_d
 CREATE TABLE restricted_data (id integer, value text);
 
 INSERT INTO cars VALUES (1, 'Example', '3', '74D', 0.125), (2, NULL, NULL, NULL, 0.25);
+INSERT INTO geofences VALUES (21, 'Home', 1.5, 2.5, 50, 0.3);
+INSERT INTO restricted_data VALUES (1, 'synthetic');
+";
+
+const ACTIVITY_ROWS: &str = "
 INSERT INTO drives VALUES
     (11, 1, '2026-01-30 08:00', '2026-01-30 08:30', 20, 30, 110, 80, -20, 11.5, 20.5, 40, 35, 100, 120, 325, 300),
     (12, 1, '2000-01-02 08:00', '2000-01-02 08:30', 10, 30, 110, 80, -20, 11.5, 20.5, 40, 35, 90, 100, 335, 325);
-INSERT INTO geofences VALUES (21, 'Home', 1.5, 2.5, 50, 0.3);
 INSERT INTO charging_processes VALUES
     (31, 1, 21, '2026-01-29 08:00', '2026-01-29 10:00', 18.5, 20, 40, 80, 120, 6, 240),
-    (32, 1, NULL, '2000-01-03 08:00', NULL, 1, 1, 10, 20, 10, NULL, 60);
+    (32, 1, NULL, '2000-01-03 08:00', '2000-01-03 10:00', 1, 1, 10, 20, 10, NULL, 60);
 INSERT INTO updates VALUES (41, 1, '2026.1.1', '2026-01-30 08:00', '2026-01-30 08:25');
-INSERT INTO restricted_data VALUES (1, 'synthetic');
 ";
 
 const POSITION_ROWS: &str = "
@@ -74,12 +77,21 @@ INSERT INTO positions (car_id, date, latitude, longitude, odometer, battery_leve
 const STATE_ROWS: &str = "
 INSERT INTO states (car_id, state, start_date, end_date) VALUES
     (1, 'asleep', '2025-12-31 23:00', '2026-01-01 13:00'),
-    (1, 'driving', '2026-01-01 13:00', '2026-01-01 14:00'),
     (1, 'online', '2026-01-01 14:00', '2026-01-01 15:00'),
     (1, 'offline', '2026-01-01 15:00', '2026-01-01 16:00'),
     (1, 'asleep', '2026-01-30 10:00', '2026-01-30 11:00'),
     (1, 'asleep', '2026-01-31 11:00', '2026-01-31 12:00'),
     (1, 'asleep', '2000-01-01 00:00', '2000-01-01 02:30');
+";
+
+const ONLINE_ACTIVITY_FIXTURE: &str = "
+INSERT INTO states (car_id, state, start_date, end_date) VALUES
+    (2, 'online', '2026-01-30 10:00', NULL);
+INSERT INTO positions (car_id, date, battery_level) VALUES
+    (2, '2026-01-30 10:00', 40),
+    (2, '2026-01-30 10:29:59', 38),
+    (2, '2026-01-30 11:00', 38),
+    (2, '2026-01-31 11:59:59', 37);
 ";
 
 /// Tool, arguments, and the whole answer.
@@ -105,7 +117,7 @@ const ANSWERS: &str = r#"[
     "max_rated_range_km": 240.0, "avg_projected_100pct_range_km": 300.0}],
 ["get_efficiency_stats", {"car_id": 1}, {"car_id": 1, "days": 30, "drive_count": 1, "total_km": 20.0,
     "rated_range_used_km": 25.0, "efficiency_pct": 80.0, "avg_outside_temp_c": 11.5}],
-["get_vampire_drain", {"car_id": 1}, {"car_id": 1, "days": 30, "battery_loss_semantics": "signed_net_percentage_points", "parked_states": [
+["get_vampire_drain", {"car_id": 1}, {"car_id": 1, "days": 30, "battery_loss_semantics": "signed_net_percentage_points", "classification_contract": "states_minus_drive_charge_update_intervals_open_to_evaluation", "parked_states": [
     {"state": "asleep", "intervals": 3, "total_hours": 3.0, "battery_loss_pct": 4},
     {"state": "online", "intervals": 1, "total_hours": 1.0, "battery_loss_pct": 3}]}],
 ["get_monthly_summary", {"car_id": 1}, {"car_id": 1, "months": 12, "summary": [
@@ -151,6 +163,7 @@ impl Fixture {
             .await
             .unwrap();
         sqlx::raw_sql(TABLES).execute(&admin).await.unwrap();
+        sqlx::raw_sql(ACTIVITY_ROWS).execute(&admin).await.unwrap();
         sqlx::raw_sql(POSITION_ROWS).execute(&admin).await.unwrap();
         sqlx::raw_sql(STATE_ROWS).execute(&admin).await.unwrap();
 
@@ -321,10 +334,13 @@ async fn assert_denied(pool: &PgPool, sql: &str) {
 }
 
 async fn reset_drain_fixture(admin: &PgPool) {
-    sqlx::raw_sql("TRUNCATE positions, states RESTART IDENTITY;")
-        .execute(admin)
-        .await
-        .unwrap();
+    sqlx::raw_sql(
+        "TRUNCATE positions, states, drives, charging_processes, updates RESTART IDENTITY;",
+    )
+    .execute(admin)
+    .await
+    .unwrap();
+    sqlx::raw_sql(ACTIVITY_ROWS).execute(admin).await.unwrap();
     sqlx::raw_sql(POSITION_ROWS).execute(admin).await.unwrap();
     sqlx::raw_sql(STATE_ROWS).execute(admin).await.unwrap();
 }
@@ -342,6 +358,7 @@ fn expected_drain(car_id: i32, parked_states: Value) -> Value {
         "car_id": car_id,
         "days": 30,
         "battery_loss_semantics": "signed_net_percentage_points",
+        "classification_contract": "states_minus_drive_charge_update_intervals_open_to_evaluation",
         "parked_states": parked_states,
     })
 }
@@ -492,8 +509,13 @@ async fn drain_rejects_incomplete_stale_overlapping_and_invalid_data() {
                 1,
             ),
             (
-                "nonparked overlap",
-                "INSERT INTO states (car_id, state, start_date, end_date) VALUES (1, 'driving', '2026-01-01 12:30', '2026-01-01 12:45')",
+                "negative drive interval",
+                "INSERT INTO drives (id, car_id, start_date, end_date) VALUES (99, 1, '2026-01-30 10:30', '2026-01-30 10:00')",
+                1,
+            ),
+            (
+                "future charge interval end",
+                "INSERT INTO charging_processes (id, car_id, start_date, end_date) VALUES (99, 1, '2026-01-30 10:30', '2026-02-01 10:30')",
                 1,
             ),
             (
@@ -560,6 +582,135 @@ async fn drain_window_excludes_boundary_exterior_and_future_data() {
             expected_drain(
                 2,
                 json!([{"state": "online", "intervals": 1, "total_hours": 1.0, "battery_loss_pct": 2}]),
+            )
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn drain_classifies_actual_activity_intervals_including_open() {
+    let Some(url) = test_admin_url() else {
+        return;
+    };
+    with_fixture(url, |fixture| async move {
+        let registry = registry(&fixture.runtime_url);
+        for table in ["drives", "charging_processes", "updates"] {
+            for end in [Some("2026-01-30 11:00"), None] {
+                reset_drain_fixture(&fixture.admin).await;
+                let activity_sql = match table {
+                    "drives" => {
+                        "INSERT INTO drives (id, car_id, start_date, end_date) VALUES (99, 2, '2026-01-30 10:29:59', $1::timestamp)"
+                    }
+                    "charging_processes" => {
+                        "INSERT INTO charging_processes (id, car_id, start_date, end_date) VALUES (99, 2, '2026-01-30 10:29:59', $1::timestamp)"
+                    }
+                    "updates" => {
+                        "INSERT INTO updates (id, car_id, start_date, end_date) VALUES (99, 2, '2026-01-30 10:29:59', $1::timestamp)"
+                    }
+                    _ => unreachable!(),
+                };
+                sqlx::query(activity_sql)
+                    .bind(end)
+                    .execute(&fixture.admin)
+                    .await
+                    .unwrap();
+                sqlx::raw_sql(ONLINE_ACTIVITY_FIXTURE)
+                    .execute(&fixture.admin)
+                    .await
+                    .unwrap();
+
+                let (intervals, hours, loss) = if end.is_some() {
+                    (2, 25.5, 3)
+                } else {
+                    (1, 0.5, 2)
+                };
+                assert_eq!(
+                    drain(&registry, 2).await.unwrap(),
+                    expected_drain(
+                        2,
+                        json!([{
+                            "state": "online",
+                            "intervals": intervals,
+                            "total_hours": hours,
+                            "battery_loss_pct": loss,
+                        }]),
+                    ),
+                    "{table} with end {end:?}"
+                );
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn drain_ignores_zero_length_activity() {
+    let Some(url) = test_admin_url() else {
+        return;
+    };
+    with_fixture(url, |fixture| async move {
+        let registry = registry(&fixture.runtime_url);
+        reset_drain_fixture(&fixture.admin).await;
+        sqlx::query(
+            "INSERT INTO drives (id, car_id, start_date, end_date) VALUES (99, 2, '2026-01-30 10:30', '2026-01-30 10:30')",
+        )
+        .execute(&fixture.admin)
+        .await
+        .unwrap();
+        sqlx::raw_sql(ONLINE_ACTIVITY_FIXTURE)
+            .execute(&fixture.admin)
+            .await
+            .unwrap();
+        assert_eq!(
+            drain(&registry, 2).await.unwrap(),
+            expected_drain(
+                2,
+                json!([{
+                    "state": "online",
+                    "intervals": 1,
+                    "total_hours": 26.0,
+                    "battery_loss_pct": 3,
+                }]),
+            )
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn drain_unions_simultaneous_activity_types() {
+    let Some(url) = test_admin_url() else {
+        return;
+    };
+    with_fixture(url, |fixture| async move {
+        let registry = registry(&fixture.runtime_url);
+        reset_drain_fixture(&fixture.admin).await;
+        sqlx::raw_sql(
+            "INSERT INTO drives (id, car_id, start_date, end_date)
+                VALUES (99, 2, '2026-01-30 10:29:59', '2026-01-30 11:00');
+             INSERT INTO charging_processes (id, car_id, start_date, end_date)
+                VALUES (99, 2, '2026-01-30 10:29:59', '2026-01-30 11:00');
+             INSERT INTO updates (id, car_id, start_date, end_date)
+                VALUES (99, 2, '2026-01-30 10:29:59', '2026-01-30 11:00');",
+        )
+        .execute(&fixture.admin)
+        .await
+        .unwrap();
+        sqlx::raw_sql(ONLINE_ACTIVITY_FIXTURE)
+            .execute(&fixture.admin)
+            .await
+            .unwrap();
+        assert_eq!(
+            drain(&registry, 2).await.unwrap(),
+            expected_drain(
+                2,
+                json!([{
+                    "state": "online",
+                    "intervals": 2,
+                    "total_hours": 25.5,
+                    "battery_loss_pct": 3,
+                }]),
             )
         );
     })
