@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,10 @@ use axum::middleware::{from_fn, Next};
 use axum::response::IntoResponse;
 use axum::routing::any;
 use axum::{Json, Router};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
@@ -726,6 +729,87 @@ pub async fn assert_program_reports_a_bad_audit_file(
     );
     assert!(log.contains("write refused"), "{log}");
     assert!(!log.contains("\"phase\""), "{log}");
+}
+
+/// An empty folder for one test.
+pub fn empty_dir(name: &str) -> PathBuf {
+    let all = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-dirs");
+    let dir = all.join(format!("{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Like a broken disk: nothing in this folder can be read or written, until the same call comes once more.
+pub fn break_or_repair(dir: &Path) {
+    let away = dir.with_extension("away");
+    if away.exists() {
+        std::fs::remove_file(dir).unwrap();
+        std::fs::rename(away, dir).unwrap();
+    } else {
+        std::fs::rename(dir, away).unwrap();
+        std::fs::write(dir, "").unwrap();
+    }
+}
+
+/// Runs openssl and returns its output, for example a new key. No key stands in the repository.
+pub fn openssl(args: &[&str]) -> Vec<u8> {
+    let run = std::process::Command::new("openssl").args(args).output();
+    let run = run.expect("openssl must be available for the tests");
+    let error = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "openssl failed: {error}");
+    run.stdout
+}
+
+/// A new certificate for 127.0.0.1, like the one that Bridge makes for itself.
+pub struct TestCertificate {
+    pub pem: String,
+    pub sha256: [u8; 32],
+    pub server: Arc<rustls::ServerConfig>,
+}
+
+pub fn test_certificate() -> TestCertificate {
+    let both = openssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-keyout",
+        "-",
+        "-days",
+        "1",
+        "-subj",
+        "/CN=127.0.0.1",
+        "-addext",
+        "subjectAltName=IP:127.0.0.1,DNS:localhost",
+        "-addext",
+        "basicConstraints=critical,CA:FALSE",
+        "-addext",
+        "keyUsage=critical,digitalSignature",
+        "-addext",
+        "extendedKeyUsage=serverAuth",
+    ]);
+    let certificate = CertificateDer::from_pem_slice(&both).unwrap();
+    let key = PrivateKeyDer::from_pem_slice(&both).unwrap();
+    let both = String::from_utf8(both).unwrap();
+    let start = both.find("-----BEGIN CERTIFICATE").unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    TestCertificate {
+        pem: both[start..].to_string(),
+        sha256: Sha256::digest(&certificate).into(),
+        server: Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate], key)
+                .unwrap(),
+        ),
+    }
 }
 
 /// Start `program` with exactly `env`, ask for `tools/list`, call `tool`, stop it.

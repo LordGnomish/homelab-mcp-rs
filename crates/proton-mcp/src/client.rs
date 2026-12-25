@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use mcp_core::approval::{Approved, Outbound};
 use mcp_core::audit::{old_value, AuditLogger, AuditTicket};
 use mcp_core::error::McpError;
 use mcp_core::server::HealthProbe;
@@ -12,6 +13,7 @@ use crate::imap::{
     DraftResult, FlagsResult, FullMessage, ImapSession, ListedMessages, MailboxInfo,
     MoveManyResult, SearchCriteria,
 };
+use crate::smtp;
 use crate::validate::build_rfc5322_draft;
 
 #[derive(Debug, Clone, Copy)]
@@ -29,7 +31,7 @@ pub struct DraftRequest<'a> {
 pub struct ProtonClient {
     config: ProtonConfig,
     tls_config: Arc<ClientConfig>,
-    audit: AuditLogger,
+    pub(crate) audit: AuditLogger,
 }
 
 impl ProtonClient {
@@ -272,6 +274,20 @@ async fn not_sent<T>(ticket: AuditTicket, e: McpError) -> Result<T, McpError> {
     let res = Err(e.before_write());
     ticket.done(&res, Value::Null).await;
     res
+}
+
+#[async_trait]
+impl Outbound for ProtonClient {
+    async fn missing(&self) -> Option<String> {
+        if self.config.read_only {
+            return Some("the server is in read-only mode".to_string());
+        }
+        smtp::connect(&self.config).await.err()
+    }
+
+    async fn send(&self, mail: Approved) -> Result<(), McpError> {
+        smtp::send(&self.config, Arc::clone(&self.tls_config), mail).await
+    }
 }
 
 #[async_trait]

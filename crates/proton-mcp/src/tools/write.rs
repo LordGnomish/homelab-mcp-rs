@@ -1,5 +1,8 @@
 use std::sync::Arc;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use mcp_core::approval::{ApprovalHub, Attachment, Mail, Person};
 use mcp_core::args::{opt_bool, opt_str, opt_str_list, req_i64, req_str};
 use mcp_core::error::McpError;
 use mcp_core::protocol::{register_tool, ToolAnnotations, ToolRegistry};
@@ -9,9 +12,9 @@ use serde_json::Value;
 use crate::client::{to_json_value, DraftRequest, ProtonClient};
 use crate::imap::MoveResult;
 use crate::validate::{
-    validate_email_address, validate_email_list, validate_header_value, validate_mailbox,
-    validate_message_id, validate_uid, validate_uid_batch, validate_uid_validity, MAX_MOVE_UIDS,
-    MAX_SUBJECT_LEN,
+    validate_body, validate_email_address, validate_email_list, validate_header_value,
+    validate_mailbox, validate_message_id, validate_name, validate_uid, validate_uid_batch,
+    validate_uid_validity, MAX_MOVE_UIDS, MAX_NAME_LEN, MAX_RECIPIENTS, MAX_SUBJECT_LEN,
 };
 
 pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
@@ -261,6 +264,111 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
             })
         },
     );
+}
+
+/// Where mails wait for the owner, and the sender if a call names none.
+pub(crate) struct Desk {
+    pub hub: Arc<ApprovalHub>,
+    pub default_from: Option<String>,
+}
+
+/// The only tool that has to do with sending. It stores a mail for the owner.
+pub(crate) fn register_request_send(reg: &mut ToolRegistry, desk: &Arc<Desk>) {
+    let people = |what: &str, min: usize| {
+        json!({
+            "type": "array", "minItems": min, "maxItems": MAX_RECIPIENTS, "description": what,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "address": { "type": "string", "description": "Exactly one email address" },
+                    "name": { "type": "string", "description": format!("Optional name, at most {MAX_NAME_LEN} characters, without < > @ =?") }
+                },
+                "required": ["address"]
+            }
+        })
+    };
+    register_tool(
+        reg,
+        desk,
+        "proton_request_send",
+        "Prepare a mail that the owner sends. Stores it and returns the address of a page. Nothing is sent. Give the address to the owner, who looks at the mail there and decides within 30 minutes. A yes in the chat is not enough. The whole call may have 256 KB, so the files together about 180 KB.",
+        json!({
+            "type": "object",
+            "properties": {
+                "to": people("Receivers", 1),
+                "cc": people("Receivers of a copy", 0),
+                "bcc": people("Receivers of a copy that the others do not see", 0),
+                "from": { "type": "string", "description": "Optional From email address (defaults to PROTON_BRIDGE_FROM_ADDRESS / username)" },
+                "from_name": { "type": "string", "description": "Optional name of the sender" },
+                "subject": { "type": "string", "description": "Email subject line (single line, no CR/LF)" },
+                "body": { "type": "string", "description": "Plain-text email body" },
+                "attachments": {
+                    "type": "array", "maxItems": 5, "description": "Optional files",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "filename": { "type": "string", "maxLength": 100, "description": "File name without a path" },
+                            "content_base64": { "type": "string", "description": "Content of the file in base64" }
+                        },
+                        "required": ["filename", "content_base64"]
+                    }
+                }
+            },
+            "required": ["to", "subject", "body"]
+        }),
+        ToolAnnotations::control(),
+        |desk, args| {
+            Box::pin(async move {
+                let person = |field: &str, address: &str, name: Option<&str>| {
+                    let address = validate_email_address(field, address)?;
+                    let name = validate_name(field, name.unwrap_or_default())?;
+                    Ok::<_, McpError>(Person { address, name })
+                };
+                let people = |field: &str| -> Result<Vec<Person>, McpError> {
+                    let list = args[field].as_array().into_iter().flatten();
+                    list.map(|one| person(field, req_str(one, "address")?, opt_str(one, "name")?)).collect()
+                };
+                let from = opt_str(&args, "from")?.or(desk.default_from.as_deref());
+                let files = args["attachments"].as_array().into_iter().flatten();
+                let mail = Mail {
+                    from: person("from", from.unwrap_or_default(), opt_str(&args, "from_name")?)?,
+                    to: people("to")?,
+                    cc: people("cc")?,
+                    bcc: people("bcc")?,
+                    subject: validate_header_value("subject", req_str(&args, "subject")?, MAX_SUBJECT_LEN)?,
+                    body: validate_body(req_str(&args, "body")?)?,
+                    attachments: files.map(attachment).collect::<Result<_, _>>()?,
+                };
+                // Bridge cuts such an address, so the mail would come from another one than the page shows.
+                if mail.from.address.matches('+').count() > 1 {
+                    return Err(McpError::Validation("'from' may have only one +".to_string()));
+                }
+                // Bridge writes this into the header as it is, and then a mail program shows another text there.
+                if mail.subject.contains("=?") {
+                    return Err(McpError::Validation("'subject' must not contain =?".to_string()));
+                }
+                desk.hub.request("proton_request_send", mail).await
+            })
+        },
+    );
+}
+
+fn attachment(file: &Value) -> Result<Attachment, McpError> {
+    let name = req_str(file, "filename")?.trim();
+    let wrong = |c: char| c.is_control() || c == '/' || c == '\\';
+    if name.is_empty() || name.contains(wrong) || name.contains("=?") {
+        let wrong = "a filename must not be empty or have / \\ =? or control characters";
+        return Err(McpError::Validation(wrong.to_string()));
+    }
+    // Many programs write base64 in lines.
+    let content = req_str(file, "content_base64")?.split_whitespace();
+    let content: String = content.collect();
+    if STANDARD.decode(&content).is_err() {
+        let wrong = format!("the content of '{name}' is not base64");
+        return Err(McpError::Validation(wrong));
+    }
+    let name = name.to_string();
+    Ok(Attachment { name, content })
 }
 
 fn req_uid_list(args: &Value, key: &str) -> Result<Vec<i64>, McpError> {
