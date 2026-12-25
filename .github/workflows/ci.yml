@@ -69,7 +69,6 @@ jobs:
           - nextcloud-mcp
           - teslamate-mcp
           - paperless-mcp
-          - adguard-mcp
           - immich-mcp
           - metrics-mcp
           - proton-mcp

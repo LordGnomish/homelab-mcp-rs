@@ -35,10 +35,6 @@ SITE_MANAGER = {
 # first refers to. The addresses of Hetzner and Proxmox have no version. When their file changes, look at
 # what is new before you change the hash.
 SOURCES = {
-    "adguard-mcp/openapi/adguard-1.0.3": {"/control": {
-        f"{GITHUB}/AdguardTeam/AdGuardHome/v1.0.3/openapi/openapi.yaml":
-            "26d66deefe2947875e62a701d61c8272c262f660e243b1a713fa627db0c83af0",
-    }},
     "evcc-mcp/openapi/evcc-0.320.0": {"/api": {
         f"{GITHUB}/evcc-io/evcc/0.320.0/server/openapi.yaml":
             "8fcc7dbf60fdcef2686033ec24592944b78ba7c8f5fd09b357c86ee52ecde4d1",
