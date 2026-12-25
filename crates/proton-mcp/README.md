@@ -72,6 +72,12 @@ The page is only as safe as the login in front of it. An AI client that is signe
 | `PROTON_OWNER_EMAIL` | the e-mail address that you sign in with |
 | `PROTON_APPROVAL_DIR` | a folder on a local disk, only for this server, for the mails that wait. The server must be able to write there. `docker-compose.example.yml` sets it |
 
+5. Restart the server and let the assistant prepare three different mails to yourself, before it writes to anybody else.
+   - Say no to the first one. Nothing comes.
+   - Say yes to the second one. It comes once and looks as it did on the page.
+   - Open the link of the third one in a browser that is not signed in. Cloudflare asks for your login first.
+   - The audit log has the lines of all three, without your address.
+
 The server checks signature, audience, issuer, time and address of every login itself. It refuses service tokens, every request with an `Authorization` header, and `/mcp` with a login of this application. If it refuses you, its log says why.
 
 **What no setting can prevent:** an AI that controls your browser or your computer can press the buttons too. A program that knows the password of Bridge can send without this server.
