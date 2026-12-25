@@ -1,7 +1,7 @@
 //! The mails that wait for the owner. They are in memory and in one file.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind::AlreadyExists, ErrorKind::NotFound, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,9 +17,6 @@ use crate::error::McpError;
 pub const MINUTES: u64 = 30;
 const MAX_WAITING: usize = 10;
 const DAY: u64 = 24 * 60 * 60;
-const FILE: &str = "queue.json";
-/// Who has started last with this folder. Nobody else may write the queue, so that no mail goes out twice.
-const OWNER: &str = "server";
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum State {
@@ -42,7 +39,6 @@ pub struct Person {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Attachment {
     pub name: String,
-    pub size: usize,
     /// In base64, as it goes out.
     pub content: String,
 }
@@ -103,76 +99,78 @@ impl Entry {
 
 pub struct Queue {
     dir: PathBuf,
-    /// The name of this start in `OWNER`.
-    server: String,
     audit: AuditLogger,
     entries: Vec<Entry>,
-    /// The file does not have the last change yet.
-    behind: bool,
+    /// The number of the file with these entries, and the names of the last changes in it.
+    number: u64,
+    changes: Vec<String>,
+    /// Why the file does not have the last change.
+    problem: String,
 }
 
 impl Queue {
     pub fn open(dir: &Path, audit: AuditLogger, now: u64) -> Result<Self, McpError> {
-        let cannot = |e: io::Error| {
-            let file = dir.join(FILE);
-            McpError::Config(format!(
-                "the approval page cannot use {}: {e}",
-                file.display()
-            ))
-        };
-        fs::create_dir_all(dir).map_err(cannot)?;
-        let server = one_time();
-        let named = create(&dir.join(OWNER)).and_then(|mut file| file.write_all(server.as_bytes()));
-        named.map_err(cannot)?;
-        let mut entries: Vec<Entry> = match fs::read(dir.join(FILE)) {
-            Ok(text) => serde_json::from_slice(&text).map_err(|e| cannot(e.into()))?,
-            Err(e) if e.kind() == ErrorKind::NotFound => vec![],
-            Err(e) => return Err(cannot(e)),
-        };
-        for entry in entries.iter_mut().filter(|e| e.state == State::Sending) {
-            entry.state = State::NotCertain;
-            entry.problem = "the server ended during the send".to_string();
-            let why = json!({ "error": entry.problem });
-            audit.log("approval", &entry.id, "send", "unknown", &why);
-        }
-        tidy(&mut entries, now);
-        write(dir, &server, &entries).map_err(cannot)?;
-        let (dir, behind) = (dir.to_path_buf(), false);
-        Ok(Self {
-            dir,
-            server,
+        let mut queue = Self {
+            dir: dir.to_path_buf(),
             audit,
-            entries,
-            behind,
-        })
+            entries: vec![],
+            number: 0,
+            changes: vec![],
+            problem: String::new(),
+        };
+        // If this does not work, the next step says why.
+        let _ = fs::create_dir_all(dir);
+        let ended = queue.change(now, |entries| {
+            let sending = entries.iter_mut().filter(|e| e.state == State::Sending);
+            let ended = sending.map(|entry| {
+                entry.state = State::NotCertain;
+                entry.problem = "the server ended during the send".to_string();
+                entry.clone()
+            });
+            Ok(ended.collect::<Vec<_>>())
+        });
+        let ended = ended.map_err(|_| {
+            let (dir, why) = (dir.display(), &queue.problem);
+            McpError::Config(format!("the approval page cannot use {dir}: {why}"))
+        })?;
+        for Entry { id, problem, .. } in ended {
+            let why = json!({ "error": problem });
+            queue.audit.log("approval", &id, "send", "unknown", &why);
+        }
+        Ok(queue)
     }
 
     /// Returns the id of the new entry. `tool` is the name for the log.
     pub fn add(&mut self, tool: &str, mail: Mail, now: u64) -> Result<String, McpError> {
-        let id = one_time();
+        let entry = Entry {
+            id: one_time(),
+            state: State::Waiting,
+            first: one_time(),
+            second: one_time(),
+            problem: String::new(),
+            created: now,
+            mail: Some(mail),
+        };
         self.change(now, |entries| {
             if entries.iter().filter(|e| e.open()).count() >= MAX_WAITING {
                 let full = format!("{MAX_WAITING} mails wait for the owner already");
                 return Err(McpError::Forbidden(full));
             }
-            entries.push(Entry {
-                id: id.clone(),
-                state: State::Waiting,
-                first: one_time(),
-                second: one_time(),
-                problem: String::new(),
-                created: now,
-                mail: Some(mail),
-            });
+            entries.push(entry.clone());
             Ok(())
         })?;
+        let id = entry.id;
         self.audit.log(tool, &id, "request", "waiting", &json!({}));
         Ok(id)
     }
 
     pub fn get(&mut self, id: &str, now: u64) -> Option<Entry> {
         self.tidy(now);
-        self.entries.iter().find(|e| e.id == id).cloned()
+        let mut entry = self.entries.iter().find(|e| e.id == id).cloned()?;
+        if !self.problem.is_empty() {
+            entry.problem.clone_from(&self.problem);
+        }
+        Some(entry)
     }
 
     /// Send was pressed. The second step opens. An old problem stays on the page, so that nothing on it moves.
@@ -206,31 +204,33 @@ impl Queue {
         })
     }
 
-    /// What became of the send. If it is certain that nothing went out, the owner can decide again. The page says it as
-    /// long as the program runs, also if the disk is full.
+    /// What became of the send. If it is certain that nothing went out, the owner can decide again.
     pub fn finish(&mut self, id: &str, res: Result<(), McpError>, now: u64) {
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
-            entry.state = match &res {
-                Ok(()) => State::Sent,
-                Err(e) if e.is_final() => State::Waiting,
-                Err(_) => State::NotCertain,
-            };
-            entry.problem = match res {
-                Ok(()) => String::new(),
-                Err(McpError::NotSent(why) | McpError::Internal(why)) => why,
-                Err(e) => e.to_string(),
-            };
-            (entry.first, entry.second) = (one_time(), one_time());
-            self.behind = true;
+        let (state, problem) = match res {
+            Ok(()) => (State::Sent, String::new()),
+            Err(McpError::NotSent(why)) => (State::Waiting, why),
+            Err(McpError::Internal(why)) => (State::NotCertain, why),
+            Err(e) if e.is_final() => (State::Waiting, e.to_string()),
+            Err(e) => (State::NotCertain, e.to_string()),
+        };
+        let set = |entries: &mut Vec<Entry>| {
+            for entry in entries.iter_mut().filter(|e| e.id == id) {
+                (entry.state, entry.problem) = (state, problem.clone());
+                (entry.first, entry.second) = (one_time(), one_time());
+            }
+            Ok(())
+        };
+        if self.change(now, set).is_err() {
+            // The page says it as long as the program runs, also if the disk is full.
+            let _ = set(&mut self.entries);
         }
-        self.tidy(now);
     }
 
-    /// Deletes what is not needed any more. It writes only if there is something new.
+    /// Deletes what is not needed any more. It writes only if there is something new, or if the last time did not work.
     pub fn tidy(&mut self, now: u64) {
-        self.behind |= tidy(&mut self.entries, now);
-        if self.behind {
-            self.behind = write(&self.dir, &self.server, &self.entries).is_err();
+        let _ = self.catch_up();
+        if tidy(&mut self.entries, now) || !self.problem.is_empty() {
+            let _ = self.change(now, |_| Ok(()));
         }
     }
 
@@ -239,60 +239,124 @@ impl Queue {
         id: &str,
         now: u64,
         fits: impl Fn(&Entry) -> bool,
-        then: impl FnOnce(&mut Entry) -> Option<T>,
+        then: impl Fn(&mut Entry) -> Option<T>,
     ) -> Result<T, McpError> {
         self.change(now, |entries| {
             let entry = entries
                 .iter_mut()
                 .find(|e| e.id == id && e.open() && fits(e));
             let closed = || McpError::Forbidden("this step is not open any more".to_string());
-            entry.and_then(then).ok_or_else(closed)
+            entry.and_then(&then).ok_or_else(closed)
         })
     }
 
-    /// A change counts only if it is on the disk.
+    /// A change counts only if it is on the disk. If another server with the same folder was faster, it is tried again
+    /// on top of that.
     fn change<T>(
         &mut self,
         now: u64,
-        change: impl FnOnce(&mut Vec<Entry>) -> Result<T, McpError>,
+        change: impl Fn(&mut Vec<Entry>) -> Result<T, McpError>,
     ) -> Result<T, McpError> {
-        let mut next = self.entries.clone();
-        tidy(&mut next, now);
-        let done = change(&mut next)?;
-        tidy(&mut next, now);
-        let stored = write(&self.dir, &self.server, &next);
-        stored.map_err(|e| McpError::Internal(format!("the queue cannot be stored: {e}")))?;
-        (self.entries, self.behind) = (next, false);
-        Ok(done)
+        loop {
+            let ready = self.catch_up();
+            let mut next = self.entries.clone();
+            tidy(&mut next, now);
+            let done = change(&mut next)?;
+            tidy(&mut next, now);
+            match ready.and_then(|()| self.store(&next)) {
+                Ok(true) => {
+                    self.problem.clear();
+                    return Ok(done);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    self.problem = format!("the queue cannot be read or written: {e}");
+                    tracing::error!(error = %e, "the approval queue cannot be read or written");
+                    return Err(McpError::Internal(self.problem.clone()));
+                }
+            }
+        }
     }
+
+    /// Goes on from the newest file, whichever server has made it.
+    fn catch_up(&mut self) -> io::Result<()> {
+        let number = newest(&self.dir)?;
+        if number == self.number || number == 0 {
+            return Ok(());
+        }
+        let file = self.file(number);
+        let text = match fs::read(&file) {
+            // There is a newer one by now.
+            Err(e) if e.kind() == NotFound => return self.catch_up(),
+            text => text?,
+        };
+        let broken = |e| io::Error::other(format!("{}: {e}", file.display()));
+        let state = serde_json::from_slice(&text).map_err(broken)?;
+        (self.number, (self.changes, self.entries)) = (number, state);
+        Ok(())
+    }
+
+    /// Every change makes the file with the next number, and only one server can make it, because a link never replaces
+    /// a file. So two servers with the same folder cannot both take a step, and no mail goes out twice. The old file
+    /// goes when the new one is on the disk, also for a power cut. Returns whether the change counts.
+    pub(super) fn store(&mut self, entries: &[Entry]) -> io::Result<bool> {
+        let (number, change) = (self.number + 1, one_time());
+        let mut changes = self.changes.clone();
+        changes.truncate(99);
+        changes.insert(0, change.clone());
+        let new = self.dir.join(format!("queue-{number}.{change}"));
+        let made = create(&new).and_then(|mut file| {
+            file.write_all(&serde_json::to_vec(&(changes, entries))?)?;
+            file.sync_all()?;
+            fs::hard_link(&new, self.file(number))?;
+            #[cfg(unix)]
+            fs::File::open(&self.dir)
+                .and_then(|dir| dir.sync_all())
+                .inspect_err(|_| drop(fs::remove_file(self.file(number))))?;
+            Ok(())
+        });
+        let _ = fs::remove_file(new);
+        match made {
+            Err(e) if [AlreadyExists, NotFound].contains(&e.kind()) => return Ok(false),
+            made => made?,
+        }
+        // The number was free again if another server is two steps further. Then its file does not have this change.
+        self.catch_up()?;
+        Ok(self.changes.contains(&change))
+    }
+
+    fn file(&self, number: u64) -> PathBuf {
+        self.dir.join(format!("queue-{number}.json"))
+    }
+}
+
+/// The number of the newest file, 0 if there is none yet. What is older goes, also what a crash has left behind.
+fn newest(dir: &Path) -> io::Result<u64> {
+    let mut files = vec![];
+    for file in fs::read_dir(dir)? {
+        let name = file?.file_name().into_string().unwrap_or_default();
+        let number = name
+            .strip_prefix("queue-")
+            .and_then(|n| n.split('.').next());
+        if let Some(Ok(number)) = number.map(str::parse::<u64>) {
+            files.push(((number, name.ends_with(".json")), name));
+        }
+    }
+    let whole = files.iter().filter(|((_, whole), _)| *whole);
+    let newest = whole.map(|((number, _), _)| *number).max().unwrap_or(0);
+    for (_, old) in files.iter().filter(|(file, _)| *file < (newest, true)) {
+        let _ = fs::remove_file(dir.join(old));
+    }
+    Ok(newest)
 }
 
 /// An empty file that only the user of the program can read.
 fn create(path: &Path) -> io::Result<fs::File> {
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(path)
-}
-
-/// Either the old file is there or the new one, also after a power cut.
-fn write(dir: &Path, server: &str, entries: &[Entry]) -> io::Result<()> {
-    let write = || {
-        if fs::read_to_string(dir.join(OWNER))? != server {
-            let other = "another server has started with the same folder";
-            return Err(io::Error::other(other));
-        }
-        let new = dir.join("queue.new");
-        let mut file = create(&new)?;
-        file.write_all(&serde_json::to_vec(entries)?)?;
-        file.sync_all()?;
-        fs::rename(new, dir.join(FILE))?;
-        #[cfg(unix)]
-        fs::File::open(dir)?.sync_all()?;
-        Ok(())
-    };
-    write().inspect_err(|e| tracing::error!(error = %e, "the approval queue cannot be stored"))
 }
 
 /// Closes what is too old, and deletes the mail after the decision. Whether something has changed.

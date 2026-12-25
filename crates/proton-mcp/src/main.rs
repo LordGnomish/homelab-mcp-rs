@@ -1,38 +1,20 @@
-use std::sync::Arc;
-
-use mcp_core::approval::{with_page, ApprovalHub, ApprovalSettings};
-use mcp_core::audit::AuditLogger;
-use mcp_core::error::McpError;
-use mcp_core::protocol::ToolRegistry;
-use mcp_core::server::{run_service_with, Parts, ServerConfig};
+use mcp_core::approval::ApprovalSettings;
+use mcp_core::server::run_service_with;
 
 use proton_mcp::client::ProtonClient;
-use proton_mcp::tools::{self, Desk};
 
 const SERVICE_NAME: &str = "proton-mcp";
 const DEFAULT_PORT: u16 = 8776;
 
 #[tokio::main]
 async fn main() {
-    run_service_with(SERVICE_NAME, env!("CARGO_PKG_VERSION"), DEFAULT_PORT, parts).await;
-}
-
-/// With the settings of the approval page there is one more tool, and the page.
-fn parts(server: &ServerConfig) -> Result<Parts, McpError> {
-    let client = Arc::new(ProtonClient::from_env()?);
-    let mut registry = ToolRegistry::new();
-    tools::register_all(&mut registry, Arc::clone(&client));
-    let Some(settings) = ApprovalSettings::from_env("PROTON", &server.allowed_hosts)? else {
-        return Ok((registry, client, Box::new(|routes| routes)));
-    };
-    let hub = ApprovalHub::open(settings, client.clone(), AuditLogger::new(SERVICE_NAME))?;
-    let default_from = client.default_from().map(str::to_string);
-    let desk = Desk {
-        hub: Arc::clone(&hub),
-        default_from,
-    };
-    tools::register_request_send(&mut registry, &Arc::new(desk));
-    Ok((registry, client, Box::new(|routes| with_page(routes, hub))))
+    let version = env!("CARGO_PKG_VERSION");
+    run_service_with(SERVICE_NAME, version, DEFAULT_PORT, |server| {
+        let client = ProtonClient::from_env()?;
+        let page = ApprovalSettings::from_env("PROTON", &server.allowed_hosts)?;
+        proton_mcp::parts(client, page)
+    })
+    .await;
 }
 
 #[cfg(test)]

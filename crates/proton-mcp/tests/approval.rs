@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
@@ -16,17 +16,15 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use http_body_util::BodyExt;
 use mail_parser::{MessageParser, MimeHeaders};
-use mcp_core::approval::{with_page, ApprovalHub, ApprovalSettings};
+use mcp_core::approval::ApprovalSettings;
 use mcp_core::audit::AuditLogger;
-use mcp_core::protocol::{validate_tool_arguments, ToolRegistry};
-use mcp_core::server::{build_router_with, ServerConfig};
+use mcp_core::server::{build_router_with, Parts, ServerConfig};
 use mcp_core::test_support::{
-    assert_all_tools_enforce_schema, assert_program_obeys_write_switch, empty_dir, openssl,
-    run_program, spawn_counting_tcp_upstream, test_certificate,
+    assert_all_tools_enforce_schema, assert_program_obeys_write_switch, break_or_repair, empty_dir,
+    openssl, run_program, serve, spawn_counting_tcp_upstream, test_certificate,
 };
 use proton_mcp::client::ProtonClient;
 use proton_mcp::config::{ProtonConfig, TlsMode, DEFAULT_BRIDGE_SMTP_PORT};
-use proton_mcp::tools::{self, Desk};
 use ring::rand::SystemRandom;
 use ring::signature::{RsaKeyPair, RsaPublicKeyComponents, RSA_PKCS1_SHA256};
 use rustls::pki_types::pem::PemObject;
@@ -65,8 +63,6 @@ struct Access {
 
 impl Access {
     async fn new() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let team = format!("http://{}", listener.local_addr().unwrap());
         let published = Arc::new(Mutex::new(None));
         let shown = Arc::clone(&published);
         let certs = move || async move {
@@ -75,8 +71,7 @@ impl Access {
                 .ok_or(StatusCode::BAD_GATEWAY)
                 .into_response()
         };
-        let routes = Router::new().route("/cdn-cgi/access/certs", get(certs));
-        tokio::spawn(async move { axum::serve(listener, routes).await });
+        let team = serve(Router::new().route("/cdn-cgi/access/certs", get(certs))).await;
         let access = Self { team, published };
         access.publish(&["k1"]);
         access
@@ -134,7 +129,7 @@ struct Bridge {
     says: Mutex<HashMap<&'static str, &'static str>>,
     /// All commands, also of older connections.
     heard: Mutex<Vec<String>>,
-    /// Who gets a mail, and the mail.
+    /// The addresses of an envelope, the sender first, and the mail.
     mails: Mutex<Vec<(Vec<String>, String)>>,
 }
 
@@ -163,15 +158,11 @@ impl Bridge {
             "454 4.7.0 unknown error"
         };
         self.say(&mut stream, "AUTH", welcome).await?;
-        self.hear(&mut stream, "MAIL FROM:<bob@example.com>")
-            .await?;
-        self.say(
-            &mut stream,
-            "MAIL",
-            "250 2.0.0 Roger, accepting mail from <bob@example.com>",
-        )
-        .await?;
-        let (mut receivers, mut text) = (vec![], String::new());
+        let from = self.hear(&mut stream, "MAIL FROM:<").await?;
+        let from = from.strip_suffix('>')?;
+        let roger = format!("250 2.0.0 Roger, accepting mail from <{from}>");
+        self.say(&mut stream, "MAIL", &roger).await?;
+        let (mut envelope, mut text) = (vec![from.to_string()], String::new());
         loop {
             let line = self.hear(&mut stream, "").await?;
             if line == "DATA" {
@@ -180,7 +171,7 @@ impl Bridge {
             let address = line.strip_prefix("RCPT TO:<")?.strip_suffix('>')?;
             let sure = format!("250 2.0.0 I'll make sure <{address}> gets this");
             self.say(&mut stream, "RCPT", &sure).await?;
-            receivers.push(address.to_string());
+            envelope.push(address.to_string());
         }
         self.say(
             &mut stream,
@@ -199,7 +190,7 @@ impl Bridge {
             self.mails
                 .lock()
                 .unwrap()
-                .push((receivers, text.replace("\r\n..", "\r\n.")));
+                .push((envelope, text.replace("\r\n..", "\r\n.")));
         }
         self.say(&mut stream, ".", "250 2.0.0 OK: queued").await
     }
@@ -247,7 +238,6 @@ impl Bridge {
 /// The server with its page, in front of the two fakes.
 struct House {
     app: Router,
-    tools: ToolRegistry,
     access: Access,
     bridge: Arc<Bridge>,
     config: ProtonConfig,
@@ -284,13 +274,12 @@ impl House {
             }
         });
         let dir = empty_dir(&format!("proton-{name}"));
-        let (app, tools) = (Router::new(), ToolRegistry::new());
         let access = Access::new().await;
-        let server =
+        let mut server =
             ServerConfig::with_defaults("proton-mcp", "0", MCP.parse().unwrap(), MCP_TOKEN);
+        server.rate_limit_max_requests = 100_000;
         let mut house = Self {
-            app,
-            tools,
+            app: Router::new(),
             access,
             bridge,
             config,
@@ -301,8 +290,8 @@ impl House {
         house
     }
 
-    /// Also a restart: only the files in the folder are left of the time before.
-    fn start(&mut self) {
+    /// What the program brings.
+    fn parts(&self) -> Parts {
         let settings = ApprovalSettings {
             host: PAGE.into(),
             team: self.access.team.clone(),
@@ -311,37 +300,39 @@ impl House {
             dir: self.dir.join("queue"),
         };
         let audit = AuditLogger::with_file("proton-mcp", self.dir.join("audit.jsonl"));
-        let client = ProtonClient::from_config(self.config.clone(), audit.clone()).unwrap();
-        let client = Arc::new(client);
-        let hub = ApprovalHub::open(settings, client.clone(), audit).unwrap();
-        let tools = || {
-            let mut tools = ToolRegistry::new();
-            tools::register_all(&mut tools, client.clone());
-            let desk = Desk {
-                hub: hub.clone(),
-                default_from: self.config.default_from.clone(),
-            };
-            tools::register_request_send(&mut tools, &Arc::new(desk));
-            tools
-        };
-        let server = self.server.clone();
-        self.app = build_router_with(server, tools(), client.clone(), |app| {
-            with_page(app, hub.clone())
-        });
-        self.tools = tools();
+        let client = ProtonClient::from_config(self.config.clone(), audit).unwrap();
+        proton_mcp::parts(client, Some(settings)).unwrap()
     }
 
-    /// The path of the page on which the mail waits.
+    /// Also a restart: only the files in the folder are left of the time before.
+    fn start(&mut self) {
+        let (tools, health, page) = self.parts();
+        self.app = build_router_with(self.server.clone(), tools, health, page);
+    }
+
+    /// The assistant asks for a mail. Returns the path of the page on which it waits.
     async fn request(&self, mail: Value) -> Result<String, String> {
-        let tool = self.tools.get("proton_request_send").unwrap();
-        let answer = tool.call(mail).await.map_err(|e| e.to_string())?;
-        assert_eq!(answer["status"], "waiting_for_owner");
-        let (link, id) = (
-            answer["approval_url"].as_str().unwrap(),
-            answer["id"].as_str().unwrap(),
-        );
-        assert_eq!(link, format!("https://{PAGE}/approve/{id}"));
-        Ok(format!("/approve/{id}"))
+        let call = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "proton_request_send", "arguments": mail }
+        });
+        let token = format!("Bearer {MCP_TOKEN}");
+        let head = [
+            ("host", MCP),
+            ("authorization", &token),
+            ("content-type", "application/json"),
+        ];
+        let (_, _, answer) = self.http("POST", "/mcp", &head, &call.to_string()).await;
+        let answer: Value = serde_json::from_slice(&answer).unwrap();
+        let text = answer["result"]["content"][0]["text"].as_str();
+        if answer["result"]["isError"] != false {
+            return Err(text.map_or(answer.to_string(), str::to_string));
+        }
+        let answer: Value = serde_json::from_str(text.unwrap()).unwrap();
+        assert!(answer["status"] == "waiting_for_owner" && answer["valid_minutes"] == 30);
+        let path = format!("/approve/{}", answer["id"].as_str().unwrap());
+        assert_eq!(answer["approval_url"], format!("https://{PAGE}{path}"));
+        Ok(path)
     }
 
     async fn http(
@@ -413,17 +404,16 @@ impl House {
         html
     }
 
-    async fn press(&self, page: &str, button: &str, value: &str) -> StatusCode {
-        self.owner(&format!("{page}/{button}"), Some(value)).await.0
+    /// The answer to every press leads back to the page, so a reload never presses again.
+    async fn press(&self, page: &str, button: &str, value: &str) {
+        let (status, _) = self.owner(&format!("{page}/{button}"), Some(value)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{button}");
     }
 
     /// Send, and then the page of the second step.
     async fn first_yes(&self, page: &str) -> String {
         let value = one_time(&self.see(page).await);
-        assert_eq!(
-            self.press(page, "send", &value).await,
-            StatusCode::SEE_OTHER
-        );
+        self.press(page, "send", &value).await;
         let html = self.see(page).await;
         assert_eq!(title(&html), "Really send it?");
         html
@@ -432,10 +422,7 @@ impl House {
     /// Both presses, and then the page with the result.
     async fn send(&self, page: &str) -> String {
         let value = one_time(&self.first_yes(page).await);
-        assert_eq!(
-            self.press(page, "confirm", &value).await,
-            StatusCode::SEE_OTHER
-        );
+        self.press(page, "confirm", &value).await;
         self.result(page).await
     }
 
@@ -458,7 +445,15 @@ impl House {
         self.bridge.says.lock().unwrap().insert(command, answer);
     }
 
-    /// Action, phase and outcome of each line in the audit log.
+    /// The one file of the queue.
+    fn file(&self) -> PathBuf {
+        let files = std::fs::read_dir(self.dir.join("queue")).unwrap();
+        let mut files: Vec<_> = files.map(|file| file.unwrap().path()).collect();
+        assert_eq!(files.len(), 1, "nothing old is left");
+        files.remove(0)
+    }
+
+    /// Action, phase and outcome of each line in the audit log. Every line has the id of a mail.
     fn log(&self) -> Vec<[String; 3]> {
         let log = std::fs::read_to_string(self.dir.join("audit.jsonl")).unwrap();
         let lines = log
@@ -466,20 +461,31 @@ impl House {
             .map(|line| serde_json::from_str::<Value>(line).unwrap());
         let word = |value: &Value| value.as_str().unwrap_or("-").to_string();
         lines
-            .map(|line| ["action", "phase", "outcome"].map(|name| word(&line[name])))
+            .map(|line| {
+                assert_eq!(word(&line["target"]).len(), 32, "the id of a mail");
+                ["action", "phase", "outcome"].map(|name| word(&line[name]))
+            })
             .collect()
     }
 
     /// Whether something of a `short_mail` is still on the disk, in the queue or in the log.
     fn is_on_the_disk(&self) -> bool {
-        let read = |name: &str| std::fs::read_to_string(self.dir.join(name)).unwrap();
-        let disk = read("queue/queue.json") + &read("audit.jsonl");
+        let queue = std::fs::read_dir(self.dir.join("queue")).unwrap();
+        let files = queue.map(|file| file.unwrap().path());
         let words = ["ada@example.com", "Hello", "The text.", "VGhlIGZpbGUu"];
-        words.iter().any(|word| disk.contains(word))
+        let found = |text: String| words.iter().any(|word| text.contains(word));
+        // If a file has just gone, a server is at work and nobody knows yet.
+        files
+            .chain([self.dir.join("audit.jsonl")])
+            .any(|file| std::fs::read_to_string(file).map_or(true, found))
     }
 }
 
+/// The title of the page. Every answer that the owner reads can be read on a phone too.
 fn title(html: &str) -> &str {
+    assert!(
+        html.contains("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+    );
     html.split("<h1>")
         .nth(1)
         .unwrap()
@@ -618,30 +624,37 @@ async fn only_the_owner_sees_the_page_and_presses_its_buttons() {
                 let (path, body) = (format!("{page}{path}"), format!("csrf={value}"));
                 let (status, _, answer) = house.http(method, &path, &head, &body).await;
                 assert_eq!(status, *expected, "{what}: {method}");
-                assert!(answer.len() < 60, "{what} learns something");
+                let answer = String::from_utf8(answer).unwrap();
+                let learns = title(&answer).len() > 60 || answer.contains("<p>");
+                assert!(!learns, "{what} learns something");
             }
         }
         // None of that has changed anything, and the owner can go on.
         let html = house.see(&page).await;
         assert!(title(&html) == step && one_time(&html) == value, "{step}");
-        assert_eq!(
-            house.press(&page, button, &value).await,
-            StatusCode::SEE_OTHER
-        );
+        house.press(&page, button, &value).await;
     }
     assert_eq!(title(&house.result(&page).await), "Sent");
     assert_eq!(house.mails(), 1);
+    // The clock of Access is a little ahead, and the audience is a name instead of a list.
+    let soon = SystemTime::now() + Duration::from_secs(30);
+    let soon = soon.duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let changes = json!({ "nbf": soon, "aud": "the-page" });
+    let head = [("host", PAGE), (LOGIN, &house.access.login(changes))];
+    assert_eq!(house.http("GET", &page, &head, "").await.0, 200);
 }
 
 #[tokio::test]
 async fn mcp_and_the_page_do_not_share_a_host_or_a_login() {
     let house = House::new("mcp").await;
     let owner = house.access.login(json!({}));
+    let name = house.access.login(json!({ "aud": "the-page" }));
     let (mcp, bearer) = (format!("Bearer {MCP_TOKEN}"), format!("Bearer {owner}"));
     for (what, host, authorization, login, expected) in [
         ("a normal call", MCP, &mcp, "", 200),
         ("the host of the page", PAGE, &mcp, "", 403),
         ("the login of the page", MCP, &mcp, owner.as_str(), 403),
+        ("the same without a list", MCP, &mcp, name.as_str(), 403),
         ("the login of the page as the token", MCP, &bearer, "", 401),
     ] {
         let head = [
@@ -684,7 +697,7 @@ async fn a_withdrawn_key_ends_within_the_hour_and_a_failed_download_locks_nobody
         .unwrap()
         .contains("cannot be checked right now"));
     house.access.publish(&["k1"]);
-    later(60).await;
+    later(5).await;
     assert_eq!(look("k1").await.0, 200);
     // Another key: the owner is not called a stranger only because the download fails.
     down();
@@ -718,18 +731,19 @@ async fn what_the_owner_sees_is_what_goes_out() {
             .to_string()
             + &"x".repeat(2_000);
     let mail = json!({
-        "from_name": "Bob, the =?UTF-8?B?Qm9zcw==?=",
+        "from": "bob+news@example.com",
+        "from_name": "Bob, the \"Boss\"",
         "to": [
             { "address": "ada@example.com", "name": " Lovelace, Ada (home); \"Countess\": \\ " },
             { "address": "eve@example.org" }
         ],
         "cc": [{ "address": "cy@example.org", "name": "Çiğdem Örnek ".repeat(7) }, { "address": "ADA@example.com" }],
         "bcc": [{ "address": "dan@example.net", "name": "Dr. Dan" }],
-        "subject": "  Grüße =?UTF-8?B?ZnJvbQ==?= the \"office\", <1> ".to_string() + &"ü".repeat(200),
+        "subject": "  Grüße = ? the \"office\", <1> ".to_string() + &"ü".repeat(200),
         "body": body,
         "attachments": [
-            { "filename": "Rechnung März, 100%.pdf", "content_base64": STANDARD.encode([0, 159, 13, 10, 46]) },
-            { "filename": "=?UTF-8?Q?a?=\"; x=.txt", "content_base64": "" }
+            { "filename": " Rechnung März, 100%.pdf", "content_base64": "AJ8N\nCi4=\n" },
+            { "filename": "a\"; x=.txt", "content_base64": "" }
         ]
     });
     let page = house.request(mail).await.unwrap();
@@ -755,6 +769,8 @@ async fn what_the_owner_sees_is_what_goes_out() {
         shown == body.replace("\r\n", "\n").replace('\r', "\n"),
         "the whole text"
     );
+    let length = format!("<p>The text has {} characters:</p>", shown.chars().count());
+    assert!(html.contains(&length));
     let subject = texts(&html, "<p>Subject: <b><bdi>", "</bdi>").remove(0);
     let names = texts(&html, "\"><bdi>", "</bdi></a>");
     let sizes = texts(&html, "</bdi></a>, ", "</p>");
@@ -763,10 +779,9 @@ async fn what_the_owner_sees_is_what_goes_out() {
     for (number, name) in names.iter().enumerate() {
         let login = house.access.login(json!({}));
         let path = format!("{page}/files/{number}");
-        assert!(
-            html.contains(&format!("<a href=\"{path}\" download=\"")),
-            "a link for each file"
-        );
+        let link = format!("<a href=\"{path}\" download=\"");
+        let saved = texts(&html, &link, "\"><bdi>");
+        assert!(saved == [name.as_str()], "a link for each file");
         let (status, head, bytes) = house
             .http("GET", &path, &[("host", PAGE), (LOGIN, &login)], "")
             .await;
@@ -782,13 +797,13 @@ async fn what_the_owner_sees_is_what_goes_out() {
     assert!(second.contains("<button>Yes, send to <bdi>ada@example.com</bdi> and 3 more</button>"));
     house.press(&page, "confirm", &one_time(&second)).await;
     assert_eq!(title(&house.result(&page).await), "Sent");
-    let (receivers, raw) = house.bridge.mails.lock().unwrap().remove(0);
-    let all = [&to[..], &cc, &bcc]
+    let (envelope, raw) = house.bridge.mails.lock().unwrap().remove(0);
+    let all = [&from[..], &to, &cc, &bcc]
         .concat()
         .into_iter()
         .map(|(address, _)| address);
     assert!(
-        receivers == all.collect::<Vec<_>>(),
+        envelope == all.collect::<Vec<_>>(),
         "everybody on the page and nobody else"
     );
     // The longest line of a mail, and the longest encoded word (RFC 5322 and RFC 2047).
@@ -812,6 +827,7 @@ async fn what_the_owner_sees_is_what_goes_out() {
         "the same people"
     );
     assert!(mail.subject() == Some(&subject), "the same subject");
+    assert!(mail.message_id().unwrap().ends_with("@example.com"));
     assert!(
         mail.body_text(0).unwrap().replace("\r\n", "\n") == shown,
         "the same text"
@@ -826,12 +842,15 @@ async fn what_the_owner_sees_is_what_goes_out() {
 }
 
 #[tokio::test]
-async fn a_name_that_looks_like_an_address_is_refused() {
+async fn what_could_not_go_out_as_it_is_shown_is_refused() {
     let house = House::new("names").await;
     let long = "x".repeat(101);
     for name in [
         "Tax <eve@example.org>, Ada",
         "eve@example.org",
+        "eve\u{ff20}example.org",
+        "eve\u{fe6b}example.org",
+        "=?UTF-8?B?RXZl?=",
         "Ada >",
         "Ada\r\nBcc: x",
         "Ada\tx",
@@ -852,12 +871,18 @@ async fn a_name_that_looks_like_an_address_is_refused() {
         }
     }
     let two = json!([{ "address": "ada@example.com, eve@example.org" }]);
+    let many = json!(vec![json!({ "address": "ada@example.com" }); 51]);
+    let files = json!(vec![short_mail()["attachments"][0].clone(); 6]);
     for (field, value) in [
         ("to", two.clone()),
         ("cc", two.clone()),
         ("bcc", two),
         ("from", json!("a@example.com,b@example.com")),
+        ("from", json!("bob+a+b@example.com")),
         ("subject", json!("a\nBcc: b")),
+        ("subject", json!("a =?UTF-8?Q?b?=")),
+        ("to", many),
+        ("attachments", files),
     ] {
         let mut mail = short_mail();
         mail[field] = value;
@@ -870,7 +895,8 @@ async fn a_name_that_looks_like_an_address_is_refused() {
         ("a/b", "YQ=="),
         ("a\\b", "YQ=="),
         ("a\nb", "YQ=="),
-        ("", "YQ=="),
+        (" ", "YQ=="),
+        ("=?UTF-8?Q?a?=", "YQ=="),
         ("a", "YQ"),
     ] {
         let mut mail = short_mail();
@@ -901,22 +927,22 @@ async fn two_steps_with_a_one_time_value_each_and_then_one_mail() {
     let page = house.request(short_mail()).await.unwrap();
     let html = house.see(&page).await;
     let first = one_time(&html);
-    // The script that lets the buttons rest is the only one that may run.
-    let script = texts(&html, "<script>", "</script>").remove(0);
-    let sum = STANDARD.encode(Sha256::digest(&script));
+    // Both were tried in Chromium at 390 x 844 on 25 December 2026. If one of them changes, press both buttons there
+    // once more.
+    let [script, style] = ["script", "style"].map(|tag| {
+        let text = texts(&html, &format!("<{tag}>"), &format!("</{tag}>")).remove(0);
+        STANDARD.encode(Sha256::digest(text))
+    });
+    assert_eq!(script, "3jXY28w1kYggrcK0BvGMlTC59e2jo5lnk0O8jhCGs1E=");
+    assert_eq!(style, "XXvmTBDkYcLSy7k54UQdrrxdXRZKhwZcbryMgwLpEcI=");
     let login = house.access.login(json!({}));
     let (_, head, _) = house
         .http("GET", &page, &[("host", PAGE), (LOGIN, &login)], "")
         .await;
-    let rules = head["content-security-policy"].to_str().unwrap();
-    assert!(rules.contains(&format!(
-        "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{sum}'"
-    )));
-    assert!(
-        script.contains("disabled=true")
-            && script.contains(",1000)")
-            && script.contains("persisted")
-    );
+    // This script is the only one that may run.
+    let rules = format!("default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{script}'; base-uri 'none'; frame-ancestors 'none'");
+    assert_eq!(head["content-security-policy"], rules);
+    assert!(html.contains("<html lang=\"en\" translate=\"no\">"));
     // Cloudflare hides addresses in a page that it may change. A press needs its Origin.
     assert_eq!(head["cache-control"], "no-store, no-transform");
     assert_eq!(head["referrer-policy"], "same-origin");
@@ -928,10 +954,7 @@ async fn two_steps_with_a_one_time_value_each_and_then_one_mail() {
         ("reject", "x"),
         ("reject", ""),
     ] {
-        assert_eq!(
-            house.press(&page, button, value).await,
-            StatusCode::SEE_OTHER
-        );
+        house.press(&page, button, value).await;
         let html = house.see(&page).await;
         assert!(
             title(&html) == "Send this mail?" && one_time(&html) == first,
@@ -946,7 +969,7 @@ async fn two_steps_with_a_one_time_value_each_and_then_one_mail() {
         place("/reject\"") < place("<form class=\"far\"")
             && place("<form class=\"far\"") < place("/confirm\"")
     );
-    assert!(html.contains(".far{margin-top:10rem}") && html.contains("overflow-wrap:anywhere"));
+    assert!(html.contains("The button to send it is further down."));
     for (button, value) in [
         ("confirm", ""),
         ("confirm", "x"),
@@ -961,15 +984,15 @@ async fn two_steps_with_a_one_time_value_each_and_then_one_mail() {
             "{button}"
         );
     }
-    let two = tokio::join!(
-        house.press(&page, "confirm", &second),
-        house.press(&page, "confirm", &second)
-    );
-    assert_eq!(two, (StatusCode::SEE_OTHER, StatusCode::SEE_OTHER));
+    let press = || house.press(&page, "confirm", &second);
+    tokio::join!(press(), press());
     assert_eq!(title(&house.result(&page).await), "Sent");
-    house.press(&page, "confirm", &second).await;
+    press().await;
     // The browser comes back to the address of the button after a new login.
-    assert_eq!(title(&house.see(&format!("{page}/confirm")).await), "Sent");
+    for address in [format!("{page}/confirm"), format!("{page}/")] {
+        let html = house.see(&address).await;
+        assert!(title(&html) == "Sent" && html.contains("Bridge has taken the mail."));
+    }
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(house.mails(), 1);
 
@@ -1027,6 +1050,7 @@ async fn a_no_counts_in_both_steps_and_after_a_restart() {
 #[tokio::test]
 async fn without_a_mail_out_the_owner_decides_again_and_otherwise_it_is_not_certain() {
     let mut house = House::new("results").await;
+    let endless: &str = "354 ".repeat(1_000).leak();
     for (command, answer, reason) in [
         ("EHLO", "421 4.3.0 not now", "not now"),
         ("STARTTLS", "454 4.7.0 no", "no"),
@@ -1040,6 +1064,7 @@ async fn without_a_mail_out_the_owner_decides_again_and_otherwise_it_is_not_cert
         ("RCPT", "", "the connection to Bridge broke off"),
         ("DATA", "", "the connection to Bridge broke off"),
         ("DATA", "554 5.0.0 no", "Bridge said: 554"),
+        ("DATA", endless, "the connection to Bridge broke off"),
         (".", GONE, "does not exist"),
     ] {
         let page = house.request(short_mail()).await.unwrap();
@@ -1048,7 +1073,8 @@ async fn without_a_mail_out_the_owner_decides_again_and_otherwise_it_is_not_cert
         let html = house.send(&page).await;
         assert_eq!(title(&html), "Send this mail?", "{command}");
         assert!(
-            html.contains("Nothing was sent, the mail keeps waiting") && html.contains(reason),
+            html.contains("<p class=\"problem\">Nothing was sent, the mail keeps waiting")
+                && html.contains(reason),
             "{command}"
         );
         assert_ne!(one_time(&html), before, "new values");
@@ -1065,12 +1091,20 @@ async fn without_a_mail_out_the_owner_decides_again_and_otherwise_it_is_not_cert
         assert_eq!(title(&house.result(&page).await), "Sent", "{command}");
         assert_eq!(house.bridge.mails.lock().unwrap().drain(..).count(), 1);
     }
-    for answer in [LOST, "", "451 4.0.0 not now", "354 go", "nonsense"] {
+    for answer in [
+        LOST,
+        "",
+        "451 4.0.0 not now",
+        "354 go",
+        "nonsense",
+        "554 5.0.0 The email was sent",
+    ] {
         let page = house.request(short_mail()).await.unwrap();
         house.says(".", answer);
         let html = house.send(&page).await;
         assert_eq!(title(&html), "Not certain", "{answer}");
-        assert!(html.contains("Look in your mailbox") && html.contains("The text."));
+        assert!(html.contains("Look in your mailbox") && html.contains("<p class=\"problem\">"));
+        assert!(html.contains("The text."));
         assert!(!html.contains("<button>"), "nobody sends it twice");
         house.start();
         assert!(house.see(&page).await == html, "the same after a restart");
@@ -1091,18 +1125,20 @@ async fn without_a_mail_out_the_owner_decides_again_and_otherwise_it_is_not_cert
 #[tokio::test]
 async fn the_send_has_time_limits_of_its_own() {
     let house = House::new("limits").await;
+    let page = house.request(short_mail()).await.unwrap();
     for (command, last, expected) in [
         ("RCPT", "RCPT TO:<ada@example.com>", "Send this mail?"),
         (".", ".", "Not certain"),
     ] {
-        let page = house.request(short_mail()).await.unwrap();
         house.says(command, "...");
         let value = one_time(&house.first_yes(&page).await);
         house.press(&page, "confirm", &value).await;
         let heard = || house.bridge.heard.lock().unwrap().last() == Some(&last.to_string());
         soon(heard).await;
         let html = house.see(&page).await;
-        assert!(title(&html) == "It is being sent" && html.contains("http-equiv=\"refresh\""));
+        let again = "<meta http-equiv=\"refresh\" content=\"2\">";
+        assert!(title(&html) == "It is being sent" && html.contains(again));
+        assert!(!html.contains("class=\"problem\""), "nothing old");
         house.press(&page, "reject", &value).await; // too late
         later(115).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1132,10 +1168,7 @@ async fn the_page_says_what_is_missing_as_long_as_it_is_missing() {
         for _ in 0..2 {
             let html = house.see(&page).await;
             assert!(title(&html) == "Really send it?" && html.contains(missing));
-            assert_eq!(
-                house.press(&page, "confirm", &second).await,
-                StatusCode::SEE_OTHER
-            );
+            house.press(&page, "confirm", &second).await;
         }
     }
     house.config.bridge_smtp_port = right;
@@ -1162,17 +1195,17 @@ async fn the_page_says_what_is_missing_as_long_as_it_is_missing() {
 #[tokio::test]
 async fn after_thirty_minutes_nothing_goes_out() {
     let mut house = House::new("time").await;
-    let file = house.dir.join("queue/queue.json");
     // The last mail gets older in the file.
-    let older = |seconds: u64| {
+    let older = |house: &House, seconds: u64| {
+        let file = house.file();
         let mut queue: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        let mail = queue.as_array_mut().unwrap().last_mut().unwrap();
+        let mail = queue[1].as_array_mut().unwrap().last_mut().unwrap();
         mail["created"] = json!(mail["created"].as_u64().unwrap() - seconds);
         std::fs::write(&file, queue.to_string()).unwrap();
     };
     let page = house.request(short_mail()).await.unwrap();
     let second = one_time(&house.first_yes(&page).await);
-    older(30 * 60);
+    older(&house, 30 * 60);
     house.start();
     house.press(&page, "confirm", &second).await;
     let html = house.see(&page).await;
@@ -1181,7 +1214,7 @@ async fn after_thirty_minutes_nothing_goes_out() {
 
     // A timer deletes a mail, also if nobody looks.
     house.request(short_mail()).await.unwrap();
-    older(30 * 60 - 2);
+    older(&house, 30 * 60 - 2);
     house.start();
     tokio::time::sleep(Duration::from_secs(2)).await;
     later(60).await;
@@ -1218,14 +1251,39 @@ async fn an_end_of_the_program_during_the_send_is_not_certain() {
     assert_eq!(log[1..], [["send", "-", "unknown"]]);
 }
 
-/// Somebody reads the pipe at the end of a test, also of one that fails. Otherwise it would wait for ever.
-struct ReadAtTheEnd(PathBuf);
+/// A pipe is like a disk that does not answer. At the end of a test, also of one that fails, both of its ends open.
+/// Otherwise somebody would wait for ever.
+struct Pipe(PathBuf);
 
-impl Drop for ReadAtTheEnd {
-    fn drop(&mut self) {
-        let mut both = std::fs::OpenOptions::new();
-        let _ = both.read(true).write(true).open(&self.0);
+impl Pipe {
+    fn new(path: PathBuf) -> Self {
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        Self(path)
     }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        // Whoever waits for it goes on, and nobody starts to wait again.
+        let mut both = std::fs::OpenOptions::new();
+        let _open = both.read(true).write(true).open(&self.0);
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn a_queue_that_does_not_answer_has_a_sentence_for_the_owner() {
+    let house = House::new("stuck").await;
+    let page = house.request(short_mail()).await.unwrap();
+    house.see(&page).await;
+    let _stuck = Pipe::new(house.dir.join("queue/queue-99.json"));
+    let time = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        later(20).await;
+    };
+    let ((status, html), ()) = tokio::join!(house.owner(&page, None), time);
+    assert!(status == 503 && title(&html).starts_with("The server is too slow."));
 }
 
 #[tokio::test]
@@ -1236,13 +1294,11 @@ async fn nothing_is_sent_without_the_line_in_the_audit_log() {
     std::fs::remove_file(&log).unwrap();
     std::fs::create_dir(&log).unwrap();
     let html = house.send(&page).await;
-    assert!(title(&html) == "Send this mail?" && html.contains("audit log cannot be stored"));
+    let why = "Nothing was sent, the mail keeps waiting: the audit log cannot be stored:";
+    assert!(title(&html) == "Send this mail?" && html.contains(why));
 
-    // A pipe without a reader is like a disk that does not answer.
     std::fs::remove_dir(&log).unwrap();
-    let made = std::process::Command::new("mkfifo").arg(&log).status();
-    let _end = ReadAtTheEnd(log.clone());
-    assert!(made.unwrap().success());
+    let _stuck = Pipe::new(log);
     let value = one_time(&house.first_yes(&page).await);
     house.press(&page, "confirm", &value).await;
     assert_eq!(title(&house.see(&page).await), "It is being sent");
@@ -1262,34 +1318,36 @@ async fn a_press_that_cannot_be_stored_does_not_count() {
         let mode = file.unwrap().metadata().unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "nobody else reads the mails");
     }
-    // Like on a full disk: from here on nothing new can be written.
-    let full = house.dir.join("queue/queue.new");
-    std::fs::create_dir(&full).unwrap();
+    let queue = house.dir.join("queue");
+    let why = "the mail keeps waiting: the queue cannot be read or written:";
     let first = one_time(&house.see(&page).await);
+    break_or_repair(&queue);
     for button in ["send", "reject"] {
-        let (status, text) = house.owner(&format!("{page}/{button}"), Some(&first)).await;
-        assert!(status == 503 && text.contains("did not count"), "{button}");
-        assert_eq!(title(&house.see(&page).await), "Send this mail?");
+        house.press(&page, button, &first).await;
+        let html = house.see(&page).await;
+        assert!(
+            title(&html) == "Send this mail?" && html.contains(why),
+            "{button}"
+        );
     }
-    assert!(house
-        .request(short_mail())
-        .await
-        .unwrap_err()
-        .contains("cannot be stored"));
-    std::fs::remove_dir(&full).unwrap();
-    let second = one_time(&house.first_yes(&page).await);
-    std::fs::create_dir(&full).unwrap();
-    assert_eq!(house.press(&page, "confirm", &second).await, 503);
+    let refused = house.request(short_mail()).await.unwrap_err();
+    assert!(refused.contains("cannot be read or written"));
+    break_or_repair(&queue);
+    let html = house.first_yes(&page).await;
+    assert!(!html.contains(why), "only as long as it is true");
+    break_or_repair(&queue);
+    house.press(&page, "confirm", &one_time(&html)).await;
     assert_eq!(title(&house.see(&page).await), "Really send it?");
+    break_or_repair(&queue);
     assert_eq!((house.mails(), house.log().len()), (0, 1));
 }
 
 #[tokio::test]
 async fn ten_mails_may_wait_also_with_many_requests_at_once() {
-    let house = House::new("ten").await;
+    let house = Arc::new(House::new("ten").await);
     let ask = |_| {
-        let tool = house.tools.get("proton_request_send").unwrap();
-        tokio::spawn(async move { tool.call(short_mail()).await })
+        let house = Arc::clone(&house);
+        tokio::spawn(async move { house.request(short_mail()).await })
     };
     let asked: Vec<_> = (0..30).map(ask).collect();
     let mut taken = vec![];
@@ -1297,15 +1355,13 @@ async fn ten_mails_may_wait_also_with_many_requests_at_once() {
         taken.extend(answer.await.unwrap().ok());
     }
     assert_eq!(taken.len(), 10);
-    assert!(house
-        .request(short_mail())
-        .await
-        .unwrap_err()
-        .contains("10 mails wait"));
-    let page = format!("/approve/{}", taken[0]["id"].as_str().unwrap());
-    house
-        .press(&page, "reject", &one_time(&house.see(&page).await))
-        .await;
+    let second = one_time(&house.first_yes(&taken[0]).await);
+    let refused = house.request(short_mail()).await.unwrap_err();
+    assert!(
+        refused.contains("10 mails wait"),
+        "one in the second step too"
+    );
+    house.press(&taken[0], "reject", &second).await;
     assert!(house.request(short_mail()).await.is_ok());
 }
 
@@ -1317,7 +1373,7 @@ async fn the_page_has_the_limits_of_the_server_and_an_answer_for_a_wrong_address
     let (status, text) = house
         .owner(&format!("/approve/{}", "0".repeat(32)), None)
         .await;
-    assert!(status == 404 && text.contains("no mail with this address"));
+    assert!(status == 404 && title(&text) == "There is no mail behind this link.");
     let status = |_| async { house.owner("/approve/x", None).await.0 };
     assert_eq!(
         [status(1).await, status(2).await, status(3).await],
@@ -1331,20 +1387,19 @@ async fn all_nine_tools_take_only_what_they_know() {
     let (_, port, calls) = spawn_counting_tcp_upstream().await;
     (house.config.bridge_imap_port, house.config.bridge_smtp_port) = (port, port);
     house.start();
-    assert_eq!(house.tools.len(), 9);
-    assert_all_tools_enforce_schema("proton-mcp", &house.tools, &calls).await;
+    let (tools, ..) = house.parts();
+    assert_eq!(tools.len(), 9);
+    assert_all_tools_enforce_schema("proton-mcp", &tools, &calls).await;
     house.request(short_mail()).await.unwrap(); // it only stores the mail
-                                                // Nobody can say yes in the call.
-    let tool = house.tools.get("proton_request_send").unwrap().definition();
     let mut mail = short_mail();
     mail["to"][0]["approved"] = json!(true);
-    assert!(validate_tool_arguments(&tool.input_schema, &short_mail()).is_ok());
-    assert!(validate_tool_arguments(&tool.input_schema, &mail).is_err());
+    let refused = house.request(mail).await.unwrap_err();
+    assert!(refused.contains("approved"), "nobody can say yes in a call");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-/// The answer of the running program to one HTTP request.
-async fn ask_program(program: &str, env: &[(&str, &str)], request: &str) -> String {
+/// The answer of the running program to one HTTP request, and the rest of its log.
+async fn ask_program(program: &str, env: &[(&str, &str)], request: &str) -> [String; 2] {
     let mut command = tokio::process::Command::new(program);
     command.env_clear().envs(env.iter().copied());
     command.envs([("MCP_PORT", "0"), ("MCP_BEARER_TOKEN", MCP_TOKEN)]);
@@ -1363,13 +1418,18 @@ async fn ask_program(program: &str, env: &[(&str, &str)], request: &str) -> Stri
     };
     let mut stream = TcpStream::connect(address).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
-    let mut answer = String::new();
+    let (mut answer, mut rest) = (String::new(), String::new());
     stream.read_to_string(&mut answer).await.unwrap();
-    answer
+    child.start_kill().unwrap();
+    let mut log = log.into_inner();
+    log.read_to_string(&mut rest).await.unwrap();
+    [answer, rest]
 }
 
 #[tokio::test]
 async fn the_program_has_the_page_only_with_all_its_settings() {
+    // Nobody answers there.
+    const TEAM: &str = "https://127.0.0.1";
     let (dir, sha256) = (empty_dir("proton-program"), "a".repeat(64));
     let program = env!("CARGO_BIN_EXE_proton-mcp");
     let settings = [
@@ -1377,11 +1437,8 @@ async fn the_program_has_the_page_only_with_all_its_settings() {
         ("PROTON_BRIDGE_PASSWORD", "example-bridge-password"),
         ("PROTON_BRIDGE_CERT_SHA256", sha256.as_str()),
         ("PROTON_APPROVAL_BASE_URL", "https://approve.example.com"),
-        (
-            "CF_ACCESS_TEAM_DOMAIN",
-            "https://your-team.cloudflareaccess.com",
-        ),
-        ("CF_ACCESS_AUD", "example-audience"),
+        ("CF_ACCESS_TEAM_DOMAIN", TEAM),
+        ("CF_ACCESS_AUD", "the-page"),
         ("PROTON_OWNER_EMAIL", "owner@example.com"),
         ("PROTON_APPROVAL_DIR", dir.to_str().unwrap()),
     ];
@@ -1390,17 +1447,33 @@ async fn the_program_has_the_page_only_with_all_its_settings() {
     let mut env = settings.to_vec();
     env.push(("MCP_READ_ONLY", "false"));
     let (answers, ..) = run_program(program, &env, tool, short_mail()).await;
-    let (_, answer) = answers.expect("it starts");
-    assert!(answer
-        .to_string()
-        .contains("https://approve.example.com/approve/"));
-    let answer = ask_program(
-        program,
-        &env,
-        "GET /approve/x HTTP/1.1\r\nHost: approve.example.com\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert!(answer.starts_with("HTTP/1.1 403") && answer.contains("Only the owner"));
+    let (tools, answer) = answers.expect("it starts");
+    let tools = tools["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 9, "the same tools as in these tests");
+    let link = "https://approve.example.com/approve/";
+    assert!(answer.to_string().contains(link));
+    // The owner is refused, and the log of the program says why.
+    let nobody = Access {
+        team: TEAM.to_string(),
+        published: Arc::default(),
+    };
+    let login = format!("{LOGIN}: {}\r\n", nobody.login(json!({})));
+    for (host, login, status, why) in [
+        ("approve.example.com", "", 403, "no login"),
+        ("typo.example.com", "", 421, "its own host name"),
+        (
+            "approve.example.com",
+            &login,
+            503,
+            "keys of Cloudflare Access did not come",
+        ),
+    ] {
+        let request =
+            format!("GET /approve/x HTTP/1.1\r\nHost: {host}\r\n{login}Connection: close\r\n\r\n");
+        let [answer, log] = ask_program(program, &env, &request).await;
+        assert!(answer.starts_with(&format!("HTTP/1.1 {status}")));
+        assert!(log.contains(why), "{why}");
+    }
     assert_eq!(DEFAULT_BRIDGE_SMTP_PORT, 1025, "as in the README");
     env.remove(7);
     let (answers, code, log) = run_program(program, &env, tool, json!({})).await;

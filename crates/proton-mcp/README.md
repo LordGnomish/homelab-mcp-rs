@@ -38,7 +38,7 @@ Sender, receivers, subject and date of a mail are the same in list, search and g
 ## The approval page
 
 **What it does**
-- It shows the sender and every receiver with address and name, the subject, the whole text, and every attachment with name, size and a link to open it. Exactly that goes out, and to nobody else. Long gaps and characters that nobody sees are marked.
+- It shows the sender and every receiver with address and name, the subject, the whole text, and every attachment with name, size and a link to open it. Exactly that goes out, and to nobody else. Long gaps and characters that nobody sees are marked. `=?` in a subject or a name is refused, because mail programs show another text for it.
 - The address stands first, because the names come from the assistant.
 - Send leads to a second step, "Yes, send to …". You can say no in both steps.
 - You can decide for 30 minutes, at most ten mails wait, and a yes sends once.
@@ -47,7 +47,7 @@ Sender, receivers, subject and date of a mail are the same in list, search and g
 - The audit log has the request, the decision and the result with the id, without receivers and text.
 
 **What Bridge does on its own**
-- It sends the same mail to the same receivers only once in 30 minutes. A second one is called sent, but does not go out.
+- It sends the same text to the same people only once in 30 minutes, also if a name is different. The second mail is called sent, but does not go out.
 - If your Proton account attaches your public key to mails, it does so here too. The page does not show that.
 
 **How to set it up**
@@ -62,7 +62,7 @@ The page is only as safe as the login in front of it. An AI client that is signe
    - Every login in person: turn on independent MFA in the Access settings. Then add your own security key or the fingerprint of your phone at once, in the App Launcher under Account, MFA devices. As long as you have none there, somebody who can read a code in your mail could add their own.
    - In this application choose Authentication, MFA, Custom MFA settings, allow only security key and biometrics, and set the authentication duration to "Require every login". Without this step a login to any other application of your team opens the page without a question. A code by mail is not enough, because the assistant can read your mail.
 3. In Bridge, the connection mode of SMTP has to be STARTTLS, also if IMAP uses SSL.
-4. Set all five settings, and `MCP_READ_ONLY` to `false`. With only some of the five the server does not start.
+4. Set all five settings, and `MCP_READ_ONLY` to `false`. With only some of the five the server does not start. With the compose example write `MCP_READ_ONLY: "false"` into the block of proton-mcp, because in `.env` it lets all twelve servers change things.
 
 | Setting | Value |
 | --- | --- |
@@ -70,7 +70,7 @@ The page is only as safe as the login in front of it. An AI client that is signe
 | `CF_ACCESS_TEAM_DOMAIN` | `https://your-team.cloudflareaccess.com` |
 | `CF_ACCESS_AUD` | the Application Audience (AUD) Tag of the new application |
 | `PROTON_OWNER_EMAIL` | the e-mail address that you sign in with |
-| `PROTON_APPROVAL_DIR` | a folder only for this server, for the mails that wait. The server must be able to write there. `docker-compose.example.yml` sets it |
+| `PROTON_APPROVAL_DIR` | a folder on a local disk, only for this server, for the mails that wait. The server must be able to write there. `docker-compose.example.yml` sets it |
 
 The server checks signature, audience, issuer, time and address of every login itself. It refuses service tokens, every request with an `Authorization` header, and `/mcp` with a login of this application. If it refuses you, its log says why.
 

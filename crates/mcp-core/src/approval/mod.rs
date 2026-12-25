@@ -114,7 +114,7 @@ impl ApprovalHub {
         self.queue(move |queue, now| queue.get(&id, now)).await
     }
 
-    /// What a button does.
+    /// What a button does. An error is for nobody, because the page says what became of the mail.
     async fn carry_out(
         self: Arc<Self>,
         id: String,
@@ -158,9 +158,7 @@ impl ApprovalHub {
                 "the audit log does not answer".to_string(),
             ))
         };
-        let ticket = ticket
-            .unwrap_or_else(slow)
-            .map_err(McpError::before_write)?;
+        let ticket = ticket.unwrap_or_else(slow)?;
         let res = self.outbound.send(mail).await;
         // Without the reason, because it can name a receiver. The page shows it.
         ticket.result(outcome(&res), Value::Null).await;
@@ -205,33 +203,43 @@ async fn not_with_a_login_of_the_page(
 async fn only_the_owner(State(hub): State<Arc<ApprovalHub>>, req: Request, next: Next) -> Response {
     let (headers, host) = (req.headers(), &hub.settings.host);
     let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    // The log gets the reason, because it can also be a wrong setting.
+    let refuse = |status, sentence, why: &str| {
+        tracing::warn!(why, "the approval page has refused a request");
+        page::say(status, sentence)
+    };
     if text(HOST.as_str()).and_then(host_name).as_ref() != Some(host) {
-        return (
-            StatusCode::MISDIRECTED_REQUEST,
-            "The page has its own host name.",
-        )
-            .into_response();
+        let sentence = "The page has its own host name.";
+        return refuse(StatusCode::MISDIRECTED_REQUEST, sentence, sentence);
     }
     let own = format!("https://{host}");
     if headers
         .get(ORIGIN)
         .is_some_and(|origin| origin != own.as_str())
     {
-        return (StatusCode::FORBIDDEN, "This press came from another page.").into_response();
+        let sentence = "This press came from another page.";
+        return refuse(StatusCode::FORBIDDEN, sentence, sentence);
     }
     let login = match text(ACCESS_LOGIN) {
         Some(token) if !headers.contains_key(AUTHORIZATION) => hub.access.check(token).await,
         _ => Err(Refused::Stranger("no login, or an Authorization header")),
     };
     match login {
-        Ok(()) => next.run(req).await,
+        // The time limit of the server is longer, and its answer is empty.
+        Ok(()) => timeout(Duration::from_secs(20), next.run(req))
+            .await
+            .unwrap_or_else(|_| {
+                let sentence =
+                    "The server is too slow. Open the link again to see what became of the mail.";
+                page::say(StatusCode::SERVICE_UNAVAILABLE, sentence)
+            }),
         Err(Refused::Stranger(why)) => {
-            tracing::warn!(why, "a login for the approval page was refused");
-            (StatusCode::FORBIDDEN, "Only the owner can open this page.").into_response()
+            let sentence = "Only the owner can open this page.";
+            refuse(StatusCode::FORBIDDEN, sentence, why)
         }
         Err(Refused::NoKeys) => {
-            let text = "Your login cannot be checked right now. Try again in a minute.";
-            (StatusCode::SERVICE_UNAVAILABLE, text).into_response()
+            let sentence = "Your login cannot be checked right now. Try again in a minute.";
+            page::say(StatusCode::SERVICE_UNAVAILABLE, sentence)
         }
     }
 }
@@ -243,7 +251,7 @@ struct Id {
 
 async fn show(State(hub): State<Arc<ApprovalHub>>, Path(Id { id }): Path<Id>) -> Response {
     let Some(entry) = hub.entry(id).await else {
-        return (StatusCode::NOT_FOUND, "There is no mail with this address.").into_response();
+        return page::say(StatusCode::NOT_FOUND, "There is no mail behind this link.");
     };
     let missing = if entry.open() {
         hub.outbound.missing().await
@@ -266,11 +274,10 @@ async fn file(
     let file = mail.and_then(|mail| STANDARD.decode(&mail.attachments.get(number)?.content).ok());
     match file {
         Some(bytes) => ([(CONTENT_DISPOSITION, "attachment")], bytes).into_response(),
-        None => (
+        None => page::say(
             StatusCode::NOT_FOUND,
             "This file does not wait for you any more.",
-        )
-            .into_response(),
+        ),
     }
 }
 
@@ -283,14 +290,10 @@ async fn on_press(
     State(hub): State<Arc<ApprovalHub>>,
     Path((id, button)): Path<(String, String)>,
     Form(OneTime { csrf }): Form<OneTime>,
-) -> Response {
+) -> Redirect {
     let page = Redirect::to(&format!("/approve/{id}"));
     // In a task of its own: the press goes on if the browser leaves.
-    let done = tokio::spawn(hub.carry_out(id, button, csrf)).await;
-    if let Ok(Err(McpError::Internal(why))) = done {
-        let text = format!("This press did not count: {why}. Open the page again.");
-        return (StatusCode::SERVICE_UNAVAILABLE, text).into_response();
-    }
+    let _ = tokio::spawn(hub.carry_out(id, button, csrf)).await;
     // Whatever happened, the page says what became of the mail. So a second press and a reload say the same.
-    page.into_response()
+    page
 }

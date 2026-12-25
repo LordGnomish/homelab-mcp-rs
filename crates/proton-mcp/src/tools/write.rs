@@ -267,13 +267,13 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
 }
 
 /// Where mails wait for the owner, and the sender if a call names none.
-pub struct Desk {
+pub(crate) struct Desk {
     pub hub: Arc<ApprovalHub>,
     pub default_from: Option<String>,
 }
 
 /// The only tool that has to do with sending. It stores a mail for the owner.
-pub fn register_request_send(reg: &mut ToolRegistry, desk: &Arc<Desk>) {
+pub(crate) fn register_request_send(reg: &mut ToolRegistry, desk: &Arc<Desk>) {
     let people = |what: &str, min: usize| {
         json!({
             "type": "array", "minItems": min, "maxItems": MAX_RECIPIENTS, "description": what,
@@ -281,7 +281,7 @@ pub fn register_request_send(reg: &mut ToolRegistry, desk: &Arc<Desk>) {
                 "type": "object",
                 "properties": {
                     "address": { "type": "string", "description": "Exactly one email address" },
-                    "name": { "type": "string", "description": format!("Optional name, at most {MAX_NAME_LEN} characters, without < > @") }
+                    "name": { "type": "string", "description": format!("Optional name, at most {MAX_NAME_LEN} characters, without < > @ =?") }
                 },
                 "required": ["address"]
             }
@@ -339,6 +339,14 @@ pub fn register_request_send(reg: &mut ToolRegistry, desk: &Arc<Desk>) {
                     body: validate_body(req_str(&args, "body")?)?,
                     attachments: files.map(attachment).collect::<Result<_, _>>()?,
                 };
+                // Bridge cuts such an address, so the mail would come from another one than the page shows.
+                if mail.from.address.matches('+').count() > 1 {
+                    return Err(McpError::Validation("'from' may have only one +".to_string()));
+                }
+                // Bridge writes this into the header as it is, and then a mail program shows another text there.
+                if mail.subject.contains("=?") {
+                    return Err(McpError::Validation("'subject' must not contain =?".to_string()));
+                }
                 desk.hub.request("proton_request_send", mail).await
             })
         },
@@ -346,19 +354,21 @@ pub fn register_request_send(reg: &mut ToolRegistry, desk: &Arc<Desk>) {
 }
 
 fn attachment(file: &Value) -> Result<Attachment, McpError> {
-    let (name, content) = (req_str(file, "filename")?, req_str(file, "content_base64")?);
-    if name.is_empty() || name.contains(|c: char| c.is_control() || c == '/' || c == '\\') {
-        let wrong = "a filename must not be empty or have / \\ or control characters";
+    let name = req_str(file, "filename")?.trim();
+    let wrong = |c: char| c.is_control() || c == '/' || c == '\\';
+    if name.is_empty() || name.contains(wrong) || name.contains("=?") {
+        let wrong = "a filename must not be empty or have / \\ =? or control characters";
         return Err(McpError::Validation(wrong.to_string()));
     }
-    let bytes = STANDARD.decode(content);
-    let bytes = bytes
-        .map_err(|_| McpError::Validation(format!("the content of '{name}' is not base64")))?;
-    Ok(Attachment {
-        name: name.to_string(),
-        size: bytes.len(),
-        content: content.to_string(),
-    })
+    // Many programs write base64 in lines.
+    let content = req_str(file, "content_base64")?.split_whitespace();
+    let content: String = content.collect();
+    if STANDARD.decode(&content).is_err() {
+        let wrong = format!("the content of '{name}' is not base64");
+        return Err(McpError::Validation(wrong));
+    }
+    let name = name.to_string();
+    Ok(Attachment { name, content })
 }
 
 fn req_uid_list(args: &Value, key: &str) -> Result<Vec<i64>, McpError> {

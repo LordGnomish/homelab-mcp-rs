@@ -29,7 +29,7 @@ Put them next to the other settings of each server, with Docker in `docker-compo
 
 Write down what `git rev-parse --short HEAD` says, you need it to go back. Then run `git pull`.
 
-The old version keeps running on its port. Both talk to your real devices, and the calls here only read. For another server than unifi change the name, the two ports and the call.
+The old version keeps running on its port. Both talk to your real devices, and the calls here only read. For another server than unifi change the name, the two ports and the call. With the approval page both versions of proton-mcp show the same waiting mails. That is fine, each of them goes out only once.
 
 ```bash
 docker compose build unifi-mcp

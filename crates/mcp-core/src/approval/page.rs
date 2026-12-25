@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, REFERRER_POLICY};
+use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -17,13 +18,17 @@ use super::queue::{Entry, Mail, Person, State};
 /// page that the browser had kept is loaded again, because it can be out of date.
 const REST: &str = r#"(()=>{let t;const b=document.querySelectorAll("button"),rest=()=>{b.forEach(x=>x.disabled=true);clearTimeout(t);t=setTimeout(()=>b.forEach(x=>x.disabled=false),1000)};rest();b.forEach(x=>x.form.addEventListener("pointerdown",()=>{if(x.disabled)rest()}));addEventListener("focus",rest);document.addEventListener("visibilitychange",rest);addEventListener("pageshow",e=>{if(e.persisted)location.reload()})})()"#;
 
+/// The last Yes has room above and below it. So it stands far from every button of the first step, on a page that fits
+/// on the screen and also at the end of a long one.
 const STYLE: &str = "body{font:1rem/1.5 sans-serif;max-width:40rem;margin:1rem auto;padding:0 1rem;overflow-wrap:anywhere}
 h1{font-size:1.5rem}
-pre{font:inherit;white-space:pre-wrap;overflow:hidden;border:1px solid #888;padding:.75rem}
+pre,bdi{white-space:pre-wrap}
+pre{font:inherit;overflow:hidden;border:1px solid #888;padding:.75rem}
 .problem{border-left:4px solid #b00;padding-left:.75rem}
+form{margin-top:2.5rem}
 button{font:inherit;display:block;min-height:3rem;min-width:9rem;padding:.6rem 1rem;margin:0 0 2.5rem}
 button:disabled{pointer-events:none}
-.far{margin-top:10rem}";
+.far{margin:10rem 0 15rem}";
 
 /// Nothing runs and nothing is loaded except the script above, and no other page can show this one inside of it.
 static RULES: LazyLock<String> = LazyLock::new(|| {
@@ -32,6 +37,15 @@ static RULES: LazyLock<String> = LazyLock::new(|| {
 });
 
 pub fn show(entry: &Entry, missing: Option<String>, now: u64) -> Response {
+    answer(StatusCode::OK, html(entry, missing, now))
+}
+
+/// Only a sentence. As plain text a phone shows it in letters that nobody can read.
+pub fn say(status: StatusCode, sentence: &str) -> Response {
+    answer(status, head("", sentence) + END)
+}
+
+fn answer(status: StatusCode, html: String) -> Response {
     let headers = [
         (CONTENT_SECURITY_POLICY, RULES.as_str()),
         // Nobody on the way may change the page. Cloudflare would replace the addresses in it.
@@ -39,19 +53,33 @@ pub fn show(entry: &Entry, missing: Option<String>, now: u64) -> Response {
         // Not `no-referrer`, because then a press does not say that it comes from this page.
         (REFERRER_POLICY, "same-origin"),
     ];
-    (headers, Html(html(entry, missing, now))).into_response()
+    (status, headers, Html(html)).into_response()
 }
 
-fn html(entry: &Entry, missing: Option<String>, now: u64) -> String {
-    let time = match entry.expires().saturating_sub(now).div_ceil(60) {
-        0 | 1 => "You can decide for less than a minute.".to_string(),
-        minutes => format!("You can decide for another {minutes} minutes."),
+fn head(again: &str, title: &str) -> String {
+    format!("<!DOCTYPE html>
+<html lang=\"en\" translate=\"no\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">{again}<title>Mail</title>
+<style>{STYLE}</style></head><body>
+<h1>{title}</h1>
+")
+}
+
+const END: &str = "</body></html>\n";
+
+pub(super) fn html(entry: &Entry, missing: Option<String>, now: u64) -> String {
+    let time = match entry.expires().saturating_sub(now) as usize / 60 {
+        0 => "You can decide for less than a minute.".to_string(),
+        minutes => format!("You can decide for another {}.", count(minutes, "minute")),
     };
     let (title, text) = match entry.state {
         State::Waiting => ("Send this mail?", time.as_str()),
         State::Confirm => ("Really send it?", time.as_str()),
         State::Sending => ("It is being sent", "This page looks again by itself."),
-        State::Sent => ("Sent", "The mail went out once."),
+        // It says yes to the second one too, so nobody here knows more.
+        State::Sent => (
+            "Sent",
+            "Bridge has taken the mail. It sends the same text to the same people only once in 30 minutes.",
+        ),
         State::Rejected => ("Nothing was sent", "You said no."),
         State::Expired => ("Nothing was sent", "The time to decide is over."),
         State::NotCertain => (
@@ -63,12 +91,7 @@ fn html(entry: &Entry, missing: Option<String>, now: u64) -> String {
         State::Sending => "<meta http-equiv=\"refresh\" content=\"2\">",
         _ => "",
     };
-    let mut page = format!("<!DOCTYPE html>
-<html lang=\"en\" translate=\"no\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">{again}<title>Mail</title>
-<style>{STYLE}</style></head><body>
-<h1>{title}</h1>
-<p>{text}</p>
-");
+    let mut page = head(again, title) + &format!("<p>{text}</p>\n");
     let problem = missing.unwrap_or_else(|| entry.problem.clone());
     if !problem.is_empty() {
         let problem = plain(&problem);
@@ -83,7 +106,7 @@ fn html(entry: &Entry, missing: Option<String>, now: u64) -> String {
     if let Some(mail) = &entry.mail {
         page += &shown(entry, mail);
     }
-    page + "</body></html>\n"
+    page + END
 }
 
 fn shown(entry: &Entry, mail: &Mail) -> String {
@@ -112,7 +135,9 @@ fn shown(entry: &Entry, mail: &Mail) -> String {
         plain(&mail.body)
     );
     for (number, file) in mail.attachments.iter().enumerate() {
-        let (name, size) = (plain(&file.name), count(file.size, "byte"));
+        // In base64 four letters stand for three bytes.
+        let size = file.content.len() / 4 * 3 - file.content.matches('=').count();
+        let (name, size) = (plain(&file.name), count(size, "byte"));
         out += &if entry.open() {
             let link = format!("/approve/{}/files/{number}", entry.id);
             format!("<p>Attachment: <a href=\"{link}\" download=\"{}\"><bdi>{name}</bdi></a>, {size}</p>\n", escaped(&file.name))
@@ -129,7 +154,7 @@ fn shown(entry: &Entry, mail: &Mail) -> String {
     out
 }
 
-/// The Yes stands far below everything that could be pressed on the page before, and the No where Send was.
+/// The No stands where Send was, and the Yes far below everything that could be pressed on the page before.
 fn buttons(entry: &Entry, mail: &Mail) -> String {
     let button = |class: &str, action: &str, value: &str, text: &str| {
         format!("<form class=\"{class}\" method=\"post\" action=\"/approve/{}/{action}\"><input type=\"hidden\" name=\"csrf\" value=\"{value}\"><button>{text}</button></form>\n", entry.id)
@@ -196,8 +221,10 @@ pub(super) fn plain(text: &str) -> String {
         let lines = all.matches('\n').count();
         let blanks = all.chars().count() - lines;
         if lines > 2 || blanks > 3 {
+            // What starts on a new line does so here too, otherwise nobody could read a list.
+            let line = if lines > 0 { "\n" } else { "" };
             let (lines, blanks) = (count(lines, "line break"), count(blanks, "blank"));
-            return format!("<mark>[gap: {lines}, {blanks}]</mark>");
+            return format!("{line}<mark>[gap: {lines}, {blanks}]</mark>");
         }
         // Everybody sees the blanks of normal texts.
         let normal = |c| " \n\t\u{a0}\u{202f}\u{3000}".contains(c);

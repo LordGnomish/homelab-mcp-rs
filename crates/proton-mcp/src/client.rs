@@ -31,7 +31,7 @@ pub struct DraftRequest<'a> {
 pub struct ProtonClient {
     config: ProtonConfig,
     tls_config: Arc<ClientConfig>,
-    audit: AuditLogger,
+    pub(crate) audit: AuditLogger,
 }
 
 impl ProtonClient {

@@ -266,7 +266,7 @@ impl AuditLogger {
         let stored = stored.await.unwrap_or_else(|e| Err(io::Error::other(e)));
         let mut ticket = stored.map_err(|e| {
             tracing::error!(service = %self.service, tool, error = %e, "write refused, its audit line was not stored");
-            McpError::Internal(format!("audit log cannot be stored, nothing was sent: {e}"))
+            McpError::NotSent(format!("the audit log cannot be stored: {e}"))
         })?;
         // From here on the tool can send its write.
         ticket.if_cut = Some((

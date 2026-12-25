@@ -291,12 +291,14 @@ pub fn validate_message_id(field: &str, value: &str) -> Result<String, McpError>
     Ok(trimmed.to_string())
 }
 
-/// Validate a display name. It must not look like an address, because the owner decides by the address.
+/// Validate a display name. It must not look like an address, because the owner decides by the address. And it must not
+/// start an encoded word (RFC 2047): Bridge writes one into the header as it is, and then a mail program shows another
+/// text there.
 pub fn validate_name(field: &str, name: &str) -> Result<String, McpError> {
-    let wrong = |c: char| c.is_control() || "<>@".contains(c);
-    if name.chars().any(wrong) || name.chars().count() > MAX_NAME_LEN {
+    let wrong = |c: char| c.is_control() || "<>@\u{ff20}\u{fe6b}".contains(c);
+    if name.contains(wrong) || name.contains("=?") || name.chars().count() > MAX_NAME_LEN {
         return Err(McpError::Validation(format!(
-            "a name in '{field}' must have at most {MAX_NAME_LEN} characters, without < > @ and line breaks"
+            "a name in '{field}' must have at most {MAX_NAME_LEN} characters, without < > @ =? and line breaks"
         )));
     }
     Ok(name.trim().to_string())
@@ -406,6 +408,7 @@ pub fn build_mail(mail: &Mail, in_reply_to: Option<String>) -> String {
     let people = |list: &[Person]| list.iter().map(mailbox).collect::<Vec<_>>().join(",\r\n ");
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let (nanos, process) = (now.unwrap_or_default().as_nanos(), std::process::id());
+    let domain = mail.from.address.split('@').next_back().unwrap_or_default();
     let mut out = format!(
         "From: {}\r\nTo: {}\r\n",
         mailbox(&mail.from),
@@ -416,7 +419,7 @@ pub fn build_mail(mail: &Mail, in_reply_to: Option<String>) -> String {
     }
     out += &format!("Subject: {}\r\n", encoded(&mail.subject));
     out += &format!("Date: {}\r\n", utc_now_rfc2822());
-    out += &format!("Message-ID: <{nanos:x}.{process}@proton-mcp.local>\r\n");
+    out += &format!("Message-ID: <{nanos:x}.{process}@{domain}>\r\n");
     if let Some(id) = in_reply_to {
         out += &format!("In-Reply-To: {id}\r\nReferences: {id}\r\n");
     }

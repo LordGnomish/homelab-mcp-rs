@@ -740,6 +740,18 @@ pub fn empty_dir(name: &str) -> PathBuf {
     dir
 }
 
+/// Like a broken disk: nothing in this folder can be read or written, until the same call comes once more.
+pub fn break_or_repair(dir: &Path) {
+    let away = dir.with_extension("away");
+    if away.exists() {
+        std::fs::remove_file(dir).unwrap();
+        std::fs::rename(away, dir).unwrap();
+    } else {
+        std::fs::rename(dir, away).unwrap();
+        std::fs::write(dir, "").unwrap();
+    }
+}
+
 /// Runs openssl and returns its output, for example a new key. No key stands in the repository.
 pub fn openssl(args: &[&str]) -> Vec<u8> {
     let run = std::process::Command::new("openssl").args(args).output();

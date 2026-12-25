@@ -30,9 +30,8 @@ const TOLERANCE: u64 = 60;
 
 type Key = RsaPublicKeyComponents<Vec<u8>>;
 
-#[derive(Debug, PartialEq)]
 pub enum Refused {
-    /// Not the owner's login. The log gets the reason, because it can also be a wrong setting.
+    /// Not the owner's login, and why.
     Stranger(&'static str),
     /// Nobody can be checked right now. This says nothing about the login.
     NoKeys,
@@ -139,8 +138,8 @@ impl Access {
         keys.get(id).filter(|_| loaded.elapsed() < limit).cloned()
     }
 
-    /// Loads the keys, at most once a minute. A second request waits for the first one. Says whether the last download
-    /// has worked.
+    /// Loads the keys, at most once a minute, or every five seconds as long as it does not work. A second request waits
+    /// for the first one. Says whether the last download has worked.
     async fn load(&self) -> bool {
         let mut last = self.download.lock().await;
         if Instant::now() < last.0 {
