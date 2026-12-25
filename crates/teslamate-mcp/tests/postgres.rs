@@ -528,6 +528,20 @@ async fn drain_rejects_incomplete_stale_overlapping_and_invalid_data() {
                 "UPDATE states SET end_date = '2026-01-31 13:00' WHERE start_date = '2026-01-31 11:00'",
                 1,
             ),
+            (
+                "fully covered end-before-start connectivity",
+                "INSERT INTO states (car_id, state, start_date, end_date) VALUES (2, 'online', '2026-01-30 10:00', '2026-01-30 09:00');
+                 INSERT INTO drives (id, car_id, start_date, end_date) VALUES (99, 2, '2026-01-30 09:00', NULL)",
+                2,
+            ),
+            (
+                "fully covered overlapping connectivity",
+                "INSERT INTO states (car_id, state, start_date, end_date) VALUES
+                    (2, 'asleep', '2026-01-30 10:00', '2026-01-30 11:00'),
+                    (2, 'online', '2026-01-30 10:30', '2026-01-30 12:00');
+                 INSERT INTO charging_processes (id, car_id, start_date, end_date) VALUES (99, 2, '2026-01-30 09:00', NULL)",
+                2,
+            ),
         ] {
             reset_drain_fixture(&fixture.admin).await;
             sqlx::raw_sql(mutation)
@@ -600,13 +614,13 @@ async fn drain_classifies_actual_activity_intervals_including_open() {
                 reset_drain_fixture(&fixture.admin).await;
                 let activity_sql = match table {
                     "drives" => {
-                        "INSERT INTO drives (id, car_id, start_date, end_date) VALUES (99, 2, '2026-01-30 10:29:59', $1::timestamp)"
+                        "INSERT INTO drives (id, car_id, start_date, end_date) VALUES (99, 2, '2026-01-30 10:30', $1::timestamp)"
                     }
                     "charging_processes" => {
-                        "INSERT INTO charging_processes (id, car_id, start_date, end_date) VALUES (99, 2, '2026-01-30 10:29:59', $1::timestamp)"
+                        "INSERT INTO charging_processes (id, car_id, start_date, end_date) VALUES (99, 2, '2026-01-30 10:30', $1::timestamp)"
                     }
                     "updates" => {
-                        "INSERT INTO updates (id, car_id, start_date, end_date) VALUES (99, 2, '2026-01-30 10:29:59', $1::timestamp)"
+                        "INSERT INTO updates (id, car_id, start_date, end_date) VALUES (99, 2, '2026-01-30 10:30', $1::timestamp)"
                     }
                     _ => unreachable!(),
                 };
@@ -640,6 +654,45 @@ async fn drain_classifies_actual_activity_intervals_including_open() {
                 );
             }
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn drain_uses_subsecond_half_open_activity_boundaries() {
+    let Some(url) = test_admin_url() else {
+        return;
+    };
+    with_fixture(url, |fixture| async move {
+        let registry = registry(&fixture.runtime_url);
+        reset_drain_fixture(&fixture.admin).await;
+        sqlx::raw_sql(
+            "INSERT INTO drives (id, car_id, start_date, end_date) VALUES
+                (99, 2, '2026-01-30 10:30:00.500000', '2026-01-30 10:30:01.500000');
+             INSERT INTO states (car_id, state, start_date, end_date) VALUES
+                (2, 'online', '2026-01-30 10:00', '2026-01-30 11:00');
+             INSERT INTO positions (car_id, date, battery_level) VALUES
+                (2, '2026-01-30 10:00', 40),
+                (2, '2026-01-30 10:30:00.499999', 38),
+                (2, '2026-01-30 10:30:00.500000', 99),
+                (2, '2026-01-30 10:30:01.500000', 37),
+                (2, '2026-01-30 10:59:59', 36);",
+        )
+        .execute(&fixture.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            drain(&registry, 2).await.unwrap(),
+            expected_drain(
+                2,
+                json!([{
+                    "state": "online",
+                    "intervals": 2,
+                    "total_hours": (3599.0 / 3600.0),
+                    "battery_loss_pct": 3,
+                }]),
+            )
+        );
     })
     .await;
 }
@@ -688,11 +741,11 @@ async fn drain_unions_simultaneous_activity_types() {
         reset_drain_fixture(&fixture.admin).await;
         sqlx::raw_sql(
             "INSERT INTO drives (id, car_id, start_date, end_date)
-                VALUES (99, 2, '2026-01-30 10:29:59', '2026-01-30 11:00');
+                VALUES (99, 2, '2026-01-30 10:30', '2026-01-30 11:00');
              INSERT INTO charging_processes (id, car_id, start_date, end_date)
-                VALUES (99, 2, '2026-01-30 10:29:59', '2026-01-30 11:00');
+                VALUES (99, 2, '2026-01-30 10:30', '2026-01-30 11:00');
              INSERT INTO updates (id, car_id, start_date, end_date)
-                VALUES (99, 2, '2026-01-30 10:29:59', '2026-01-30 11:00');",
+                VALUES (99, 2, '2026-01-30 10:30', '2026-01-30 11:00');",
         )
         .execute(&fixture.admin)
         .await

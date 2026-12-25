@@ -595,8 +595,8 @@ impl ToolHandler for GetVampireDrainTool {
             name: "get_vampire_drain".to_string(),
             description: concat!(
                 "Analyze drain over the past N days (1..=365), clipped to the requested window. ",
-                "Connectivity states are split around actual drive, charging, and update intervals; ",
-                "activity starts one second after its start_date and open activity continues to evaluation time. ",
+                "Connectivity states are split around actual half-open drive, charging, and update intervals; ",
+                "open activity continues to evaluation time and zero-length activity is a no-op. ",
                 "battery_loss_pct is signed net percentage points: positive is loss and negative is gain. ",
                 "Each remaining half-open segment needs distinct samples inside it, at most 15 minutes from ",
                 "both boundaries, ordered by timestamp and position id. Invalid intervals, overlapping states, ",
@@ -640,7 +640,7 @@ impl ToolHandler for GetVampireDrainTool {
             activity_intervals AS (
                 SELECT
                     a.car_id,
-                    a.start_date + INTERVAL '1 second' AS start_date,
+                    a.start_date,
                     LEAST(COALESCE(a.end_date, w.evaluated_at), w.evaluated_at) AS end_date
                 FROM activities a
                 CROSS JOIN bounds w
@@ -666,22 +666,39 @@ impl ToolHandler for GetVampireDrainTool {
                   )
                 GROUP BY a.car_id
             ),
+            connectivity_issues AS (
+                SELECT
+                    s.car_id,
+                    BOOL_OR(
+                        (s.end_date IS NOT NULL AND s.end_date < s.start_date)
+                        OR s.end_date > w.evaluated_at
+                        OR EXISTS (
+                            SELECT 1
+                            FROM states other
+                            WHERE other.car_id = s.car_id
+                              AND other.id <> s.id
+                              AND other.start_date < LEAST(COALESCE(s.end_date, w.evaluated_at), w.evaluated_at)
+                              AND COALESCE(other.end_date, w.evaluated_at) > GREATEST(s.start_date, w.window_start)
+                        )
+                    ) AS has_invalid_connectivity
+                FROM states s
+                CROSS JOIN bounds w
+                WHERE s.car_id = $1
+                  AND s.state IN ('asleep', 'online')
+                  AND s.start_date < w.evaluated_at
+                  AND (
+                      s.start_date >= w.window_start
+                      OR COALESCE(s.end_date, w.evaluated_at) > w.window_start
+                  )
+                GROUP BY s.car_id
+            ),
             parked AS (
                 SELECT
                     s.id,
                     s.car_id,
                     s.state::text AS state,
                     GREATEST(s.start_date, w.window_start) AS effective_start,
-                    LEAST(COALESCE(s.end_date, w.evaluated_at), w.evaluated_at) AS effective_end,
-                    COALESCE(s.end_date > w.evaluated_at, FALSE) AS has_future_end,
-                    EXISTS (
-                        SELECT 1
-                        FROM states other
-                        WHERE other.car_id = s.car_id
-                          AND other.id <> s.id
-                          AND other.start_date < LEAST(COALESCE(s.end_date, w.evaluated_at), w.evaluated_at)
-                          AND COALESCE(other.end_date, w.evaluated_at) > GREATEST(s.start_date, w.window_start)
-                    ) AS has_overlap
+                    LEAST(COALESCE(s.end_date, w.evaluated_at), w.evaluated_at) AS effective_end
                 FROM states s
                 CROSS JOIN bounds w
                 WHERE s.car_id = $1
@@ -694,8 +711,6 @@ impl ToolHandler for GetVampireDrainTool {
                     p.id,
                     p.car_id,
                     p.state,
-                    p.has_future_end,
-                    p.has_overlap,
                     b.boundary
                 FROM parked p
                 CROSS JOIN LATERAL (
@@ -721,8 +736,6 @@ impl ToolHandler for GetVampireDrainTool {
                     pb.id,
                     pb.car_id,
                     pb.state,
-                    pb.has_future_end,
-                    pb.has_overlap,
                     pb.boundary AS segment_start,
                     LEAD(pb.boundary) OVER (PARTITION BY pb.id ORDER BY pb.boundary) AS segment_end
                 FROM parked_boundaries pb
@@ -734,8 +747,6 @@ impl ToolHandler for GetVampireDrainTool {
                     (EXTRACT(EPOCH FROM (s.segment_end - s.segment_start)) / 3600.0)::double precision AS hours,
                     start_sample.battery_level AS start_battery_level,
                     end_sample.battery_level AS end_battery_level,
-                    s.has_future_end,
-                    s.has_overlap,
                     COALESCE(start_sample.date > s.segment_start + INTERVAL '15 minutes', TRUE) AS start_sample_stale,
                     COALESCE(end_sample.date < s.segment_end - INTERVAL '15 minutes', TRUE) AS end_sample_stale,
                     COALESCE(end_sample.date <= start_sample.date, TRUE) AS insufficient_samples,
@@ -773,13 +784,11 @@ impl ToolHandler for GetVampireDrainTool {
             SELECT * FROM segment_rows
             UNION ALL
             SELECT
-                'issue' AS row_kind,
+                'activity_issue' AS row_kind,
                 NULL::text AS state,
                 NULL::double precision AS hours,
                 NULL::smallint AS start_battery_level,
                 NULL::smallint AS end_battery_level,
-                FALSE AS has_future_end,
-                FALSE AS has_overlap,
                 FALSE AS start_sample_stale,
                 FALSE AS end_sample_stale,
                 FALSE AS insufficient_samples,
@@ -787,6 +796,20 @@ impl ToolHandler for GetVampireDrainTool {
                 NULL::bigint AS id
             FROM activity_issues i
             WHERE i.has_invalid_activity
+            UNION ALL
+            SELECT
+                'connectivity_issue' AS row_kind,
+                NULL::text AS state,
+                NULL::double precision AS hours,
+                NULL::smallint AS start_battery_level,
+                NULL::smallint AS end_battery_level,
+                FALSE AS start_sample_stale,
+                FALSE AS end_sample_stale,
+                FALSE AS insufficient_samples,
+                NULL::timestamp AS segment_start,
+                NULL::bigint AS id
+            FROM connectivity_issues c
+            WHERE c.has_invalid_connectivity
             ORDER BY row_kind ASC, segment_start ASC, id ASC
             "#,
         )
@@ -802,17 +825,14 @@ impl ToolHandler for GetVampireDrainTool {
             let row_kind = row
                 .try_get::<String, _>("row_kind")
                 .map_err(|_| invalid_data("drain classification row"))?;
-            if row_kind == "issue" {
+            if row_kind == "activity_issue" {
                 return Err(invalid_data("drive, charging, or update interval"));
+            }
+            if row_kind == "connectivity_issue" {
+                return Err(invalid_data("connectivity interval"));
             }
             if row_kind != "segment" {
                 return Err(invalid_data("drain classification row"));
-            }
-            if required_flag(&row, "has_future_end")? {
-                return Err(invalid_data("future parked interval end"));
-            }
-            if required_flag(&row, "has_overlap")? {
-                return Err(invalid_data("overlapping vehicle activity"));
             }
             if required_flag(&row, "start_sample_stale")?
                 || required_flag(&row, "end_sample_stale")?
