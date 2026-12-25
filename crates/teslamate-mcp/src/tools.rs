@@ -99,10 +99,15 @@ fn interval_hours(row: &PgRow) -> Result<f64, McpError> {
         .try_get::<Option<f64>, _>("hours")
         .map_err(|_| invalid_data(field))?
         .ok_or_else(|| invalid_data(field))?;
-    if !hours.is_finite() || hours < 0.0 {
+    if !hours.is_finite() || hours <= 0.0 {
         return Err(invalid_data(field));
     }
     Ok(hours)
+}
+
+fn required_flag(row: &PgRow, column: &str) -> Result<bool, McpError> {
+    row.try_get::<bool, _>(column)
+        .map_err(|_| invalid_data(column))
 }
 
 // 1. list_cars
@@ -530,19 +535,25 @@ impl ToolHandler for GetEfficiencyStatsTool {
 
         let row = sqlx::query(
             r#"
+            WITH clock AS (
+                SELECT COALESCE($3::timestamptz, NOW()) AT TIME ZONE 'UTC' AS evaluated_at
+            )
             SELECT
                 COUNT(*)::bigint AS drive_count,
                 COALESCE(SUM(distance), 0)::double precision AS total_km,
                 COALESCE(SUM(start_rated_range_km - end_rated_range_km), 0)::double precision AS rated_range_used_km,
                 AVG(outside_temp_avg)::double precision AS avg_outside_temp_c
             FROM drives
+            CROSS JOIN clock
             WHERE car_id = $1
-              AND start_date >= NOW() - make_interval(days => $2)
+              AND start_date >= clock.evaluated_at - make_interval(days => $2)
+              AND start_date <= clock.evaluated_at
               AND distance > 0.5
             "#,
         )
         .bind(car_id)
         .bind(days)
+        .bind(self.0.evaluation_time_utc())
         .fetch_one(self.0.pool())
         .await
         .map_err(map_db_err)?;
@@ -583,10 +594,11 @@ impl ToolHandler for GetVampireDrainTool {
         ToolDefinition {
             name: "get_vampire_drain".to_string(),
             description: concat!(
-                "Analyze parked/standby vampire drain over the past N days (1..=365). ",
-                "battery_loss_pct is percentage points between the last position at or before ",
-                "each interval start and the latest position after that start and at or before ",
-                "its end. Missing or invalid positions, battery levels, and intervals are errors."
+                "Analyze parked/standby drain over the past N days (1..=365), clipped to the requested window. ",
+                "battery_loss_pct is signed net percentage points: positive is loss and negative is gain. ",
+                "Each half-open parked interval needs distinct samples inside that interval, at most 15 minutes ",
+                "from both boundaries, ordered by timestamp and position id. Overlapping activity, future interval ",
+                "ends, stale or missing samples, and invalid battery levels or intervals are errors."
             )
             .to_string(),
             input_schema: json!({
@@ -607,43 +619,93 @@ impl ToolHandler for GetVampireDrainTool {
 
         let rows = sqlx::query(
             r#"
+            WITH clock AS (
+                SELECT COALESCE($3::timestamptz, NOW()) AT TIME ZONE 'UTC' AS evaluated_at
+            ),
+            bounds AS (
+                SELECT
+                    evaluated_at,
+                    evaluated_at - make_interval(days => $2) AS window_start
+                FROM clock
+            ),
+            parked AS (
+                SELECT
+                    s.id,
+                    s.car_id,
+                    s.state::text AS state,
+                    GREATEST(s.start_date, w.window_start) AS effective_start,
+                    LEAST(COALESCE(s.end_date, w.evaluated_at), w.evaluated_at) AS effective_end,
+                    COALESCE(s.end_date > w.evaluated_at, FALSE) AS has_future_end,
+                    EXISTS (
+                        SELECT 1
+                        FROM states other
+                        WHERE other.car_id = s.car_id
+                          AND other.id <> s.id
+                          AND other.start_date < LEAST(COALESCE(s.end_date, w.evaluated_at), w.evaluated_at)
+                          AND COALESCE(other.end_date, w.evaluated_at) > GREATEST(s.start_date, w.window_start)
+                    ) AS has_overlap
+                FROM states s
+                CROSS JOIN bounds w
+                WHERE s.car_id = $1
+                  AND s.state IN ('asleep', 'online')
+                  AND s.start_date < w.evaluated_at
+                  AND COALESCE(s.end_date, w.evaluated_at) > w.window_start
+            )
             SELECT
-                s.state::text AS state,
-                (EXTRACT(EPOCH FROM (COALESCE(s.end_date, NOW()) - s.start_date)) / 3600.0)::double precision AS hours,
-                start_position.battery_level AS start_battery_level,
-                end_position.battery_level AS end_battery_level
-            FROM states s
+                p.state,
+                (EXTRACT(EPOCH FROM (p.effective_end - p.effective_start)) / 3600.0)::double precision AS hours,
+                start_sample.battery_level AS start_battery_level,
+                end_sample.battery_level AS end_battery_level,
+                p.has_future_end,
+                p.has_overlap,
+                COALESCE(start_sample.date > p.effective_start + INTERVAL '15 minutes', TRUE) AS start_sample_stale,
+                COALESCE(end_sample.date < p.effective_end - INTERVAL '15 minutes', TRUE) AS end_sample_stale,
+                COALESCE(end_sample.date <= start_sample.date, TRUE) AS insufficient_samples
+            FROM parked p
             LEFT JOIN LATERAL (
-                SELECT p.battery_level
-                FROM positions p
-                WHERE p.car_id = s.car_id
-                  AND p.date <= s.start_date
-                ORDER BY p.date DESC
+                SELECT pos.date, pos.battery_level
+                FROM positions pos
+                WHERE pos.car_id = p.car_id
+                  AND pos.date >= p.effective_start
+                  AND pos.date < p.effective_end
+                ORDER BY pos.date ASC, pos.id ASC
                 LIMIT 1
-            ) start_position ON TRUE
+            ) start_sample ON TRUE
             LEFT JOIN LATERAL (
-                SELECT p.battery_level
-                FROM positions p
-                WHERE p.car_id = s.car_id
-                  AND p.date > s.start_date
-                  AND p.date <= COALESCE(s.end_date, NOW())
-                ORDER BY p.date DESC
+                SELECT pos.date, pos.battery_level
+                FROM positions pos
+                WHERE pos.car_id = p.car_id
+                  AND pos.date >= p.effective_start
+                  AND pos.date < p.effective_end
+                ORDER BY pos.date DESC, pos.id DESC
                 LIMIT 1
-            ) end_position ON TRUE
-            WHERE s.car_id = $1
-              AND s.start_date >= NOW() - make_interval(days => $2)
-              AND s.state IN ('asleep', 'online')
-            ORDER BY s.start_date ASC, s.state::text ASC
+            ) end_sample ON TRUE
+            ORDER BY p.effective_start ASC, p.id ASC
             "#,
         )
         .bind(car_id)
         .bind(days)
+        .bind(self.0.evaluation_time_utc())
         .fetch_all(self.0.pool())
         .await
         .map_err(map_db_err)?;
 
         let mut totals: BTreeMap<String, DrainTotal> = BTreeMap::new();
         for row in rows {
+            if required_flag(&row, "has_future_end")? {
+                return Err(invalid_data("future parked interval end"));
+            }
+            if required_flag(&row, "has_overlap")? {
+                return Err(invalid_data("overlapping vehicle activity"));
+            }
+            if required_flag(&row, "start_sample_stale")?
+                || required_flag(&row, "end_sample_stale")?
+            {
+                return Err(invalid_data("stale parked boundary sample"));
+            }
+            if required_flag(&row, "insufficient_samples")? {
+                return Err(invalid_data("distinct parked boundary samples"));
+            }
             let state = row
                 .try_get::<String, _>("state")
                 .map_err(|_| invalid_data("parked state"))?;
@@ -683,7 +745,12 @@ impl ToolHandler for GetVampireDrainTool {
             })
             .collect();
 
-        Ok(json!({ "car_id": car_id, "days": days, "parked_states": breakdown }))
+        Ok(json!({
+            "car_id": car_id,
+            "days": days,
+            "battery_loss_semantics": "signed_net_percentage_points",
+            "parked_states": breakdown,
+        }))
     }
 }
 
@@ -716,13 +783,19 @@ impl ToolHandler for GetMonthlySummaryTool {
 
         let rows = sqlx::query(
             r#"
-            WITH drive_m AS (
+            WITH clock AS (
+                SELECT COALESCE($3::timestamptz, NOW()) AT TIME ZONE 'UTC' AS evaluated_at
+            ),
+            drive_m AS (
                 SELECT
                     to_char(date_trunc('month', start_date), 'YYYY-MM') AS month,
                     COUNT(*)::bigint AS drives,
                     COALESCE(SUM(distance), 0)::double precision AS km_driven
                 FROM drives
-                WHERE car_id = $1 AND start_date >= NOW() - make_interval(months => $2)
+                CROSS JOIN clock
+                WHERE car_id = $1
+                  AND start_date >= clock.evaluated_at - make_interval(months => $2)
+                  AND start_date <= clock.evaluated_at
                 GROUP BY 1
             ),
             charge_m AS (
@@ -732,7 +805,10 @@ impl ToolHandler for GetMonthlySummaryTool {
                     COALESCE(SUM(charge_energy_added), 0)::double precision AS kwh_added,
                     COALESCE(SUM(cost), 0)::double precision AS total_cost
                 FROM charging_processes
-                WHERE car_id = $1 AND start_date >= NOW() - make_interval(months => $2)
+                CROSS JOIN clock
+                WHERE car_id = $1
+                  AND start_date >= clock.evaluated_at - make_interval(months => $2)
+                  AND start_date <= clock.evaluated_at
                 GROUP BY 1
             )
             SELECT
@@ -749,6 +825,7 @@ impl ToolHandler for GetMonthlySummaryTool {
         )
         .bind(car_id)
         .bind(months)
+        .bind(self.0.evaluation_time_utc())
         .fetch_all(self.0.pool())
         .await
         .map_err(map_db_err)?;
@@ -894,8 +971,9 @@ impl ToolHandler for GetTeslamateHealthTool {
             name: "get_teslamate_health".to_string(),
             description: concat!(
                 "Return TeslaMate DB health, row counts, and latest timestamps. ",
-                "can_change_data reports direct role privileges for DML or DDL, ",
-                "independently of the read-only transaction setting."
+                "can_change_data is a narrow diagnostic of direct role DML, table ownership/DDL, ",
+                "and database/schema CREATE privileges, independently of transaction read-only mode. ",
+                "It is not comprehensive proof of database read-only enforcement."
             )
             .to_string(),
             input_schema: json!({ "type": "object", "properties": {} }),

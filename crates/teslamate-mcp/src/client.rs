@@ -12,6 +12,7 @@ use sqlx::{PgPool, Row};
 pub struct TeslaMateClient {
     pool: PgPool,
     statement_timeout_ms: u64,
+    evaluation_time_utc: Option<String>,
 }
 
 impl TeslaMateClient {
@@ -48,6 +49,35 @@ impl TeslaMateClient {
         statement_timeout_ms: u64,
         max_connections: u32,
     ) -> Result<Self, McpError> {
+        Self::from_url_internal(database_url, statement_timeout_ms, max_connections, None)
+    }
+
+    pub fn from_url_with_evaluation_time(
+        database_url: &str,
+        statement_timeout_ms: u64,
+        max_connections: u32,
+        evaluation_time_utc: &str,
+    ) -> Result<Self, McpError> {
+        let evaluation_time_utc = evaluation_time_utc.trim();
+        if evaluation_time_utc.is_empty() {
+            return Err(McpError::Config(
+                "evaluation time must not be empty".to_string(),
+            ));
+        }
+        Self::from_url_internal(
+            database_url,
+            statement_timeout_ms,
+            max_connections,
+            Some(evaluation_time_utc.to_string()),
+        )
+    }
+
+    fn from_url_internal(
+        database_url: &str,
+        statement_timeout_ms: u64,
+        max_connections: u32,
+        evaluation_time_utc: Option<String>,
+    ) -> Result<Self, McpError> {
         let timeout_str = statement_timeout_ms.to_string();
         let options = PgConnectOptions::from_str(database_url)
             .map_err(|e| McpError::Config(format!("Invalid TESLAMATE_DATABASE_URL: {e}")))?
@@ -64,6 +94,7 @@ impl TeslaMateClient {
         Ok(Self {
             pool,
             statement_timeout_ms,
+            evaluation_time_utc,
         })
     }
 
@@ -73,6 +104,10 @@ impl TeslaMateClient {
 
     pub fn statement_timeout_ms(&self) -> u64 {
         self.statement_timeout_ms
+    }
+
+    pub fn evaluation_time_utc(&self) -> Option<&str> {
+        self.evaluation_time_utc.as_deref()
     }
 
     pub async fn db_health(&self) -> Result<Value, McpError> {
@@ -125,6 +160,7 @@ impl TeslaMateClient {
             "default_transaction_read_only": row.try_get::<String, _>("default_read_only").map_err(health_data_error)?,
             "statement_timeout": row.try_get::<String, _>("stmt_timeout").map_err(health_data_error)?,
             "can_change_data": row.try_get::<bool, _>("can_change_data").map_err(health_data_error)?,
+            "can_change_data_scope": "direct_role_privileges_only",
             "counts": {
                 "cars": row.try_get::<i64, _>("cars_count").map_err(health_data_error)?,
                 "drives": row.try_get::<i64, _>("drives_count").map_err(health_data_error)?,

@@ -61,19 +61,18 @@ cargo run --release --bin proxmox-mcp
 
 ### TeslaMate read-only role and data contract
 
-`list_cars` reads `cars.efficiency` in **kWh/km** and returns `efficiency_wh_per_km` in **Wh/km**, multiplying the source value by 1000. Missing, zero, negative, non-finite, or unreadable efficiency is an error. `get_vampire_drain` reports `battery_loss_pct` in **percentage points** for each state: the last battery level at or before an interval start minus the latest level after that start and at or before its end. Missing or invalid boundary positions, battery levels, and intervals are errors rather than zero or null.
+`list_cars` reads `cars.efficiency` in **kWh/km** and returns `efficiency_wh_per_km` in **Wh/km**, multiplying the source value by 1000. Missing, zero, negative, non-finite, or unreadable efficiency is an error.
 
-Create a dedicated login and grant SELECT only on the seven tables used by the tools. Run this as a database administrator after replacing the placeholder password and checking that the tables are in `public`:
+`get_vampire_drain` clips half-open parked intervals to the requested window and the evaluation time. `battery_loss_pct` is **signed net percentage points** per state: positive means loss and negative means gain, returned as `battery_loss_semantics: signed_net_percentage_points`. Each interval needs two distinct sample timestamps inside that same parked interval. The first and last samples are ordered by timestamp and position id, and each must be at most **15 minutes** from its respective boundary. Samples before the start, at the end, or during other activity are not used. Overlapping activity, a future interval end, stale or missing samples, and invalid battery levels or intervals are errors. States and positions outside the evaluation window are excluded.
+
+Create a dedicated login and grant SELECT only on the seven tables used by the tools. This migration is deliberately **additive**. Run it as a database administrator after replacing the placeholder password and checking that the tables are in `public`:
 
 ```sql
 CREATE ROLE teslamate_ro
     LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
     PASSWORD 'replace-with-a-secret-from-your-secret-store';
-REVOKE ALL ON DATABASE teslamate FROM teslamate_ro;
 GRANT CONNECT ON DATABASE teslamate TO teslamate_ro;
-REVOKE ALL ON SCHEMA public FROM teslamate_ro;
 GRANT USAGE ON SCHEMA public TO teslamate_ro;
-REVOKE ALL ON ALL TABLES IN SCHEMA public FROM teslamate_ro;
 GRANT SELECT ON TABLE
     public.cars,
     public.positions,
@@ -85,16 +84,10 @@ GRANT SELECT ON TABLE
 TO teslamate_ro;
 ```
 
-A role-specific `REVOKE` cannot remove a grant made to `PUBLIC`. If `PUBLIC` has table privileges or can create objects, revoke those grants after checking that no other role needs them. In a dedicated TeslaMate database the corresponding controls are:
+These grants do not remove existing `PUBLIC`, inherited, or other privileges. Inspect the effective privileges before calling the role restricted. If write or object-creation access remains, stop and prepare a separately reviewed migration; do not apply blanket privilege revokes as part of this additive change. Do not add default privileges for future tables.
 
-```sql
-REVOKE CREATE, TEMPORARY ON DATABASE teslamate FROM PUBLIC;
-REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
-```
+After connecting with `teslamate_ro`, `get_teslamate_health` should report `"can_change_data": false` and `"can_change_data_scope": "direct_role_privileges_only"`. The first field is a narrow diagnostic of direct DML, table ownership/DDL, and database/schema CREATE privileges, independently of the session's read-only setting. It is **not comprehensive proof of database read-only enforcement**; effective privileges and session controls still need separate review.
 
-These `PUBLIC` revokes affect every role in the database. Do not add default privileges for future tables. After connecting with `teslamate_ro`, `get_teslamate_health` must report `"can_change_data": false`; that field evaluates direct DML, table DDL/ownership, and database/schema CREATE privileges independently of the session's read-only setting.
-
-For the PostgreSQL integration tests, set `TESLAMATE_TEST_DATABASE_URL` only to a **loopback, disposable** administrator connection whose database name starts with `teslamate_mcp_test_`. The tests create and drop a uniquely named database and a non-superuser role, grant SELECT only on the allowlisted tables, run every tool as that role, and verify that restricted-table SELECT and DDL/DML are denied. Never point this variable at a real TeslaMate database.
+For the PostgreSQL integration tests, set `TESLAMATE_TEST_DATABASE_URL` only to a **loopback, disposable** administrator connection whose database name starts with `teslamate_mcp_test_`. The tests use a fixed UTC evaluation clock, create and drop uniquely named databases and authenticated non-superuser roles, grant SELECT only on the allowlisted tables, run every tool as that role, and verify restricted-table SELECT and DDL/DML denial plus the time-window and malformed-data cases. Never point this variable at a real TeslaMate database.
 
 See `docker-compose.example.yml` for hardened Docker Compose deployment templates.
