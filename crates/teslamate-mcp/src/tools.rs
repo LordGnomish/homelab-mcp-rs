@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use mcp_core::error::McpError;
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use serde_json::{json, Value};
+use sqlx::postgres::PgRow;
 use sqlx::Row;
 
 use crate::client::TeslaMateClient;
@@ -57,6 +59,52 @@ fn map_db_err(e: sqlx::Error) -> McpError {
     crate::client::sanitize_db_error("query", &e)
 }
 
+fn invalid_data(field: &str) -> McpError {
+    McpError::Upstream {
+        status: 502,
+        message: format!("TeslaMate returned missing or invalid {field}"),
+    }
+}
+
+fn efficiency_wh_per_km(row: &PgRow) -> Result<f64, McpError> {
+    let field = "efficiency in kWh/km";
+    let kwh_per_km = row
+        .try_get::<Option<f64>, _>("efficiency")
+        .map_err(|_| invalid_data(field))?
+        .ok_or_else(|| invalid_data(field))?;
+    if !kwh_per_km.is_finite() || kwh_per_km <= 0.0 {
+        return Err(invalid_data(field));
+    }
+    let wh_per_km = kwh_per_km * 1000.0;
+    if !wh_per_km.is_finite() {
+        return Err(invalid_data(field));
+    }
+    Ok(wh_per_km)
+}
+
+fn battery_level(row: &PgRow, column: &str) -> Result<i16, McpError> {
+    let value = row
+        .try_get::<Option<i16>, _>(column)
+        .map_err(|_| invalid_data(column))?
+        .ok_or_else(|| invalid_data(column))?;
+    if !(0..=100).contains(&value) {
+        return Err(invalid_data(column));
+    }
+    Ok(value)
+}
+
+fn interval_hours(row: &PgRow) -> Result<f64, McpError> {
+    let field = "parked interval hours";
+    let hours = row
+        .try_get::<Option<f64>, _>("hours")
+        .map_err(|_| invalid_data(field))?
+        .ok_or_else(|| invalid_data(field))?;
+    if !hours.is_finite() || hours < 0.0 {
+        return Err(invalid_data(field));
+    }
+    Ok(hours)
+}
+
 // 1. list_cars
 struct ListCarsTool(Arc<TeslaMateClient>);
 
@@ -65,9 +113,12 @@ impl ToolHandler for ListCarsTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "list_cars".to_string(),
-            description:
-                "List all vehicles tracked in TeslaMate with latest odometer and efficiency."
-                    .to_string(),
+            description: concat!(
+                "List all vehicles tracked in TeslaMate with latest odometer and efficiency. ",
+                "efficiency_wh_per_km converts cars.efficiency from kWh/km to Wh/km; ",
+                "missing or invalid efficiency is an error."
+            )
+            .to_string(),
             input_schema: json!({ "type": "object", "properties": {} }),
             annotations: ToolAnnotations::read_only(),
         }
@@ -92,20 +143,21 @@ impl ToolHandler for ListCarsTool {
         .await
         .map_err(map_db_err)?;
 
-        let cars: Vec<Value> = rows
+        let cars: Result<Vec<Value>, McpError> = rows
             .into_iter()
             .map(|r| {
-                json!({
+                Ok(json!({
                     "id": r.try_get::<i32, _>("id").unwrap_or(0),
                     "name": r.try_get::<Option<String>, _>("name").unwrap_or(None),
                     "model": r.try_get::<Option<String>, _>("model").unwrap_or(None),
                     "trim_badging": r.try_get::<Option<String>, _>("trim_badging").unwrap_or(None),
-                    "efficiency_wh_per_km": r.try_get::<Option<f64>, _>("efficiency").unwrap_or(None),
+                    "efficiency_wh_per_km": efficiency_wh_per_km(&r)?,
                     "odometer_km": r.try_get::<Option<f64>, _>("odometer_km").unwrap_or(None),
                     "battery_level_pct": r.try_get::<Option<i16>, _>("battery_level").unwrap_or(None),
-                })
+                }))
             })
             .collect();
+        let cars = cars?;
         Ok(json!({ "count": cars.len(), "cars": cars }))
     }
 }
@@ -518,13 +570,25 @@ impl ToolHandler for GetEfficiencyStatsTool {
 // 8. get_vampire_drain
 struct GetVampireDrainTool(Arc<TeslaMateClient>);
 
+#[derive(Default)]
+struct DrainTotal {
+    intervals: i64,
+    total_hours: f64,
+    battery_loss_pct: i64,
+}
+
 #[async_trait]
 impl ToolHandler for GetVampireDrainTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "get_vampire_drain".to_string(),
-            description: "Analyze parked/standby vampire drain over the past N days (1..=365)."
-                .to_string(),
+            description: concat!(
+                "Analyze parked/standby vampire drain over the past N days (1..=365). ",
+                "battery_loss_pct is percentage points between the last position at or before ",
+                "each interval start and the latest position after that start and at or before ",
+                "its end. Missing or invalid positions, battery levels, and intervals are errors."
+            )
+            .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -545,14 +609,31 @@ impl ToolHandler for GetVampireDrainTool {
             r#"
             SELECT
                 s.state::text AS state,
-                COUNT(*)::bigint AS intervals,
-                COALESCE(SUM(EXTRACT(EPOCH FROM (COALESCE(s.end_date, NOW()) - s.start_date)) / 3600.0), 0)::double precision AS total_hours
+                (EXTRACT(EPOCH FROM (COALESCE(s.end_date, NOW()) - s.start_date)) / 3600.0)::double precision AS hours,
+                start_position.battery_level AS start_battery_level,
+                end_position.battery_level AS end_battery_level
             FROM states s
+            LEFT JOIN LATERAL (
+                SELECT p.battery_level
+                FROM positions p
+                WHERE p.car_id = s.car_id
+                  AND p.date <= s.start_date
+                ORDER BY p.date DESC
+                LIMIT 1
+            ) start_position ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT p.battery_level
+                FROM positions p
+                WHERE p.car_id = s.car_id
+                  AND p.date > s.start_date
+                  AND p.date <= COALESCE(s.end_date, NOW())
+                ORDER BY p.date DESC
+                LIMIT 1
+            ) end_position ON TRUE
             WHERE s.car_id = $1
               AND s.start_date >= NOW() - make_interval(days => $2)
               AND s.state IN ('asleep', 'online')
-            GROUP BY s.state
-            ORDER BY total_hours DESC
+            ORDER BY s.start_date ASC, s.state::text ASC
             "#,
         )
         .bind(car_id)
@@ -561,13 +642,43 @@ impl ToolHandler for GetVampireDrainTool {
         .await
         .map_err(map_db_err)?;
 
-        let breakdown: Vec<Value> = rows
+        let mut totals: BTreeMap<String, DrainTotal> = BTreeMap::new();
+        for row in rows {
+            let state = row
+                .try_get::<String, _>("state")
+                .map_err(|_| invalid_data("parked state"))?;
+            let hours = interval_hours(&row)?;
+            let start = battery_level(&row, "start_battery_level")?;
+            let end = battery_level(&row, "end_battery_level")?;
+            let total = totals.entry(state).or_default();
+            total.intervals = total
+                .intervals
+                .checked_add(1)
+                .ok_or_else(|| invalid_data("parked interval count"))?;
+            total.total_hours += hours;
+            total.battery_loss_pct = total
+                .battery_loss_pct
+                .checked_add(i64::from(start) - i64::from(end))
+                .ok_or_else(|| invalid_data("battery loss"))?;
+            if !total.total_hours.is_finite() {
+                return Err(invalid_data("total parked hours"));
+            }
+        }
+
+        let mut totals: Vec<(String, DrainTotal)> = totals.into_iter().collect();
+        totals.sort_by(|(state_a, a), (state_b, b)| {
+            b.total_hours
+                .total_cmp(&a.total_hours)
+                .then_with(|| state_a.cmp(state_b))
+        });
+        let breakdown: Vec<Value> = totals
             .into_iter()
-            .map(|r| {
+            .map(|(state, total)| {
                 json!({
-                    "state": r.try_get::<String, _>("state").unwrap_or_default(),
-                    "intervals": r.try_get::<i64, _>("intervals").unwrap_or(0),
-                    "total_hours": r.try_get::<f64, _>("total_hours").unwrap_or(0.0),
+                    "state": state,
+                    "intervals": total.intervals,
+                    "total_hours": total.total_hours,
+                    "battery_loss_pct": total.battery_loss_pct,
                 })
             })
             .collect();
@@ -781,8 +892,12 @@ impl ToolHandler for GetTeslamateHealthTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "get_teslamate_health".to_string(),
-            description: "Return TeslaMate DB health, read-only enforcement status, row counts, and latest timestamps."
-                .to_string(),
+            description: concat!(
+                "Return TeslaMate DB health, row counts, and latest timestamps. ",
+                "can_change_data reports direct role privileges for DML or DDL, ",
+                "independently of the read-only transaction setting."
+            )
+            .to_string(),
             input_schema: json!({ "type": "object", "properties": {} }),
             annotations: ToolAnnotations::read_only(),
         }

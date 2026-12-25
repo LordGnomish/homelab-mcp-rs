@@ -14,7 +14,7 @@ Dual-licensed under **MIT** and **Apache-2.0**.
 | `hetzner-mcp` | `8766` | **14** by default (20 if `MCP_READ_ONLY=false`: 14 RO + 6 audited writes) | Exact `confirm_server_name` guard on delete, resize and switching protection off, `HETZNER_PROTECTED_SERVERS` refuses delete, protection off, shutdown, reboot and poweroff, read-only by default, structured JSON audit logging |
 | `evcc-mcp` | `8767` | **7** by default (21 if `MCP_READ_ONLY=false`: 7 RO + 14 audited controls) | Optional Bearer/password auth + SHA-256 TLS pinning, strict numeric/enum/ID bounds validation on all loadpoint, vehicle-plan, and battery controls |
 | `home-assistant-mcp` | `8774` | **10** by default (12 if `MCP_READ_ONLY=false`: 10 RO + 2 audited writes; 11 / 13 if `HOME_ASSISTANT_TEMPLATES=yes`; `run_script` / `trigger_automation` only if `HOME_ASSISTANT_ALLOWED_ACTIONS` names them) | Long-Lived Access Token Bearer auth + SHA-256 TLS pinning, `call_service` allow-list, sensitive domains need `confirm_sensitive=true` and an exact `entity_id`, so do scripts, automations and every scene that is not known to be harmless, optional list of allowed entities, notify only for `HOME_ASSISTANT_OWNER_DEVICES` (empty by default), `render_template` only if `HOME_ASSISTANT_TEMPLATES` is a clear yes, redacted error-log summary |
-| `teslamate-mcp` | `8768` | **12** (strictly read-only SQL) | `sqlx` PostgreSQL pool enforcing `default_transaction_read_only=on` and `statement_timeout=5000ms`, 100% parameterized queries, zero raw SQL input |
+| `teslamate-mcp` | `8768` | **12** (strictly read-only SQL) | Explicit least-privilege SELECT-only database role, `default_transaction_read_only=on`, `statement_timeout=5000ms`, parameterized queries, and health reporting of direct data-change privileges |
 | `paperless-mcp` | `8770` | **8** by default (11 if `MCP_READ_ONLY=false`: 8 RO + 3 audited writes) | Paperless-ngx token auth, strict pagination/ordering/color/ID validation, audited metadata & tag updates |
 | `adguard-mcp` | `8771` | **6** by default (11 if `MCP_READ_ONLY=false`: 6 RO + 5 audited writes) | AdGuard Home Basic auth, strict DNS rewrite domain/answer & custom rule validation, audited protection/filtering/rewrite mutations |
 | `immich-mcp` | `8772` | **8** by default (10 if `MCP_READ_ONLY=false`: 8 RO + 2 audited writes) | Immich 3 or later (checked at the start and by `/healthz`), `x-api-key` auth, strict UUID validation, smart/metadata search, audited album creation & asset assignment |
@@ -47,7 +47,7 @@ Do you run a version from before 24 December 2026? Read [docs/upgrading.md](docs
 # Run checks and tests locally
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace # also the queries of teslamate-mcp, if TESLAMATE_TEST_DATABASE_URL names a Postgres
+cargo test --workspace # TeslaMate integration also needs the disposable TESLAMATE_TEST_DATABASE_URL below
 
 # Run an individual server locally
 export MCP_BEARER_TOKEN="replace-with-strong-random-token"
@@ -58,5 +58,43 @@ export PROXMOX_API_TOKEN_SECRET="replace-with-token-secret"
 export PROXMOX_TLS_FINGERPRINT="aa:bb:..." # optional 64-hex SHA-256 leaf digest
 cargo run --release --bin proxmox-mcp
 ```
+
+### TeslaMate read-only role and data contract
+
+`list_cars` reads `cars.efficiency` in **kWh/km** and returns `efficiency_wh_per_km` in **Wh/km**, multiplying the source value by 1000. Missing, zero, negative, non-finite, or unreadable efficiency is an error. `get_vampire_drain` reports `battery_loss_pct` in **percentage points** for each state: the last battery level at or before an interval start minus the latest level after that start and at or before its end. Missing or invalid boundary positions, battery levels, and intervals are errors rather than zero or null.
+
+Create a dedicated login and grant SELECT only on the seven tables used by the tools. Run this as a database administrator after replacing the placeholder password and checking that the tables are in `public`:
+
+```sql
+CREATE ROLE teslamate_ro
+    LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
+    PASSWORD 'replace-with-a-secret-from-your-secret-store';
+REVOKE ALL ON DATABASE teslamate FROM teslamate_ro;
+GRANT CONNECT ON DATABASE teslamate TO teslamate_ro;
+REVOKE ALL ON SCHEMA public FROM teslamate_ro;
+GRANT USAGE ON SCHEMA public TO teslamate_ro;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM teslamate_ro;
+GRANT SELECT ON TABLE
+    public.cars,
+    public.positions,
+    public.drives,
+    public.geofences,
+    public.charging_processes,
+    public.states,
+    public.updates
+TO teslamate_ro;
+```
+
+A role-specific `REVOKE` cannot remove a grant made to `PUBLIC`. If `PUBLIC` has table privileges or can create objects, revoke those grants after checking that no other role needs them. In a dedicated TeslaMate database the corresponding controls are:
+
+```sql
+REVOKE CREATE, TEMPORARY ON DATABASE teslamate FROM PUBLIC;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+```
+
+These `PUBLIC` revokes affect every role in the database. Do not add default privileges for future tables. After connecting with `teslamate_ro`, `get_teslamate_health` must report `"can_change_data": false`; that field evaluates direct DML, table DDL/ownership, and database/schema CREATE privileges independently of the session's read-only setting.
+
+For the PostgreSQL integration tests, set `TESLAMATE_TEST_DATABASE_URL` only to a **loopback, disposable** administrator connection whose database name starts with `teslamate_mcp_test_`. The tests create and drop a uniquely named database and a non-superuser role, grant SELECT only on the allowlisted tables, run every tool as that role, and verify that restricted-table SELECT and DDL/DML are denied. Never point this variable at a real TeslaMate database.
 
 See `docker-compose.example.yml` for hardened Docker Compose deployment templates.

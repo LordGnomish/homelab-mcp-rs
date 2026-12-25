@@ -95,3 +95,10 @@ Your assistant learns them from the new list of tools. In prompts, workflows and
 - **Errors:** look at both `error` and `isError`. Wrong arguments (-32602) and changes on a server that only reads (-32003) come as a JSON-RPC `error`. Many error texts are new. These are errors now too: an empty or broken answer of a device to a read tool, a very large answer, a Home Assistant call for a device that is not there or not available, and a no of Nextcloud to `list_users`, `list_apps` or `get_quota`.
 - **Audit log:** each change has two lines with the same `id`, `"phase":"intent"` before it and `"phase":"result"` after it. Count only the `result` lines. The values are in `details.new` and `details.old`. The outcome `unknown` is new: the change may have been made, so look at the device. A refused call has one line without a phase.
 - **/healthz:** the fields are the same, and `version` is still `0.1.0`. `tool_count` is lower if the server only reads.
+
+## 7. TeslaMate correctness and read-only role (R16)
+
+- `list_cars` now converts the database value from kWh/km and returns `efficiency_wh_per_km` in Wh/km, so the number is 1000 times larger than before. A missing, zero, negative, non-finite, or unreadable efficiency makes the call an error instead of returning null or a fabricated number.
+- `get_vampire_drain` adds `battery_loss_pct` per state, measured in percentage points between the battery positions at the interval boundaries. Missing or invalid positions, battery levels, and intervals make the call an error. Its input arguments are unchanged.
+- `get_teslamate_health` adds `can_change_data`. This reports the current role's direct data-change and object-creation privileges, not only whether the current transaction is read-only.
+- Create the dedicated SELECT-only database role as shown in [the README](../README.md#teslamate-read-only-role-and-data-contract), then check that health reports `"can_change_data": false`. The session setting `default_transaction_read_only=on` remains defense in depth and does not replace database privileges.

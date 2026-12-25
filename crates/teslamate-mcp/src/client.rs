@@ -83,6 +83,32 @@ impl TeslaMateClient {
                 current_setting('transaction_read_only')::text AS tx_read_only,
                 current_setting('default_transaction_read_only')::text AS default_read_only,
                 current_setting('statement_timeout')::text AS stmt_timeout,
+                (
+                    has_database_privilege(current_user, current_database(), 'CREATE')
+                    OR EXISTS (
+                        SELECT 1
+                        FROM pg_namespace n
+                        WHERE n.nspname !~ '^pg_'
+                          AND n.nspname <> 'information_schema'
+                          AND has_schema_privilege(current_user, n.oid, 'CREATE')
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM pg_class c
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                          AND n.nspname !~ '^pg_'
+                          AND n.nspname <> 'information_schema'
+                          AND (
+                              has_table_privilege(current_user, c.oid, 'INSERT')
+                              OR has_table_privilege(current_user, c.oid, 'UPDATE')
+                              OR has_table_privilege(current_user, c.oid, 'DELETE')
+                              OR has_table_privilege(current_user, c.oid, 'TRUNCATE')
+                              OR has_table_privilege(current_user, c.oid, 'TRIGGER')
+                              OR pg_has_role(current_user, c.relowner, 'MEMBER')
+                          )
+                    )
+                ) AS can_change_data,
                 (SELECT COUNT(*)::bigint FROM cars) AS cars_count,
                 (SELECT COUNT(*)::bigint FROM drives) AS drives_count,
                 (SELECT COUNT(*)::bigint FROM charging_processes) AS charges_count,
@@ -94,16 +120,17 @@ impl TeslaMateClient {
         .map_err(|e| sanitize_db_error("health check", &e))?;
 
         Ok(json!({
-            "db_user": row.try_get::<String, _>("db_user").unwrap_or_default(),
-            "transaction_read_only": row.try_get::<String, _>("tx_read_only").unwrap_or_default(),
-            "default_transaction_read_only": row.try_get::<String, _>("default_read_only").unwrap_or_default(),
-            "statement_timeout": row.try_get::<String, _>("stmt_timeout").unwrap_or_default(),
+            "db_user": row.try_get::<String, _>("db_user").map_err(health_data_error)?,
+            "transaction_read_only": row.try_get::<String, _>("tx_read_only").map_err(health_data_error)?,
+            "default_transaction_read_only": row.try_get::<String, _>("default_read_only").map_err(health_data_error)?,
+            "statement_timeout": row.try_get::<String, _>("stmt_timeout").map_err(health_data_error)?,
+            "can_change_data": row.try_get::<bool, _>("can_change_data").map_err(health_data_error)?,
             "counts": {
-                "cars": row.try_get::<i64, _>("cars_count").unwrap_or(0),
-                "drives": row.try_get::<i64, _>("drives_count").unwrap_or(0),
-                "charging_processes": row.try_get::<i64, _>("charges_count").unwrap_or(0),
+                "cars": row.try_get::<i64, _>("cars_count").map_err(health_data_error)?,
+                "drives": row.try_get::<i64, _>("drives_count").map_err(health_data_error)?,
+                "charging_processes": row.try_get::<i64, _>("charges_count").map_err(health_data_error)?,
             },
-            "latest_position_utc": row.try_get::<Option<String>, _>("latest_position_utc").unwrap_or(None),
+            "latest_position_utc": row.try_get::<Option<String>, _>("latest_position_utc").map_err(health_data_error)?,
         }))
     }
 }
@@ -117,6 +144,10 @@ impl HealthProbe for TeslaMateClient {
             .is_ok();
         (true, ok)
     }
+}
+
+fn health_data_error(err: sqlx::Error) -> McpError {
+    sanitize_db_error("health check response", &err)
 }
 
 /// Log raw `sqlx::Error` server-side and return a sanitized upstream error without DB internals.
