@@ -29,7 +29,7 @@ Put them next to the other settings of each server, with Docker in `docker-compo
 
 Write down what `git rev-parse --short HEAD` says, you need it to go back. Then run `git pull`.
 
-The old version keeps running on its port. Both talk to your real devices, and the calls here only read. For another server than unifi change the name, the two ports and the call.
+The old version keeps running on its port. Both talk to your real devices, and the calls here only read. For another server than unifi change the name, the two ports and the call. With the approval page both versions of proton-mcp show the same waiting mails. That is fine, each of them goes out only once.
 
 ```bash
 docker compose build unifi-mcp
@@ -75,7 +75,7 @@ Your assistant learns them from the new list of tools. In prompts, workflows and
   - Only the domains in its description work. Others are refused, for example `script`, `automation`, `homeassistant`, `tts` and `todo`, and so are `entity_id: all` and groups such as `group.all_lights`. `notify` reaches only the devices of section 1.
   - Locks, covers, valves, sirens, alarm panels and water heaters still need `confirm_sensitive: true`, and now the exact `entity_id` instead of an area. Some scenes need `confirm_sensitive: true` too, the error says so.
 - **nextcloud:** `create_share` makes only public links, with `share_type: 3` and without `share_with`. It needs `confirm_public_link: true`, and an `expire_date` or a `password`. A space at the start or end of a path belongs to the name.
-- **proton:** `proton_move_message` and `proton_set_flags` need the `uid_validity` that list, search and get now return. Folder names are written as you see them, `Folders/Übersicht` instead of `Folders/&ANw-bersicht`, also in the setting `PROTON_DRAFTS_MAILBOX`. Each entry in `to` and `cc` is exactly one address.
+- **proton:** `proton_move_message` and `proton_set_flags` need the `uid_validity` that list, search and get now return. Folder names are written as you see them, `Folders/Übersicht` instead of `Folders/&ANw-bersicht`, also in the setting `PROTON_DRAFTS_MAILBOX`. Each entry in `to` and `cc` is exactly one address. `proton_request_send` is new, it needs [the approval page](../crates/proton-mcp/README.md#the-approval-page).
 - **unifi:** changes of firewall policies need UniFi Network 10.2 or later. `index` is gone. A policy with ports needs `ip_protocol` `TCP`, `UDP` or `TCP_UDP`. A new policy needs a name that its two zones do not have yet. An update that changes nothing is an error. The `limit` of a list is 200 at most.
 - **unifi, `update_switch_port`:** `tagged_vlan_mgmt` takes `"auto"` instead of `"allow_all"`. Its value `custom` and the value `customize` of `forward` are gone. It refuses a VLAN, a network, a profile or a port that does not exist, VLAN settings next to a port profile, and a call that changes nothing.
 - **immich:** `list_albums` takes `is_shared` instead of `shared`, and also `is_owned`. `get_album` shows the album without its photos, so `without_assets` is gone. `search_assets` with `album_id` finds them, page by page. `get_timeline_buckets` takes `visibility` (`archive`, `timeline`, `hidden` or `locked`) instead of `size` and `is_archived`.

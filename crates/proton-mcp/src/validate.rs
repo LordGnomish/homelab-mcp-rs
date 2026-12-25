@@ -2,8 +2,10 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use mail_parser::decoders::charsets::single_byte::decoder_cp1252;
+use mcp_core::approval::{Mail, Person};
 use mcp_core::error::McpError;
 use regex::{Captures, Regex};
 
@@ -11,6 +13,7 @@ use regex::{Captures, Regex};
 pub const MAX_MAILBOX_LEN: usize = 1_000;
 pub const MAX_SEARCH_TERM_LEN: usize = 200;
 pub const MAX_SUBJECT_LEN: usize = 998;
+pub const MAX_NAME_LEN: usize = 100;
 pub const MAX_DRAFT_BODY_BYTES: usize = 512 * 1024;
 pub const MAX_RECIPIENTS: usize = 50;
 pub const MAX_LIST_LIMIT: usize = 50;
@@ -288,14 +291,34 @@ pub fn validate_message_id(field: &str, value: &str) -> Result<String, McpError>
     Ok(trimmed.to_string())
 }
 
-/// Encode a validated subject line using RFC 2047 UTF-8 Base64 if it contains non-ASCII characters.
-fn encode_rfc2047_if_needed(value: &str) -> String {
-    if value.is_ascii() {
-        value.to_string()
-    } else {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(value.as_bytes());
-        format!("=?UTF-8?B?{encoded}?=")
+/// Validate a display name. It must not look like an address, because the owner decides by the address. And it must not
+/// start an encoded word (RFC 2047): Bridge writes one into the header as it is, and then a mail program shows another
+/// text there.
+pub fn validate_name(field: &str, name: &str) -> Result<String, McpError> {
+    let wrong = |c: char| c.is_control() || "<>@\u{ff20}\u{fe6b}".contains(c);
+    if name.contains(wrong) || name.contains("=?") || name.chars().count() > MAX_NAME_LEN {
+        return Err(McpError::Validation(format!(
+            "a name in '{field}' must have at most {MAX_NAME_LEN} characters, without < > @ =? and line breaks"
+        )));
     }
+    Ok(name.trim().to_string())
+}
+
+/// A text for a header as encoded words (RFC 2047), so nothing in it has a meaning for the one who reads the header.
+/// A word has at most 75 characters.
+fn encoded(text: &str) -> String {
+    let mut words = vec![String::new()];
+    for letter in text.chars() {
+        if words
+            .last()
+            .is_some_and(|word| word.len() + letter.len_utf8() > 45)
+        {
+            words.push(String::new());
+        }
+        words.last_mut().expect("one word").push(letter);
+    }
+    let word = |word: &String| format!("=?UTF-8?B?{}?=", STANDARD.encode(word));
+    words.iter().map(word).collect::<Vec<_>>().join("\r\n ")
 }
 
 /// Format current UTC time as an RFC 2822 / RFC 5322 Date header value.
@@ -338,15 +361,29 @@ pub fn build_rfc5322_draft(
     body: &str,
     in_reply_to: Option<&str>,
 ) -> Result<Vec<u8>, McpError> {
-    let valid_from = validate_email_address("from", from)?;
-    let valid_to = validate_email_list("to", to, true)?;
-    let valid_cc = validate_email_list("cc", cc, false)?;
-    let valid_subject = validate_header_value("subject", subject, MAX_SUBJECT_LEN)?;
-    let valid_in_reply_to = match in_reply_to {
+    let person = |address: String| Person {
+        address,
+        name: String::new(),
+    };
+    let to = validate_email_list("to", to, true)?;
+    let cc = validate_email_list("cc", cc, false)?;
+    let mail = Mail {
+        from: person(validate_email_address("from", from)?),
+        to: to.into_iter().map(person).collect(),
+        cc: cc.into_iter().map(person).collect(),
+        subject: validate_header_value("subject", subject, MAX_SUBJECT_LEN)?,
+        body: validate_body(body)?,
+        ..Mail::default()
+    };
+    let in_reply_to = match in_reply_to {
         Some(v) if !v.trim().is_empty() => Some(validate_message_id("in_reply_to", v)?),
         _ => None,
     };
+    Ok(build_mail(&mail, in_reply_to).into_bytes())
+}
 
+/// Validate a text. Its line breaks are `\n` from here on.
+pub fn validate_body(body: &str) -> Result<String, McpError> {
     if body.len() > MAX_DRAFT_BODY_BYTES {
         return Err(McpError::Validation(format!(
             "body cannot exceed {MAX_DRAFT_BODY_BYTES} bytes"
@@ -357,63 +394,56 @@ pub fn build_rfc5322_draft(
             "body must not contain NUL bytes".to_string(),
         ));
     }
+    Ok(body.replace("\r\n", "\n").replace('\r', "\n"))
+}
 
-    let now_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let msg_id = format!(
-        "<draft-{now_nanos:x}.{}@proton-mcp.local>",
-        std::process::id()
+/// The finished mail out of validated parts: only ASCII, and no line starts with a dot. Bcc receivers are not in it,
+/// because others can get to see the header. Bridge makes everybody a Bcc who gets the mail and stands neither in `To`
+/// nor in `Cc`.
+pub fn build_mail(mail: &Mail, in_reply_to: Option<String>) -> String {
+    let mailbox = |person: &Person| match person.name.as_str() {
+        "" => person.address.clone(),
+        name => format!("{} <{}>", encoded(name), person.address),
+    };
+    let people = |list: &[Person]| list.iter().map(mailbox).collect::<Vec<_>>().join(",\r\n ");
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let (nanos, process) = (now.unwrap_or_default().as_nanos(), std::process::id());
+    let domain = mail.from.address.split('@').next_back().unwrap_or_default();
+    let mut out = format!(
+        "From: {}\r\nTo: {}\r\n",
+        mailbox(&mail.from),
+        people(&mail.to)
     );
-
-    let mut headers = Vec::with_capacity(10);
-    headers.push(format!("From: {valid_from}"));
-    headers.push(format!("To: {}", valid_to.join(", ")));
-    if !valid_cc.is_empty() {
-        headers.push(format!("Cc: {}", valid_cc.join(", ")));
+    if !mail.cc.is_empty() {
+        out += &format!("Cc: {}\r\n", people(&mail.cc));
     }
-    headers.push(format!(
-        "Subject: {}",
-        encode_rfc2047_if_needed(&valid_subject)
-    ));
-    headers.push(format!("Date: {}", utc_now_rfc2822()));
-    headers.push(format!("Message-ID: {msg_id}"));
-    if let Some(reply_id) = valid_in_reply_to {
-        headers.push(format!("In-Reply-To: {reply_id}"));
-        headers.push(format!("References: {reply_id}"));
+    out += &format!("Subject: {}\r\n", encoded(&mail.subject));
+    out += &format!("Date: {}\r\n", utc_now_rfc2822());
+    out += &format!("Message-ID: <{nanos:x}.{process}@{domain}>\r\n");
+    if let Some(id) = in_reply_to {
+        out += &format!("In-Reply-To: {id}\r\nReferences: {id}\r\n");
     }
-    headers.push("MIME-Version: 1.0".to_string());
-    headers.push(r#"Content-Type: text/plain; charset="utf-8""#.to_string());
-    headers.push("Content-Transfer-Encoding: base64".to_string());
-
-    // Defense-in-depth: guarantee no individual header line contains CR or LF.
-    for line in &headers {
-        if line.contains('\r') || line.contains('\n') {
-            return Err(McpError::Validation(
-                "Header injection detected in draft headers".to_string(),
-            ));
-        }
+    out += "MIME-Version: 1.0\r\n";
+    let body = lines(&STANDARD.encode(mail.body.replace('\n', "\r\n")));
+    let text = format!("Content-Type: text/plain; charset=\"utf-8\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{body}");
+    if mail.attachments.is_empty() {
+        return out + &text;
     }
-
-    // Normalize body line endings to CRLF and base64-encode wrapped at 76 columns.
-    let normalized_body = body
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace('\n', "\r\n");
-    let b64 = base64::engine::general_purpose::STANDARD.encode(normalized_body.as_bytes());
-    let mut wrapped_body = String::with_capacity(b64.len() + (b64.len() / 76) * 2 + 2);
-    for chunk in b64.as_bytes().chunks(76) {
-        if let Ok(s) = std::str::from_utf8(chunk) {
-            wrapped_body.push_str(s);
-            wrapped_body.push_str("\r\n");
-        }
+    // Everything between is base64, so nothing in it can look like this line.
+    out += &format!(
+        "Content-Type: multipart/mixed; boundary=\"next-part\"\r\n\r\n--next-part\r\n{text}"
+    );
+    for file in &mail.attachments {
+        let (name, content) = (urlencoding::encode(&file.name), lines(&file.content));
+        out += &format!("--next-part\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''{name}\r\nContent-Transfer-Encoding: base64\r\n\r\n{content}");
     }
+    out + "--next-part--\r\n"
+}
 
-    let mut raw = headers.join("\r\n");
-    raw.push_str("\r\n\r\n");
-    raw.push_str(&wrapped_body);
-    Ok(raw.into_bytes())
+/// Base64 in lines of 76 characters.
+fn lines(base64: &str) -> String {
+    let lines = base64.as_bytes().chunks(76).map(String::from_utf8_lossy);
+    lines.map(|line| line.into_owned() + "\r\n").collect()
 }
 
 /// Strip HTML markup into readable plain text as a fallback when a message has no text/plain part.

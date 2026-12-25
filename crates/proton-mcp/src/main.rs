@@ -1,27 +1,19 @@
-use std::sync::Arc;
+use mcp_core::approval::ApprovalSettings;
+use mcp_core::server::run_service_with;
 
-use mcp_core::protocol::ToolRegistry;
-use mcp_core::server::run_service;
-
-use proton_mcp::client;
-use proton_mcp::tools;
+use proton_mcp::client::ProtonClient;
 
 const SERVICE_NAME: &str = "proton-mcp";
 const DEFAULT_PORT: u16 = 8776;
 
 #[tokio::main]
 async fn main() {
-    run_service(
-        SERVICE_NAME,
-        env!("CARGO_PKG_VERSION"),
-        DEFAULT_PORT,
-        || {
-            let client = Arc::new(client::ProtonClient::from_env()?);
-            let mut registry = ToolRegistry::new();
-            tools::register_all(&mut registry, Arc::clone(&client));
-            Ok::<_, mcp_core::error::McpError>((registry, client))
-        },
-    )
+    let version = env!("CARGO_PKG_VERSION");
+    run_service_with(SERVICE_NAME, version, DEFAULT_PORT, |server| {
+        let client = ProtonClient::from_env()?;
+        let page = ApprovalSettings::from_env("PROTON", &server.allowed_hosts)?;
+        proton_mcp::parts(client, page)
+    })
     .await;
 }
 
@@ -36,9 +28,8 @@ mod tests {
     use mcp_core::audit::AuditLogger;
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::server::HealthProbe;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use mcp_core::test_support::test_certificate;
     use serde_json::{json, Value};
-    use sha2::{Digest, Sha256};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;
@@ -330,65 +321,9 @@ mod tests {
     }
 
     async fn spawn_mock_starttls_bridge(state: Arc<Mutex<MockBridgeState>>) -> SpawnedBridge {
-        use rustls::pki_types::pem::PemObject;
-        static CERT_SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = test_artifact_dir();
-        let pid = std::process::id();
-        let seq = CERT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let key_path = dir.join(format!("mock-bridge-key-{pid}-{seq}.pem"));
-        let cert_path = dir.join(format!("mock-bridge-cert-{pid}-{seq}.pem"));
-        let status = std::process::Command::new("openssl")
-            .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
-                "-nodes",
-                "-keyout",
-                key_path.to_str().unwrap(),
-                "-out",
-                cert_path.to_str().unwrap(),
-                "-days",
-                "1",
-                "-subj",
-                "/CN=127.0.0.1",
-                "-addext",
-                "subjectAltName=IP:127.0.0.1,DNS:localhost",
-                "-addext",
-                "basicConstraints=critical,CA:FALSE",
-                "-addext",
-                "keyUsage=critical,digitalSignature",
-                "-addext",
-                "extendedKeyUsage=serverAuth",
-            ])
-            .output()
-            .expect("openssl must be available for TLS integration tests");
-        assert!(
-            status.status.success(),
-            "openssl failed: {}",
-            String::from_utf8_lossy(&status.stderr)
-        );
-        let cert_pem = std::fs::read_to_string(&cert_path).unwrap();
-        let cert_der = CertificateDer::from_pem_file(&cert_path).unwrap();
-        let key_der = PrivateKeyDer::from_pem_file(&key_path).unwrap();
-        let _ = std::fs::remove_file(&key_path);
-        let _ = std::fs::remove_file(&cert_path);
-
-        let digest_slice = Sha256::digest(cert_der.as_ref());
-        let mut cert_sha256 = [0u8; 32];
-        cert_sha256.copy_from_slice(&digest_slice);
-
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert_der], key_der)
-            .unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let certificate = test_certificate();
+        let (cert_pem, cert_sha256) = (certificate.pem, certificate.sha256);
+        let acceptor = TlsAcceptor::from(certificate.server);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -751,6 +686,7 @@ mod tests {
         ProtonConfig {
             bridge_host: "127.0.0.1".to_string(),
             bridge_imap_port: port,
+            bridge_smtp_port: 1025,
             allow_non_loopback: false,
             tls_mode: TlsMode::StartTls,
             tls_server_name: "127.0.0.1".to_string(),
@@ -1699,11 +1635,6 @@ mod tests {
         let state = Arc::new(Mutex::new(MockBridgeState::sample()));
         let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
         let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
-        let debug = format!("{cfg:?}");
-        assert!(
-            !debug.to_lowercase().contains("smtp"),
-            "unused SMTP setting must be gone"
-        );
         let client =
             Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
         let mut reg = ToolRegistry::new();

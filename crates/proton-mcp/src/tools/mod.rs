@@ -1,6 +1,8 @@
 mod read;
 mod write;
 
+pub(crate) use write::{register_request_send, Desk};
+
 use std::sync::Arc;
 
 use mcp_core::protocol::ToolRegistry;

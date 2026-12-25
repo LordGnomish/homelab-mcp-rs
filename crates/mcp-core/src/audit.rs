@@ -40,15 +40,10 @@ pub struct AuditTicket {
 impl AuditTicket {
     /// The write has ended. `extra` is what is known now and was not known before.
     pub async fn done<T>(self, res: &Result<T, McpError>, mut extra: Value) {
-        let outcome = match res {
-            Ok(_) => "ok",
-            Err(e) if e.is_final() => "error",
-            Err(_) => "unknown",
-        };
         if let Err(e) = res {
             extra["error"] = json!(e.to_string());
         }
-        self.result(outcome, extra).await;
+        self.result(outcome(res), extra).await;
     }
 
     /// Store the `result` line: the details of the `intent` line with `extra` on top.
@@ -75,6 +70,15 @@ impl AuditTicket {
             (&self.tool, &self.target, &self.action, outcome),
             &self.details,
         )
+    }
+}
+
+/// How a write has ended, in one word for the log.
+pub fn outcome<T>(res: &Result<T, McpError>) -> &'static str {
+    match res {
+        Ok(_) => "ok",
+        Err(e) if e.is_final() => "error",
+        Err(_) => "unknown",
     }
 }
 
@@ -262,7 +266,7 @@ impl AuditLogger {
         let stored = stored.await.unwrap_or_else(|e| Err(io::Error::other(e)));
         let mut ticket = stored.map_err(|e| {
             tracing::error!(service = %self.service, tool, error = %e, "write refused, its audit line was not stored");
-            McpError::Internal(format!("audit log cannot be stored, nothing was sent: {e}"))
+            McpError::NotSent(format!("the audit log cannot be stored: {e}"))
         })?;
         // From here on the tool can send its write.
         ticket.if_cut = Some((

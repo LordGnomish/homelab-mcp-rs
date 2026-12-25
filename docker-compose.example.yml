@@ -331,5 +331,16 @@ services:
       PROTON_BRIDGE_CERT_SHA256: "${PROTON_BRIDGE_CERT_SHA256}"
       PROTON_BRIDGE_USERNAME: "${PROTON_BRIDGE_USERNAME}"
       PROTON_BRIDGE_PASSWORD: "${PROTON_BRIDGE_PASSWORD}"
+      # The approval page, see crates/proton-mcp/README.md. Without these four in .env there is none.
+      PROTON_APPROVAL_BASE_URL: "${PROTON_APPROVAL_BASE_URL:-}"
+      CF_ACCESS_TEAM_DOMAIN: "${CF_ACCESS_TEAM_DOMAIN:-}"
+      CF_ACCESS_AUD: "${CF_ACCESS_AUD:-}"
+      PROTON_OWNER_EMAIL: "${PROTON_OWNER_EMAIL:-}"
+      PROTON_APPROVAL_DIR: "${PROTON_APPROVAL_BASE_URL:+/home/nonroot}" # the volume below
+    volumes:
+      - proton-approval:/home/nonroot
     mem_limit: 64m
     cpus: 0.5
+
+volumes:
+  proton-approval:
