@@ -341,10 +341,7 @@ mod tests {
         let schema = handler.definition().input_schema;
         assert!(validate_tool_arguments(&schema, &args).is_ok());
         assert!(validate_tool_arguments(&schema, &json!({ "share_id": 8 })).is_ok());
-    }
 
-    #[tokio::test]
-    async fn delete_share_rejects_malformed_and_noncanonical_ids_without_a_call() {
         let (base, _port, hits) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
         let reg = registry(base);
         let handler = reg.get("delete_share").unwrap();
@@ -549,7 +546,11 @@ mod tests {
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
         let to = json!({ "source_path": "/a.txt", "destination_path": "/b.txt" });
-        let args = [("create_share", public_link("/a.txt")), ("move_path", to)];
+        let args = [
+            ("create_share", public_link("/a.txt")),
+            ("delete_share", json!({ "share_id": "8" })),
+            ("move_path", to),
+        ];
         assert_broken_answers(&reg, &upstream, &args).await;
     }
 
