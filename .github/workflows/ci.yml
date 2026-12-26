@@ -1,6 +1,27 @@
 name: CI
 
 on:
+  workflow_dispatch:
+    inputs:
+      capture_service:
+        description: 'Optional: retain one tested local image archive and receipt'
+        type: choice
+        required: true
+        default: none
+        options:
+          - none
+          - proxmox-mcp
+          - unifi-mcp
+          - hetzner-mcp
+          - evcc-mcp
+          - home-assistant-mcp
+          - nextcloud-mcp
+          - teslamate-mcp
+          - paperless-mcp
+          - adguard-mcp
+          - immich-mcp
+          - metrics-mcp
+          - proton-mcp
   push:
     branches: [main]
   pull_request:
@@ -87,6 +108,18 @@ jobs:
           echo "Image user: ${IMG_USER}"
           test "${IMG_USER}" = "65532:65532"
           docker images ${{ matrix.bin }}:ci --format "table {{.Repository}}:{{.Tag}}\t{{.Size}}"
+      - name: Record local image identity before scanning
+        if: github.event_name == 'workflow_dispatch' && inputs.capture_service == matrix.bin
+        env:
+          SERVICE: ${{ matrix.bin }}
+          RUNNER_ORIGIN: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ORIGIN" = github-hosted
+          [[ "$SERVICE" =~ ^[a-z0-9-]+$ ]]
+          IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$SERVICE:ci")
+          [[ "$IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'TESTED_IMAGE_ID=%s\n' "$IMAGE_ID" >> "$GITHUB_ENV"
       - name: Generate CycloneDX SBOM with Syft
         run: |
           docker run --rm \
@@ -109,3 +142,59 @@ jobs:
             --vuln-type os,library \
             --severity CRITICAL,HIGH \
             "${{ matrix.bin }}:ci"
+      - name: Capture the scanned image and exact receipt
+        if: success() && github.event_name == 'workflow_dispatch' && inputs.capture_service == matrix.bin
+        env:
+          SERVICE: ${{ matrix.bin }}
+          SELECTED: ${{ inputs.capture_service }}
+          RUNNER_ORIGIN: ${{ runner.environment }}
+          SOURCE_COMMIT: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ORIGIN" = github-hosted
+          test "$SERVICE" = "$SELECTED"
+          [[ "$SERVICE" =~ ^[a-z0-9-]+$ ]]
+          [[ "$TESTED_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          test "$(docker image inspect --format '{{.Id}}' "$SERVICE:ci")" = "$TESTED_IMAGE_ID"
+          mkdir -m 700 receipt
+          docker image save "$TESTED_IMAGE_ID" | gzip -n > receipt/image.tar.gz
+          test -s receipt/image.tar.gz
+          cp "$SERVICE-sbom.cdx.json" receipt/sbom.cdx.json
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re
+          root = pathlib.Path("receipt")
+          def digest(path):
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+          def positive(name):
+              raw = os.environ[name]
+              if not re.fullmatch(r"[1-9][0-9]*", raw):
+                  raise SystemExit("invalid GitHub run metadata")
+              return int(raw)
+          receipt = {
+              "schema": 1,
+              "source_commit": os.environ["SOURCE_COMMIT"],
+              "run_id": positive("RUN_ID"),
+              "run_attempt": positive("RUN_ATTEMPT"),
+              "service": os.environ["SERVICE"],
+              "image_id": os.environ["TESTED_IMAGE_ID"],
+              "archive_sha256": digest(root / "image.tar.gz"),
+              "sbom_sha256": digest(root / "sbom.cdx.json"),
+          }
+          (root / "receipt.json").write_text(json.dumps(receipt, sort_keys=True) + "\n", encoding="utf-8")
+          PY
+      - name: Retain tested image evidence (manual selection only)
+        if: success() && github.event_name == 'workflow_dispatch' && inputs.capture_service == matrix.bin
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: capture-${{ matrix.bin }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: receipt/
+          if-no-files-found: error
+          retention-days: 1
