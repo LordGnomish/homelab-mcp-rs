@@ -27,7 +27,7 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use axum::http::StatusCode;
     use axum::routing::get;
@@ -96,6 +96,33 @@ mod tests {
                 get(|| async { Json(json!({ "documents_total": 120, "documents_inbox": 3 })) }),
             );
         serve(checked(OPENAPI, app)).await
+    }
+
+    async fn spawn_results_mock(answer: Value) -> (String, Arc<Mutex<Vec<String>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let get_calls = Arc::clone(&calls);
+        let get_answer = answer.clone();
+        let post_calls = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/api/documents/",
+            get(move || {
+                let calls = Arc::clone(&get_calls);
+                let answer = get_answer.clone();
+                async move {
+                    calls.lock().unwrap().push("GET".to_string());
+                    Json(answer)
+                }
+            })
+            .post(move || {
+                let calls = Arc::clone(&post_calls);
+                let answer = answer.clone();
+                async move {
+                    calls.lock().unwrap().push("POST".to_string());
+                    Json(answer)
+                }
+            }),
+        );
+        (serve(app).await, calls)
     }
 
     #[tokio::test]
@@ -325,6 +352,77 @@ mod tests {
             ],
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn document_lists_require_results_but_accept_empty_lists() {
+        let registry = |base: String| {
+            let client = Arc::new(PaperlessClient::new_for_test(base, "example-token"));
+            let mut reg = ToolRegistry::new();
+            tools::register_all(&mut reg, client);
+            reg
+        };
+
+        for answer in [
+            json!({ "count": 7, "next": null }),
+            json!({ "count": 7, "results": null }),
+            json!({ "count": 7, "results": { "id": 42 } }),
+            json!({ "count": 7, "results": 7 }),
+            json!({ "count": 7, "results": "none" }),
+            json!(null),
+            json!("bad"),
+        ] {
+            let (base, calls) = spawn_results_mock(answer).await;
+            let reg = registry(base);
+            let error = reg
+                .get("search_documents")
+                .unwrap()
+                .call(json!({}))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "upstream HTTP 502: the answer has no list of results"
+            );
+            assert_eq!(calls.lock().unwrap().as_slice(), ["GET"]);
+        }
+
+        for (answer, expected) in [
+            (json!([]), json!([])),
+            (
+                json!([{ "id": 42, "title": "Invoice" }]),
+                json!([{ "id": 42, "title": "Invoice" }]),
+            ),
+            (
+                json!({ "count": 0, "next": null, "previous": null, "results": [] }),
+                json!({ "count": 0, "next": null, "previous": null, "results": [] }),
+            ),
+            (
+                json!({
+                    "count": 2,
+                    "next": null,
+                    "previous": null,
+                    "results": [{ "id": 42, "title": "Invoice" }]
+                }),
+                json!({
+                    "count": 2,
+                    "next": null,
+                    "previous": null,
+                    "results": [{ "id": 42, "title": "Invoice" }]
+                }),
+            ),
+        ] {
+            let (base, calls) = spawn_results_mock(answer).await;
+            let reg = registry(base);
+            let projected = reg
+                .get("search_documents")
+                .unwrap()
+                .call(json!({}))
+                .await
+                .unwrap();
+            assert_eq!(projected, expected);
+            assert_eq!(calls.lock().unwrap().as_slice(), ["GET"]);
+        }
     }
 
     #[tokio::test]
