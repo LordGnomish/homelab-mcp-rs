@@ -6,7 +6,7 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 
-pub const ALLOWED_MODES: &[&str] = &["off", "now", "minpv", "pv"];
+pub const ALLOWED_MODES: &[&str] = &["off", "now", "minpv", "pv", "smart"];
 pub const ALLOWED_PHASES: &[i64] = &[0, 1, 3];
 pub const ALLOWED_TARIFF_TYPES: &[&str] = &["grid", "feedin", "solar", "co2"];
 pub const DEFAULT_TIMEZONE: &str = "Europe/Berlin";
@@ -82,7 +82,9 @@ pub fn validate_mode(mode: &str) -> Result<&'static str, McpError> {
         .iter()
         .copied()
         .find(|&m| m == mode)
-        .ok_or_else(|| McpError::Validation("mode must be one of: off, now, minpv, pv".to_string()))
+        .ok_or_else(|| {
+            McpError::Validation("mode must be one of: off, now, minpv, pv, smart".to_string())
+        })
 }
 
 pub fn validate_phases(phases: i64) -> Result<u8, McpError> {
