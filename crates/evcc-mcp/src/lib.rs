@@ -961,6 +961,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clear_requires_explicit_flag_and_preserves_vendor_requests() {
+        let (base_url, mock) = spawn_mock_evcc(None).await;
+        let (reg, _) = build_test_registry(base_url, None, AuditLogger::new(SERVICE_NAME));
+
+        for (tool, args) in [
+            ("set_battery_grid_charge_limit", json!({})),
+            ("set_battery_grid_charge_limit", json!({ "cost": null })),
+            ("set_battery_grid_charge_limit", json!({ "clear": false })),
+            ("set_battery_grid_charge_limit", json!({ "clear": "true" })),
+            (
+                "set_battery_grid_charge_limit",
+                json!({ "cost": 0.12, "clear": true }),
+            ),
+            ("set_loadpoint_vehicle", json!({ "loadpoint_id": 1 })),
+            (
+                "set_loadpoint_vehicle",
+                json!({ "loadpoint_id": 1, "vehicle_name": null }),
+            ),
+            (
+                "set_loadpoint_vehicle",
+                json!({ "loadpoint_id": 1, "vehicle_name": "" }),
+            ),
+            (
+                "set_loadpoint_vehicle",
+                json!({ "loadpoint_id": 1, "clear": false }),
+            ),
+            (
+                "set_loadpoint_vehicle",
+                json!({ "loadpoint_id": 1, "clear": "true" }),
+            ),
+            (
+                "set_loadpoint_vehicle",
+                json!({ "loadpoint_id": 1, "vehicle_name": "vehicle_1", "clear": true }),
+            ),
+        ] {
+            let err = reg.get(tool).unwrap().call(args.clone()).await.unwrap_err();
+            assert!(
+                matches!(err, mcp_core::error::McpError::Validation(_)),
+                "{tool} {args}: {err}"
+            );
+        }
+        assert!(mock.calls.lock().unwrap().is_empty());
+
+        for (tool, args) in [
+            (
+                "set_battery_grid_charge_limit",
+                json!({ "cost": 0.12, "clear": false }),
+            ),
+            ("set_battery_grid_charge_limit", json!({ "clear": true })),
+            (
+                "set_loadpoint_vehicle",
+                json!({ "loadpoint_id": 1, "vehicle_name": "vehicle_1", "clear": false }),
+            ),
+            (
+                "set_loadpoint_vehicle",
+                json!({ "loadpoint_id": 1, "clear": true }),
+            ),
+        ] {
+            reg.get(tool).unwrap().call(args).await.unwrap();
+        }
+
+        let mut calls = mock.calls.lock().unwrap().clone();
+        calls.retain(|call| !call.starts_with("GET "));
+        assert_eq!(
+            calls,
+            vec![
+                "POST /api/batterygridchargelimit/0.12",
+                "DELETE /api/batterygridchargelimit",
+                "POST /api/loadpoints/1/vehicle/vehicle_1",
+                "DELETE /api/loadpoints/1/vehicle",
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn set_vehicle_repeating_plans_sets_weekly_schedule_and_clears_with_empty_array() {
         let (base_url, mock) = spawn_mock_evcc(None).await;
         let audit_dir =
