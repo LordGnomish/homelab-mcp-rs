@@ -293,7 +293,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
         client,
         "list_sites",
         "List UniFi Network sites and application version on a console.",
-        json!({"type": "object", "properties": { "console_id": { "type": "string" } }}),
+        json!({"type": "object", "properties": {}}),
         ToolAnnotations::read_only(),
         |c, _args| {
             Box::pin(async move {
