@@ -702,6 +702,14 @@ mod tests {
         }
     }
 
+    fn registry_for_bridge(bridge: &SpawnedBridge) -> ToolRegistry {
+        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
+        let client = ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap();
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, Arc::new(client));
+        reg
+    }
+
     #[test]
     fn loopback_enforcement_blocks_remote_hosts_by_default() {
         assert_eq!(
@@ -1145,11 +1153,7 @@ mod tests {
         // previously made proton_list_messages fail with HTTP 502.
         let state = Arc::new(Mutex::new(MockBridgeState::with_inbox_count(13_000)));
         let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
-        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
-        let client =
-            Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
-        let mut reg = ToolRegistry::new();
-        tools::register_all(&mut reg, client);
+        let reg = registry_for_bridge(&bridge);
 
         let list_res = reg
             .get("proton_list_messages")
@@ -1213,11 +1217,7 @@ mod tests {
     async fn stale_uid_validity_refuses_move_and_flag_without_write() {
         let state = Arc::new(Mutex::new(MockBridgeState::sample()));
         let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
-        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
-        let client =
-            Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
-        let mut reg = ToolRegistry::new();
-        tools::register_all(&mut reg, client);
+        let reg = registry_for_bridge(&bridge);
 
         let list_res = reg
             .get("proton_list_messages")
@@ -1598,11 +1598,7 @@ mod tests {
         let state = Arc::new(Mutex::new(MockBridgeState::sample()));
         state.lock().await.uid_validity = 0;
         let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
-        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
-        let client =
-            Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
-        let mut reg = ToolRegistry::new();
-        tools::register_all(&mut reg, client);
+        let reg = registry_for_bridge(&bridge);
         for (tool, args) in [
             (
                 "proton_move_message",
@@ -1634,11 +1630,7 @@ mod tests {
     async fn every_tool_is_named_and_cannot_send_to_a_person() {
         let state = Arc::new(Mutex::new(MockBridgeState::sample()));
         let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
-        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
-        let client =
-            Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
-        let mut reg = ToolRegistry::new();
-        tools::register_all(&mut reg, client);
+        let reg = registry_for_bridge(&bridge);
 
         let listed: Vec<String> = reg.list().into_iter().map(|d| d.name).collect();
         let table = [
@@ -1734,11 +1726,7 @@ mod tests {
     async fn get_message_fetches_text_parts_and_not_attachments() {
         let state = Arc::new(Mutex::new(MockBridgeState::sample()));
         let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
-        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
-        let client =
-            Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
-        let mut reg = ToolRegistry::new();
-        tools::register_all(&mut reg, client);
+        let reg = registry_for_bridge(&bridge);
 
         let msg_res = reg
             .get("proton_get_message")
@@ -1942,11 +1930,7 @@ mod tests {
     async fn non_ascii_mailbox_names_round_trip_on_the_wire() {
         let state = Arc::new(Mutex::new(MockBridgeState::sample()));
         let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
-        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
-        let client =
-            Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
-        let mut reg = ToolRegistry::new();
-        tools::register_all(&mut reg, client);
+        let reg = registry_for_bridge(&bridge);
 
         let listed = reg
             .get("proton_list_mailboxes")
@@ -1986,11 +1970,7 @@ mod tests {
     async fn create_draft_takes_one_address_per_entry() {
         let state = Arc::new(Mutex::new(MockBridgeState::sample()));
         let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
-        let cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
-        let client =
-            Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
-        let mut reg = ToolRegistry::new();
-        tools::register_all(&mut reg, client);
+        let reg = registry_for_bridge(&bridge);
         let tool = reg.get("proton_create_draft").unwrap();
 
         let two = "alice@example.com,bob@example.com";
