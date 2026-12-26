@@ -88,13 +88,14 @@ impl ToolHandler for SetLoadpointModeTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "set_loadpoint_mode".to_string(),
-            description: "Set charging mode for a loadpoint ('off', 'now', 'minpv', or 'pv')."
-                .to_string(),
+            description:
+                "Set charging mode for a loadpoint ('off', 'now', 'minpv', 'pv', or 'smart')."
+                    .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "loadpoint_id": { "type": "integer", "minimum": 1, "maximum": 32 },
-                    "mode": { "type": "string", "enum": ["off", "now", "minpv", "pv"] }
+                    "mode": { "type": "string", "enum": ["off", "now", "minpv", "pv", "smart"] }
                 },
                 "required": ["loadpoint_id", "mode"],
                 "additionalProperties": false
