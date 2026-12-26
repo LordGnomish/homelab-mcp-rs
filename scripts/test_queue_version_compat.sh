@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
+trap 'rc=$?; printf "script failure line=%s rc=%s\n" "$LINENO" "$rc" >&2' ERR
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 bash -n "$0"
@@ -7,14 +8,16 @@ rustfmt +1.85.1 --edition 2021 --check "$root/crates/proton-mcp/tests/support/qu
 historical=7ac696e1bb8b081bd26c24eddb0b52ff78e6b25c
 current=$(git -C "$root" rev-parse HEAD)
 candidate=$current
-if test -n "${GITHUB_EVENT_PATH:-}" && test -f "$GITHUB_EVENT_PATH"; then
+base=$(git -C "$root" rev-parse --verify origin/main 2>/dev/null || true)
+event=${GITHUB_EVENT_PATH:-}
+if test -n "$event" && test -f "$event"; then
     read -r candidate base < <(python3 -c 'import json, os; event = json.load(open(os.environ["GITHUB_EVENT_PATH"])); print(event["pull_request"]["head"]["sha"], event["pull_request"]["base"]["sha"])')
-    read -r first second extra <<< "$(git -C "$root" show -s --format=%P "$current")"
+    read -r first second extra <<< "$(git -C "$root" cat-file -p "$current" | sed -n 's/^parent //p' | tr '\n' ' ')"
     test "$first" = "$base"
     test "$second" = "$candidate"
     test -z "${extra:-}"
-else
-    base=$(git -C "$root" rev-parse origin/main)
+elif test -z "$base"; then
+    read -r base candidate extra <<< "$(git -C "$root" cat-file -p "$current" | sed -n 's/^parent //p' | tr '\n' ' ')"
 fi
 rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/proton-queue-version.XXXXXX")
