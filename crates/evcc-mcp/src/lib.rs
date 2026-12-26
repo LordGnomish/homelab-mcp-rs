@@ -773,6 +773,116 @@ mod tests {
         let _ = std::fs::remove_file(&audit_path);
     }
 
+    #[tokio::test]
+    async fn smart_mode_uses_exact_vendor_contract_and_preserves_controls() {
+        let (base_url, mock) = spawn_mock_evcc(None).await;
+        let audit_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-audit");
+        std::fs::create_dir_all(&audit_dir).unwrap();
+        let audit_path = audit_dir.join(format!(
+            "evcc-mcp-smart-mode-audit-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&audit_path);
+        let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
+        let (reg, _) = build_test_registry(base_url, None, audit);
+        let modes = ["off", "now", "minpv", "pv", "smart"];
+
+        for &mode in &modes {
+            let answer = reg
+                .get("set_loadpoint_mode")
+                .unwrap()
+                .call(json!({ "loadpoint_id": 1, "mode": mode }))
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "mode {mode} rejected: {error}; calls={:?}",
+                        mock.calls.lock().unwrap()
+                    )
+                });
+            assert_eq!(answer["status"], "ok");
+            assert_eq!(answer["args"], json!({ "loadpoint_id": 1, "mode": mode }));
+            assert_eq!(answer["result"]["result"], mode);
+        }
+
+        let writes: Vec<String> = mock
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| !call.starts_with("GET "))
+            .cloned()
+            .collect();
+        let expected: Vec<String> = modes
+            .iter()
+            .map(|mode| format!("POST /api/loadpoints/1/mode/{mode}"))
+            .collect();
+        assert_eq!(writes, expected);
+
+        let definition = reg.get("set_loadpoint_mode").unwrap().definition();
+        let published = definition.input_schema["properties"]["mode"]["enum"]
+            .as_array()
+            .unwrap();
+        assert_eq!(published.len(), modes.len());
+        for &mode in &modes {
+            assert!(published.contains(&json!(mode)), "{mode}: {published:?}");
+        }
+        assert!(definition.description.contains("smart"));
+
+        let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
+        let events: Vec<Value> = audit_contents
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), modes.len() * 2);
+        for (index, &mode) in modes.iter().enumerate() {
+            let intent = &events[index * 2];
+            let result = &events[index * 2 + 1];
+            let action = format!("POST /api/loadpoints/1/mode/{mode}");
+            assert_eq!(intent["phase"], "intent");
+            assert_eq!(intent["outcome"], "intent");
+            assert_eq!(result["phase"], "result");
+            assert_eq!(result["outcome"], "ok");
+            for event in [intent, result] {
+                assert_eq!(event["tool"], "set_loadpoint_mode");
+                assert_eq!(event["target"], "loadpoint:1");
+                assert_eq!(event["action"], action);
+                assert_eq!(event["details"]["old"], "pv");
+                assert_eq!(
+                    event["details"]["new"],
+                    json!({ "loadpoint_id": 1, "mode": mode })
+                );
+            }
+            assert_eq!(intent["id"], result["id"]);
+        }
+
+        let calls_before = mock.calls.lock().unwrap().len();
+        for mode in ["", "smart ", "min pv", "turbo"] {
+            assert!(
+                reg.get("set_loadpoint_mode")
+                    .unwrap()
+                    .call(json!({ "loadpoint_id": 1, "mode": mode }))
+                    .await
+                    .is_err(),
+                "{mode:?}"
+            );
+        }
+        for mode in [Value::Null, json!(1), json!(true)] {
+            assert!(reg
+                .get("set_loadpoint_mode")
+                .unwrap()
+                .call(json!({ "loadpoint_id": 1, "mode": mode }))
+                .await
+                .is_err());
+        }
+        assert_eq!(mock.calls.lock().unwrap().len(), calls_before);
+        assert_eq!(
+            std::fs::read_to_string(&audit_path).unwrap(),
+            audit_contents
+        );
+        let _ = std::fs::remove_file(&audit_path);
+    }
+
     /// The `intent` lines belong to one table for all servers.
     fn is_result(line: &&str) -> bool {
         !line.contains("\"phase\":\"intent\"")
@@ -1132,13 +1242,15 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, mcp_core::error::McpError::Forbidden(_)));
 
-        let err2 = reg
-            .get("set_loadpoint_mode")
-            .unwrap()
-            .call(json!({ "loadpoint_id": 1, "mode": "pv" }))
-            .await
-            .unwrap_err();
-        assert!(matches!(err2, mcp_core::error::McpError::Forbidden(_)));
+        for mode in ["pv", "smart"] {
+            let err = reg
+                .get("set_loadpoint_mode")
+                .unwrap()
+                .call(json!({ "loadpoint_id": 1, "mode": mode }))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, mcp_core::error::McpError::Forbidden(_)));
+        }
 
         // Only GET /api/state should have reached upstream
         let calls = mock.calls.lock().unwrap().clone();
@@ -1146,7 +1258,7 @@ mod tests {
 
         let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
         let audit_lines: Vec<&str> = audit_contents.lines().collect();
-        assert_eq!(audit_lines.len(), 2);
+        assert_eq!(audit_lines.len(), 3);
         for line in audit_lines {
             let parsed: Value = serde_json::from_str(line).unwrap();
             assert_eq!(parsed["outcome"], "denied");
