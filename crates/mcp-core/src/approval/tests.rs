@@ -1,5 +1,6 @@
 //! Settings, time, disk and marks. Login, page and send together stand in `proton-mcp`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::{fs, io, thread};
 
@@ -110,6 +111,19 @@ fn text_is_in(dir: &Path) -> bool {
     let read = |file: io::Result<fs::DirEntry>| fs::read_to_string(file.unwrap().path());
     let mut files = fs::read_dir(dir).unwrap().map(read);
     files.any(|text| text.unwrap().contains("The text."))
+}
+
+fn directory_bytes(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|file| {
+            let file = file.unwrap();
+            (
+                file.file_name().into_string().unwrap(),
+                fs::read(file.path()).unwrap(),
+            )
+        })
+        .collect()
 }
 
 #[test]
@@ -292,6 +306,10 @@ fn an_incompatible_queue_version_is_a_hold() {
         "queue-v2.json",
         "queue-2.v2",
         "queue-2.0123",
+        "queue-0.json",
+        "queue-02.json",
+        "queue-+2.json",
+        "queue-2.json.extra",
         "future.queue",
     ] {
         let dir = empty_dir(&format!("approval-hold-{name}"));
@@ -311,34 +329,47 @@ fn an_incompatible_queue_version_is_a_hold() {
 
 #[test]
 fn a_hold_preserves_recovery_artifacts() {
-    for (name, expected) in [
-        ("queue-v2.json", "incompatible approval queue version; HOLD"),
-        ("queue-1.json", "queue-1.json"),
-    ] {
+    let hold = "incompatible approval queue version; HOLD";
+    let scenarios = vec![
+        (
+            "corrupt",
+            "queue-3.json",
+            vec![("queue-3.json", b"[".as_slice())],
+        ),
+        ("malformed", hold, vec![("queue-3.json.extra", b"[]")]),
+        ("noncanonical", hold, vec![("queue-03.json", b"[[],[]]")]),
+        (
+            "ambiguous",
+            hold,
+            vec![("queue-3.json", b"[[],[]]"), ("queue-03.json", b"[[],[]]")],
+        ),
+        ("unknown", hold, vec![("future.queue", b"[]")]),
+    ];
+    for (name, expected, latest) in scenarios {
         let dir = empty_dir(&format!("approval-preserve-{name}"));
-        let whole = dir.join("queue-1.json");
-        let whole_bytes: &[u8] = if name == "queue-1.json" {
-            b"["
-        } else {
-            b"[[],[]]"
-        };
-        fs::write(&whole, whole_bytes).unwrap();
-        let temporary = dir.join("queue-2.0123456789abcdef0123456789abcdef");
-        fs::write(&temporary, b"recovery".as_slice()).unwrap();
-        let audit = dir.join("audit.jsonl");
-        fs::write(&audit, b"audit".as_slice()).unwrap();
-        if name != "queue-1.json" {
-            fs::write(dir.join(name), "[]").unwrap();
+        let artifacts: [(&str, &[u8]); 5] = [
+            ("queue-1.json", b"[[],[]]"),
+            (
+                "queue-1.0123456789abcdef0123456789abcdef",
+                b"first temporary",
+            ),
+            ("queue-2.json", b"[[],[]]"),
+            (
+                "queue-2.fedcba9876543210fedcba9876543210",
+                b"second temporary",
+            ),
+            ("audit.jsonl", b"audit"),
+        ];
+        for (artifact, bytes) in artifacts.into_iter().chain(latest) {
+            fs::write(dir.join(artifact), bytes).unwrap();
         }
+        let before = directory_bytes(&dir);
         let error = Queue::open(&dir, AuditLogger::new("test"), START)
             .err()
             .unwrap()
             .to_string();
         assert!(error.contains(expected), "{name}: {error}");
-        assert_eq!(fs::read(&whole).unwrap(), whole_bytes);
-        assert_eq!(fs::read(&temporary).unwrap(), b"recovery".as_slice());
-        assert_eq!(fs::read(&audit).unwrap(), b"audit".as_slice());
-        assert!(!dir.join("queue-3.json").exists());
+        assert_eq!(directory_bytes(&dir), before, "{name}");
     }
 }
 
