@@ -73,6 +73,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run unit tests
         run: cargo test --workspace --verbose
+      - name: Verify experimental release admission policy (synthetic only)
+        run: |
+          rustc --edition 2021 --test -D warnings research/release-admission/admission.rs -o "$RUNNER_TEMP/release-admission-test"
+          "$RUNNER_TEMP/release-admission-test"
 
   docker:
     name: Docker Build, SBOM & Trivy
