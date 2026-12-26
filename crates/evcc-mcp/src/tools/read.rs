@@ -197,6 +197,17 @@ impl ToolHandler for GetStateTool {
     }
 }
 
+fn finite_metric_in_range(value: Option<&Value>, minimum: f64, maximum: f64) -> Value {
+    let Some(number) = value.and_then(Value::as_f64) else {
+        return Value::Null;
+    };
+    if number.is_finite() && (minimum..=maximum).contains(&number) {
+        value.cloned().unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    }
+}
+
 pub(super) struct GetEnergySummaryTool {
     pub(super) client: EvccClient,
 }
@@ -206,7 +217,7 @@ impl ToolHandler for GetEnergySummaryTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "get_energy_summary".to_string(),
-            description: "Get a compact energy and EV charging overview (PV W, grid W, home W, battery SoC/W, loadpoints, smart cost). Autarky ratios are between 0 and 1; SoC values are percentages."
+            description: "Get a compact energy and EV charging overview (PV W, grid W, home W, battery SoC/W, loadpoints, smart cost). Autarky ratios are finite numbers in [0,1], and effective plan SoC is a finite percentage in [0,100]; absent, null, or invalid values are unavailable as null. Effective plan SoC is a goal, not measured SoC or charging readiness. Upstream effectivePlanId zero means no active plan; no active/ready state is inferred."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -244,7 +255,7 @@ impl ToolHandler for GetEnergySummaryTool {
                             "vehicle_range_km": lp.get("vehicleRange").cloned().unwrap_or(Value::Null),
                             "limit_soc_pct": lp.get("limitSoc").cloned().unwrap_or(Value::Null),
                             "effective_limit_soc_pct": lp.get("effectiveLimitSoc").cloned().unwrap_or(Value::Null),
-                            "effective_plan_soc_pct": lp.get("effectivePlanSoc").cloned().unwrap_or(Value::Null),
+                            "effective_plan_soc_pct": finite_metric_in_range(lp.get("effectivePlanSoc"), 0.0, 100.0),
                             "limit_energy_kwh": lp.get("limitEnergy").cloned().unwrap_or(Value::Null),
                             "charged_energy_wh": lp.get("chargedEnergy").cloned().unwrap_or(Value::Null),
                             "min_current_a": lp.get("minCurrent").cloned().unwrap_or(Value::Null),
@@ -268,8 +279,8 @@ impl ToolHandler for GetEnergySummaryTool {
             "pv_power_w": extract_pv_power(&state),
             "grid_power_w": extract_grid_power(&state),
             "home_power_w": state.get("homePower").cloned().unwrap_or_else(|| json!(0)),
-            "autarky_home_ratio": state.get("autarkyHome").cloned().unwrap_or(Value::Null),
-            "autarky_loadpoints_ratio": state.get("autarkyLoadpoints").cloned().unwrap_or(Value::Null),
+            "autarky_home_ratio": finite_metric_in_range(state.get("autarkyHome"), 0.0, 1.0),
+            "autarky_loadpoints_ratio": finite_metric_in_range(state.get("autarkyLoadpoints"), 0.0, 1.0),
             "green_share_home_pct": state.get("greenShareHome").cloned().unwrap_or(Value::Null),
             "green_share_loadpoints_pct": state.get("greenShareLoadpoints").cloned().unwrap_or(Value::Null),
             "battery": Value::Object(extract_battery_overview(&state)),
