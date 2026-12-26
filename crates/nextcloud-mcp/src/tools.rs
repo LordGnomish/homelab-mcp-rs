@@ -623,11 +623,17 @@ impl ToolHandler for DeleteShareTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "delete_share".to_string(),
-            description: "Delete an existing Nextcloud OCS share by share_id.".to_string(),
+            description: "Delete an existing Nextcloud OCS share by share_id, using the string returned by create_share or list_shares. A positive integer remains accepted for backwards compatibility.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "share_id": { "type": "integer", "minimum": 1 }
+                    "share_id": {
+                        "type": ["string", "integer"],
+                        "minimum": 1,
+                        "pattern": "^[1-9][0-9]*$",
+                        "maxLength": 19,
+                        "description": "ID exactly as create_share or list_shares returns it. A positive integer is also accepted for backwards compatibility."
+                    }
                 },
                 "required": ["share_id"]
             }),
@@ -636,11 +642,28 @@ impl ToolHandler for DeleteShareTool {
     }
 
     async fn call(&self, args: Value) -> Result<Value, McpError> {
-        let share_id = opt_i64(&args, "share_id")?
-            .ok_or_else(|| McpError::Validation("share_id is required".to_string()))?;
-        let share_id = validate_positive_i64(share_id, "share_id")?;
+        let invalid = || {
+            McpError::Validation(
+                "share_id must be a positive integer or its canonical decimal string".to_string(),
+            )
+        };
+        let share_id = match args.get("share_id") {
+            Some(Value::String(raw)) => {
+                let parsed = raw.parse::<i64>().map_err(|_| invalid())?;
+                validate_positive_i64(parsed, "share_id")?;
+                if parsed.to_string() != raw.as_str() {
+                    return Err(invalid());
+                }
+                raw.clone()
+            }
+            Some(Value::Number(number)) => {
+                let parsed = number.as_i64().ok_or_else(invalid)?;
+                validate_positive_i64(parsed, "share_id")?.to_string()
+            }
+            _ => return Err(invalid()),
+        };
         let path = format!("/ocs/v2.php/apps/files_sharing/api/v1/shares/{share_id}");
-        let target = share_id.to_string();
+        let target = share_id;
         let old = old_value(async {
             let answer = self
                 .0

@@ -32,7 +32,7 @@ mod tests {
     use axum::http::{HeaderMap, Method, StatusCode, Uri};
     use axum::routing::{any, delete, get};
     use axum::{Json, Router};
-    use mcp_core::protocol::ToolRegistry;
+    use mcp_core::protocol::{validate_tool_arguments, ToolRegistry};
     use mcp_core::test_support::{
         assert_answers, assert_broken_answers, assert_health, checked, serve, BrokenUpstream,
         MarkedUpstream, R5_SECRET_MARKER as MARKER,
@@ -102,9 +102,9 @@ mod tests {
                     Json(ocs_ok(
                         200,
                         json!([
-                            { "id": 7, "share_type": 3, "password": "example-hash", "share_with": "example-hash" },
-                            { "id": 8, "share_type": 3, "password": null },
-                            { "id": 9, "share_type": 0, "share_with": "bob" }
+                            { "id": "7", "share_type": 3, "password": "example-hash", "share_with": "example-hash" },
+                            { "id": "8", "share_type": 3, "password": null },
+                            { "id": "9", "share_type": 0, "share_with": "bob" }
                         ]),
                     ))
                 })
@@ -305,6 +305,83 @@ mod tests {
         assert_eq!(*form.lock().unwrap(), "");
     }
 
+    #[tokio::test]
+    async fn share_id_roundtrip_accepts_the_string_shown_by_create_and_list() {
+        let reg = registry(spawn_mock_nextcloud().await.0);
+        let listed = reg
+            .get("list_shares")
+            .unwrap()
+            .call(json!({}))
+            .await
+            .unwrap();
+        let listed_id = listed["ocs"]["data"][1]["id"]
+            .as_str()
+            .expect("Nextcloud list share ID is a string")
+            .to_string();
+        assert_eq!(listed_id, "8");
+
+        let made = reg
+            .get("create_share")
+            .unwrap()
+            .call(public_link("/Documents"))
+            .await
+            .unwrap();
+        let created_id = made["ocs"]["data"]["id"]
+            .as_str()
+            .expect("Nextcloud created share ID is a string")
+            .to_string();
+        assert_eq!(created_id, listed_id);
+
+        let handler = reg.get("delete_share").unwrap();
+        let args = json!({ "share_id": created_id });
+        let deleted = handler.call(args.clone()).await.unwrap_or_else(|error| {
+            panic!("the string ID returned by create/list did not roundtrip: {error}")
+        });
+        assert_eq!(deleted["ocs"]["meta"]["statuscode"], 200);
+        let schema = handler.definition().input_schema;
+        assert!(validate_tool_arguments(&schema, &args).is_ok());
+        assert!(validate_tool_arguments(&schema, &json!({ "share_id": 8 })).is_ok());
+
+        let (base, _port, hits) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
+        let reg = registry(base);
+        let handler = reg.get("delete_share").unwrap();
+        let cases = vec![
+            json!({ "share_id": "" }),
+            json!({ "share_id": "0" }),
+            json!({ "share_id": "-1" }),
+            json!({ "share_id": "+8" }),
+            json!({ "share_id": "08" }),
+            json!({ "share_id": " 8" }),
+            json!({ "share_id": "8 " }),
+            json!({ "share_id": "8.0" }),
+            json!({ "share_id": "1e1" }),
+            json!({ "share_id": "eight" }),
+            json!({ "share_id": "8/9" }),
+            json!({ "share_id": "８" }),
+            json!({ "share_id": "9223372036854775808" }),
+            json!({ "share_id": "18446744073709551616" }),
+            json!({ "share_id": "10000000000000000000" }),
+            json!({ "share_id": -1 }),
+            json!({ "share_id": 0 }),
+            json!({ "share_id": 8.0 }),
+            json!({ "share_id": 9223372036854775808u64 }),
+            json!({ "share_id": null }),
+            json!({ "share_id": true }),
+            json!({ "share_id": [] }),
+            json!({ "share_id": {} }),
+            json!({}),
+        ];
+        for args in cases {
+            let result = handler.call(args.clone()).await;
+            assert!(result.is_err(), "accepted {args}: {result:?}");
+            assert_eq!(
+                hits.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "upstream call for {args}"
+            );
+        }
+    }
+
     #[test]
     fn a_list_of_files_without_its_end_is_an_error() {
         for end in 0..SAMPLE_PROPFIND.len() {
@@ -469,7 +546,11 @@ mod tests {
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
         let to = json!({ "source_path": "/a.txt", "destination_path": "/b.txt" });
-        let args = [("create_share", public_link("/a.txt")), ("move_path", to)];
+        let args = [
+            ("create_share", public_link("/a.txt")),
+            ("delete_share", json!({ "share_id": "8" })),
+            ("move_path", to),
+        ];
         assert_broken_answers(&reg, &upstream, &args).await;
     }
 
