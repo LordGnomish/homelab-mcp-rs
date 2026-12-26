@@ -113,6 +113,7 @@ impl MetricsClient {
 pub fn parse_uptime_kuma_exposition(text: &str) -> Value {
     #[derive(Default)]
     struct MonitorRec {
+        id: Option<String>,
         name: String,
         monitor_type: Option<String>,
         url: Option<String>,
@@ -157,12 +158,22 @@ pub fn parse_uptime_kuma_exposition(text: &str) -> Value {
             continue;
         };
 
-        let labels = parse_prom_labels(labels_str);
-        let name = labels
-            .get("monitor_name")
-            .cloned()
-            .unwrap_or_else(|| "unknown".to_string());
-        let entry = monitors.entry(name.clone()).or_insert_with(|| MonitorRec {
+        let Some(labels) = parse_prom_labels(labels_str) else {
+            continue;
+        };
+        let id = labels.get("monitor_id").cloned();
+        if id.as_deref() == Some("") {
+            continue;
+        }
+        let Some(name) = labels.get("monitor_name").cloned() else {
+            continue;
+        };
+        let key = match &id {
+            Some(id) => format!("id:{id}"),
+            None => format!("name:{name}"),
+        };
+        let entry = monitors.entry(key).or_insert_with(|| MonitorRec {
+            id,
             name,
             ..Default::default()
         });
@@ -210,6 +221,7 @@ pub fn parse_uptime_kuma_exposition(text: &str) -> Value {
                 _ => "unknown",
             };
             json!({
+                "id": m.id,
                 "name": m.name,
                 "type": m.monitor_type,
                 "url": m.url,
@@ -234,45 +246,75 @@ pub fn parse_uptime_kuma_exposition(text: &str) -> Value {
     })
 }
 
-fn parse_prom_labels(raw: &str) -> BTreeMap<String, String> {
+fn parse_prom_labels(raw: &str) -> Option<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i] == b',' || bytes[i] == b' ') {
-            i += 1;
+    let mut chars = raw.chars().peekable();
+    while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
+        chars.next();
+    }
+    if chars.peek().is_none() {
+        return Some(map);
+    }
+    loop {
+        let mut key = String::new();
+        while chars.peek().is_some_and(|ch| *ch != '=') {
+            let ch = chars.next()?;
+            if ch == ',' || ch == '"' || ch.is_control() {
+                return None;
+            }
+            key.push(ch);
         }
-        let key_start = i;
-        while i < bytes.len() && bytes[i] != b'=' {
-            i += 1;
+        if chars.next() != Some('=') {
+            return None;
         }
-        if i >= bytes.len() {
-            break;
+        while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
+            chars.next();
         }
-        let key = raw[key_start..i].trim().to_string();
-        i += 1; // skip '='
-        if i < bytes.len() && bytes[i] == b'"' {
-            i += 1;
-            let mut val = String::new();
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 1;
-                    val.push(bytes[i] as char);
-                    i += 1;
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    val.push(bytes[i] as char);
-                    i += 1;
+        if chars.next() != Some('"') {
+            return None;
+        }
+        let mut value = String::new();
+        loop {
+            match chars.next()? {
+                '"' => break,
+                '\\' => match chars.next()? {
+                    'n' => value.push('\n'),
+                    '\\' => value.push('\\'),
+                    '"' => value.push('"'),
+                    _ => return None,
+                },
+                ch if ch.is_control() => return None,
+                ch => value.push(ch),
+            }
+        }
+        let key = key.trim();
+        if !key
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+            || !key
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            return None;
+        }
+        if map.insert(key.to_string(), value).is_some() {
+            return None;
+        }
+        while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
+            chars.next();
+        }
+        match chars.next() {
+            None => return Some(map),
+            Some(',') => {
+                while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
+                    chars.next();
                 }
+                chars.peek()?;
             }
-            if !key.is_empty() {
-                map.insert(key, val);
-            }
+            _ => return None,
         }
     }
-    map
 }
 
 #[async_trait]
