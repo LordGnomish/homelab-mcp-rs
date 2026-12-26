@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use mcp_core::args::{req_bool, req_i64, req_str};
+use mcp_core::args::{opt_bool_or, req_bool, req_i64, req_str};
 use mcp_core::audit::AuditLogger;
 use mcp_core::error::McpError;
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
@@ -347,13 +347,14 @@ impl ToolHandler for SetLoadpointVehicleTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "set_loadpoint_vehicle".to_string(),
-            description: "Assign a vehicle to a loadpoint, or pass null/empty string to clear (guest vehicle)."
+            description: "Assign a vehicle to a loadpoint, or pass clear=true without a vehicle name to clear it (guest vehicle)."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "loadpoint_id": { "type": "integer", "minimum": 1, "maximum": 32 },
-                    "vehicle_name": { "type": ["string", "null"] }
+                    "vehicle_name": { "type": ["string", "null"] },
+                    "clear": { "type": "boolean", "default": false }
                 },
                 "required": ["loadpoint_id"],
                 "additionalProperties": false
@@ -364,6 +365,7 @@ impl ToolHandler for SetLoadpointVehicleTool {
 
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let lp_id = validate_loadpoint_id(req_i64(&args, "loadpoint_id")?)?;
+        let clear = opt_bool_or(&args, "clear", false)?;
         let raw_name = match args.get("vehicle_name") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) if s.is_empty() => None,
@@ -374,6 +376,16 @@ impl ToolHandler for SetLoadpointVehicleTool {
                 ))
             }
         };
+        if clear && raw_name.is_some() {
+            return Err(McpError::Validation(
+                "vehicle_name must be omitted when clear=true".to_string(),
+            ));
+        }
+        if !clear && raw_name.is_none() {
+            return Err(McpError::Validation(
+                "vehicle_name is required when clear=false; use clear=true to clear".to_string(),
+            ));
+        }
 
         match raw_name {
             None => {
@@ -386,7 +398,7 @@ impl ToolHandler for SetLoadpointVehicleTool {
                     Method::DELETE,
                     &path,
                     &format!("/loadpoints/{}/vehicleName", lp_id - 1),
-                    json!({ "loadpoint_id": lp_id, "vehicle_name": Value::Null }),
+                    json!({ "loadpoint_id": lp_id, "clear": true }),
                 )
                 .await
             }
@@ -678,12 +690,13 @@ impl ToolHandler for SetBatteryGridChargeLimitTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "set_battery_grid_charge_limit".to_string(),
-            description: "Set dynamic tariff price limit for grid-charging the home battery, or null to disable."
+            description: "Set dynamic tariff price limit for grid-charging the home battery, or pass clear=true without a cost to disable it."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "cost": { "type": ["number", "null"], "minimum": -10.0, "maximum": 10.0 }
+                    "cost": { "type": ["number", "null"], "minimum": -10.0, "maximum": 10.0 },
+                    "clear": { "type": "boolean", "default": false }
                 },
                 "additionalProperties": false
             }),
@@ -692,7 +705,20 @@ impl ToolHandler for SetBatteryGridChargeLimitTool {
     }
 
     async fn call(&self, args: Value) -> Result<Value, McpError> {
-        match optional_f64(&args, "cost")? {
+        let clear = opt_bool_or(&args, "clear", false)?;
+        let raw_cost = optional_f64(&args, "cost")?;
+        if clear && raw_cost.is_some() {
+            return Err(McpError::Validation(
+                "cost must be omitted when clear=true".to_string(),
+            ));
+        }
+        if !clear && raw_cost.is_none() {
+            return Err(McpError::Validation(
+                "cost is required when clear=false; use clear=true to clear".to_string(),
+            ));
+        }
+
+        match raw_cost {
             None => {
                 audited_control(
                     &self.client,
@@ -702,7 +728,7 @@ impl ToolHandler for SetBatteryGridChargeLimitTool {
                     Method::DELETE,
                     "/api/batterygridchargelimit",
                     "/batteryGridChargeLimit",
-                    json!({ "cost": Value::Null }),
+                    json!({ "clear": true }),
                 )
                 .await
             }

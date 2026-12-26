@@ -708,7 +708,7 @@ mod tests {
             .unwrap();
         reg.get("set_loadpoint_vehicle")
             .unwrap()
-            .call(json!({ "loadpoint_id": 1, "vehicle_name": null }))
+            .call(json!({ "loadpoint_id": 1, "vehicle_name": null, "clear": true }))
             .await
             .unwrap();
         reg.get("set_vehicle_plan")
@@ -742,7 +742,7 @@ mod tests {
             .unwrap();
         reg.get("set_battery_grid_charge_limit")
             .unwrap()
-            .call(json!({ "cost": null }))
+            .call(json!({ "cost": null, "clear": true }))
             .await
             .unwrap();
         reg.get("set_battery_discharge_control")
@@ -1315,6 +1315,18 @@ mod tests {
         // evcc itself says OK there, as plain text.
         assert_health(&EvccHealthProbe::new(client), &upstream, &["", "OK\n"]).await;
         let plan = json!({ "vehicle_name": "car1", "target_soc": 80, "target_time": "2030-01-01T07:00:00Z" });
-        assert_broken_answers(&reg, &upstream, &[("set_vehicle_plan", plan)]).await;
+        assert_broken_answers(
+            &reg,
+            &upstream,
+            &[
+                ("set_vehicle_plan", plan),
+                ("set_battery_grid_charge_limit", json!({ "clear": true })),
+                (
+                    "set_loadpoint_vehicle",
+                    json!({ "loadpoint_id": 1, "clear": true }),
+                ),
+            ],
+        )
+        .await;
     }
 }
