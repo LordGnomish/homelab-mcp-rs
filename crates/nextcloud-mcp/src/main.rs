@@ -155,6 +155,72 @@ mod tests {
         (serve(checked(OPENAPI, app)).await, form)
     }
 
+    async fn spawn_move_mock(
+        move_status: StatusCode,
+        share_status: StatusCode,
+        share_answer: Value,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let web_requests = Arc::clone(&requests);
+        let share_requests = Arc::clone(&requests);
+        let app = Router::new()
+            .route(
+                "/remote.php/dav/files/alice/{*path}",
+                any(move |method: Method, uri: Uri, headers: HeaderMap| {
+                    let requests = Arc::clone(&web_requests);
+                    async move {
+                        let header = |name| {
+                            headers
+                                .get(name)
+                                .and_then(|value| value.to_str().ok())
+                                .unwrap_or("")
+                        };
+                        requests.lock().unwrap().push(format!(
+                            "{method} {uri} Destination={} Overwrite={}",
+                            header("Destination"),
+                            header("Overwrite")
+                        ));
+                        (move_status, String::new())
+                    }
+                }),
+            )
+            .route(
+                "/ocs/v2.php/apps/files_sharing/api/v1/shares",
+                get(move |uri: Uri| {
+                    let requests = Arc::clone(&share_requests);
+                    let answer = share_answer.clone();
+                    async move {
+                        let target = uri
+                            .path_and_query()
+                            .map(|target| target.as_str())
+                            .unwrap_or(uri.path());
+                        requests.lock().unwrap().push(format!("GET {target}"));
+                        (share_status, Json(answer))
+                    }
+                }),
+            );
+        (serve(checked(OPENAPI, app)).await, requests)
+    }
+
+    async fn successful_move_with_shares(
+        destination_path: &str,
+        share_answer: Value,
+    ) -> (Value, Vec<String>) {
+        let (base, requests) =
+            spawn_move_mock(StatusCode::CREATED, StatusCode::OK, share_answer).await;
+        let answer = registry(base)
+            .get("move_path")
+            .unwrap()
+            .call(json!({
+                "source_path": "/a.txt",
+                "destination_path": destination_path
+            }))
+            .await
+            .unwrap_or_else(|error| panic!("a completed move became an error: {error}"));
+        let sent = requests.lock().unwrap().clone();
+        (answer, sent)
+    }
+
     fn registry(base: String) -> ToolRegistry {
         let mut reg = ToolRegistry::new();
         let client = NextcloudClient::new_for_test(base, "alice");
@@ -303,6 +369,415 @@ mod tests {
             );
         }
         assert_eq!(*form.lock().unwrap(), "");
+    }
+
+    #[tokio::test]
+    async fn move_path_reports_destination_folder_visibility_without_share_secrets() {
+        let args = || {
+            json!({
+                "source_path": "/Documents/a.txt",
+                "destination_path": "/Documents/b.txt"
+            })
+        };
+        let secret = "example-share-token";
+        let (base, requests) = spawn_move_mock(
+            StatusCode::CREATED,
+            StatusCode::OK,
+            ocs_ok(
+                200,
+                json!([{
+                    "id": "8",
+                    "share_type": 3,
+                    "path": "/Documents",
+                    "item_type": "folder",
+                    "token": secret,
+                    "password": "example-hash",
+                    "url": format!("https://cloud.example.com/s/{secret}")
+                }]),
+            ),
+        )
+        .await;
+        let answer = registry(base)
+            .get("move_path")
+            .unwrap()
+            .call(args())
+            .await
+            .unwrap();
+        let sent = requests.lock().unwrap().clone();
+        assert_eq!(
+            answer["destination_folder"], "/Documents",
+            "{answer} {sent:?}"
+        );
+        assert_eq!(
+            answer["destination_folder_public_link"], "yes",
+            "{answer} {sent:?}"
+        );
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent[0].starts_with("MOVE /remote.php/dav/files/alice/Documents/a.txt"));
+        assert!(sent[0].contains("/Documents/b.txt"));
+        assert!(sent[0].contains("Overwrite=F"));
+        assert!(sent[1].starts_with("GET /ocs/v2.php/apps/files_sharing/api/v1/shares?"));
+        assert!(sent[1].contains("path=%2FDocuments"));
+        assert!(sent[1].contains("reshares=true"));
+        assert!(!sent[1].contains("subfiles"));
+        let shown = answer.to_string();
+        assert!(!shown.contains(secret), "{shown}");
+        assert!(!shown.contains("example-hash"), "{shown}");
+        assert!(!shown.contains("https://"), "{shown}");
+        for field in ["token", "password", "url"] {
+            assert!(answer.get(field).is_none(), "{field} in {answer}");
+        }
+
+        let (base, requests) = spawn_move_mock(
+            StatusCode::CREATED,
+            StatusCode::OK,
+            ocs_ok(
+                200,
+                json!([
+                    { "share_type": 0, "path": "/Documents", "item_type": "folder" },
+                    { "share_type": 4, "path": "/Documents", "item_type": "folder", "token": secret }
+                ]),
+            ),
+        )
+        .await;
+        let answer = registry(base)
+            .get("move_path")
+            .unwrap()
+            .call(args())
+            .await
+            .unwrap();
+        assert_eq!(answer["moved"], true);
+        assert_eq!(answer["destination_folder_public_link"], "no");
+        assert!(!answer.to_string().contains(secret));
+        assert_eq!(requests.lock().unwrap().len(), 2);
+
+        let truncated = {
+            let mut answer = ocs_ok(200, json!([]));
+            answer["ocs"]["meta"]["totalitems"] = json!(1);
+            answer["ocs"]["meta"]["itemsperpage"] = json!(20);
+            answer
+        };
+        for (share_status, share_answer) in [
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "message": "unavailable" }),
+            ),
+            (StatusCode::OK, json!({})),
+            (StatusCode::OK, ocs_ok(200, json!({ "id": "8" }))),
+            (
+                StatusCode::OK,
+                ocs_ok(
+                    200,
+                    json!([
+                        { "share_type": 3, "path": "/Other" },
+                        { "share_type": 0 }
+                    ]),
+                ),
+            ),
+            (StatusCode::OK, truncated),
+        ] {
+            let (base, requests) =
+                spawn_move_mock(StatusCode::CREATED, share_status, share_answer).await;
+            let answer = registry(base)
+                .get("move_path")
+                .unwrap()
+                .call(args())
+                .await
+                .unwrap_or_else(|error| panic!("a completed move became an error: {error}"));
+            assert_eq!(answer["moved"], true);
+            assert_eq!(answer["destination_folder_public_link"], "unknown");
+            assert_eq!(requests.lock().unwrap().len(), 2);
+        }
+
+        let (base, requests) = spawn_move_mock(
+            StatusCode::BAD_GATEWAY,
+            StatusCode::OK,
+            ocs_ok(200, json!([])),
+        )
+        .await;
+        let answer = registry(base).get("move_path").unwrap().call(args()).await;
+        assert!(answer.is_err());
+        let sent = requests.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].starts_with("MOVE "), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn move_path_visibility_uses_canonical_root_folder_identity() {
+        for (shares, expected) in [
+            (
+                json!([{ "share_type": 3, "path": "/", "item_type": "folder" }]),
+                "yes",
+            ),
+            (json!([]), "no"),
+            (
+                json!([{ "share_type": 0, "path": "/", "item_type": "folder" }]),
+                "no",
+            ),
+        ] {
+            let (answer, sent) = successful_move_with_shares("/b.txt", ocs_ok(200, shares)).await;
+            assert_eq!(answer["destination_folder"], "/", "{answer} {sent:?}");
+            assert_eq!(
+                answer["destination_folder_public_link"], expected,
+                "{answer} {sent:?}"
+            );
+            assert_eq!(sent.len(), 2, "{sent:?}");
+            assert!(sent[1].contains("path=%2F&"), "{sent:?}");
+            assert!(sent[1].contains("reshares=true"), "{sent:?}");
+            assert!(!sent[1].contains("subfiles"), "{sent:?}");
+            assert!(!sent[1].contains("inherited"), "{sent:?}");
+        }
+
+        let (answer, sent) = successful_move_with_shares(
+            "/b.txt",
+            ocs_ok(
+                200,
+                json!([{ "share_type": 3, "path": "/Documents", "item_type": "folder" }]),
+            ),
+        )
+        .await;
+        assert_eq!(answer["destination_folder"], "/");
+        assert_eq!(answer["destination_folder_public_link"], "unknown");
+        assert_eq!(sent.len(), 2, "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn move_path_visibility_rejects_non_direct_or_noncanonical_records() {
+        let direct_link =
+            || json!({ "share_type": 3, "path": "/Documents", "item_type": "folder" });
+        for (name, shares) in [
+            (
+                "ancestor",
+                json!([{ "share_type": 3, "path": "/", "item_type": "folder" }]),
+            ),
+            (
+                "descendant",
+                json!([{ "share_type": 3, "path": "/Documents/child", "item_type": "folder" }]),
+            ),
+            (
+                "trailing slash",
+                json!([{ "share_type": 3, "path": "/Documents/", "item_type": "folder" }]),
+            ),
+            (
+                "relative path",
+                json!([{ "share_type": 3, "path": "Documents", "item_type": "folder" }]),
+            ),
+            (
+                "file identity",
+                json!([{ "share_type": 3, "path": "/Documents", "item_type": "file" }]),
+            ),
+            (
+                "missing item identity",
+                json!([{ "share_type": 3, "path": "/Documents" }]),
+            ),
+            (
+                "string share type",
+                json!([{ "share_type": "3", "path": "/Documents", "item_type": "folder" }]),
+            ),
+            (
+                "negative share type",
+                json!([{ "share_type": -1, "path": "/Documents", "item_type": "folder" }]),
+            ),
+            (
+                "malformed entry after direct link",
+                json!([direct_link(), { "share_type": 0, "item_type": "folder" }]),
+            ),
+            (
+                "ancestor entry after direct link",
+                json!([
+                    direct_link(),
+                    { "share_type": 3, "path": "/", "item_type": "folder" }
+                ]),
+            ),
+        ] {
+            let (answer, sent) =
+                successful_move_with_shares("/Documents/b.txt", ocs_ok(200, shares)).await;
+            assert_eq!(answer["moved"], true, "{name}: {answer}");
+            assert_eq!(
+                answer["destination_folder_public_link"], "unknown",
+                "{name}: {answer} {sent:?}"
+            );
+            assert_eq!(sent.len(), 2, "{name}: {sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn move_path_visibility_requires_strict_success_and_complete_pagination() {
+        let answer_with = |data: Value,
+                           statuscode: Value,
+                           message: Value,
+                           total: Option<Value>,
+                           per_page: Option<Value>| {
+            let mut answer = ocs_ok(200, data);
+            answer["ocs"]["meta"]["statuscode"] = statuscode;
+            answer["ocs"]["meta"]["message"] = message;
+            if let Some(total) = total {
+                answer["ocs"]["meta"]["totalitems"] = total;
+            }
+            if let Some(per_page) = per_page {
+                answer["ocs"]["meta"]["itemsperpage"] = per_page;
+            }
+            answer
+        };
+        let direct_non_link =
+            || json!([{ "share_type": 0, "path": "/Documents", "item_type": "folder" }]);
+        let mut missing_code = answer_with(json!([]), json!(200), json!("OK"), None, None);
+        missing_code["ocs"]["meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("statuscode");
+        let mut missing_message = answer_with(json!([]), json!(200), json!("OK"), None, None);
+        missing_message["ocs"]["meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("message");
+        let mut failed = answer_with(json!([]), json!(200), json!("OK"), None, None);
+        failed["ocs"]["meta"]["status"] = json!("failure");
+
+        for (name, share_answer, expected) in [
+            (
+                "vendor unpaginated response",
+                answer_with(json!([]), json!(200), json!("OK"), None, None),
+                "no",
+            ),
+            (
+                "complete empty page",
+                answer_with(
+                    json!([]),
+                    json!(200),
+                    json!("OK"),
+                    Some(json!(0)),
+                    Some(json!(20)),
+                ),
+                "no",
+            ),
+            (
+                "complete nonempty page",
+                answer_with(
+                    direct_non_link(),
+                    json!(200),
+                    json!("OK"),
+                    Some(json!(1)),
+                    Some(json!(20)),
+                ),
+                "no",
+            ),
+            (
+                "V1 success code",
+                answer_with(json!([]), json!(100), json!("OK"), None, None),
+                "unknown",
+            ),
+            (
+                "unexpected success code",
+                answer_with(json!([]), json!(201), json!("OK"), None, None),
+                "unknown",
+            ),
+            (
+                "noncanonical message",
+                answer_with(json!([]), json!(200), json!("ok"), None, None),
+                "unknown",
+            ),
+            ("missing status code", missing_code, "unknown"),
+            ("missing message", missing_message, "unknown"),
+            ("failed OCS status", failed, "unknown"),
+            (
+                "total without page size",
+                answer_with(json!([]), json!(200), json!("OK"), Some(json!(0)), None),
+                "unknown",
+            ),
+            (
+                "page size without total",
+                answer_with(json!([]), json!(200), json!("OK"), None, Some(json!(20))),
+                "unknown",
+            ),
+            (
+                "empty pagination strings",
+                answer_with(
+                    json!([]),
+                    json!(200),
+                    json!("OK"),
+                    Some(json!("")),
+                    Some(json!("")),
+                ),
+                "unknown",
+            ),
+            (
+                "numeric pagination strings",
+                answer_with(
+                    json!([]),
+                    json!(200),
+                    json!("OK"),
+                    Some(json!("0")),
+                    Some(json!("20")),
+                ),
+                "unknown",
+            ),
+            (
+                "null pagination pair",
+                answer_with(
+                    json!([]),
+                    json!(200),
+                    json!("OK"),
+                    Some(Value::Null),
+                    Some(Value::Null),
+                ),
+                "unknown",
+            ),
+            (
+                "truncated page",
+                answer_with(
+                    json!([]),
+                    json!(200),
+                    json!("OK"),
+                    Some(json!(1)),
+                    Some(json!(20)),
+                ),
+                "unknown",
+            ),
+            (
+                "total below returned rows",
+                answer_with(
+                    direct_non_link(),
+                    json!(200),
+                    json!("OK"),
+                    Some(json!(0)),
+                    Some(json!(20)),
+                ),
+                "unknown",
+            ),
+            (
+                "page size below total",
+                answer_with(
+                    direct_non_link(),
+                    json!(200),
+                    json!("OK"),
+                    Some(json!(2)),
+                    Some(json!(1)),
+                ),
+                "unknown",
+            ),
+            (
+                "zero page size",
+                answer_with(
+                    json!([]),
+                    json!(200),
+                    json!("OK"),
+                    Some(json!(0)),
+                    Some(json!(0)),
+                ),
+                "unknown",
+            ),
+        ] {
+            let (answer, sent) =
+                successful_move_with_shares("/Documents/b.txt", share_answer).await;
+            assert_eq!(answer["moved"], true, "{name}: {answer}");
+            assert_eq!(
+                answer["destination_folder_public_link"], expected,
+                "{name}: {answer} {sent:?}"
+            );
+            assert_eq!(sent.len(), 2, "{name}: {sent:?}");
+            assert!(!sent[1].contains("inherited"), "{name}: {sent:?}");
+        }
     }
 
     #[test]

@@ -676,6 +676,93 @@ impl ToolHandler for DeleteShareTool {
     }
 }
 
+fn destination_folder(path: &str) -> &str {
+    path.rsplit_once('/').map_or(
+        "/",
+        |(parent, _)| {
+            if parent.is_empty() {
+                "/"
+            } else {
+                parent
+            }
+        },
+    )
+}
+
+fn complete_direct_share_response(meta: &Value, share_count: usize) -> bool {
+    if !meta.is_object()
+        || meta.get("status").and_then(Value::as_str) != Some("ok")
+        || meta.get("statuscode").and_then(Value::as_i64) != Some(200)
+        || meta.get("message").and_then(Value::as_str) != Some("OK")
+    {
+        return false;
+    }
+    match (meta.get("totalitems"), meta.get("itemsperpage")) {
+        (None, None) => true,
+        (Some(total), Some(per_page)) => match (total.as_u64(), per_page.as_u64()) {
+            (Some(total), Some(per_page)) => {
+                per_page > 0 && total == share_count as u64 && per_page >= total
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn direct_public_link_in_shares(raw: &Value, folder: &str) -> &'static str {
+    let Some(meta) = raw.pointer("/ocs/meta") else {
+        return "unknown";
+    };
+    let Some(shares) = raw.pointer("/ocs/data").and_then(Value::as_array) else {
+        return "unknown";
+    };
+    if !complete_direct_share_response(meta, shares.len())
+        || !matches!(normalize_webdav_path(folder), Ok(normalized) if normalized == folder)
+    {
+        return "unknown";
+    }
+    let mut public_link = false;
+    for share in shares {
+        let Some(kind) = share.get("share_type").and_then(Value::as_i64) else {
+            return "unknown";
+        };
+        let Some(path) = share.get("path").and_then(Value::as_str) else {
+            return "unknown";
+        };
+        if kind < 0
+            || share.get("item_type").and_then(Value::as_str) != Some("folder")
+            || path != folder
+        {
+            return "unknown";
+        }
+        public_link |= kind == 3;
+    }
+    if public_link {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+async fn destination_folder_public_link(client: &NextcloudClient, folder: &str) -> &'static str {
+    let query = [
+        ("path".to_string(), folder.to_string()),
+        ("reshares".to_string(), "true".to_string()),
+    ];
+    match client
+        .ocs_request(
+            Method::GET,
+            "/ocs/v2.php/apps/files_sharing/api/v1/shares",
+            &query,
+            None,
+        )
+        .await
+    {
+        Ok(raw) => direct_public_link_in_shares(&raw, folder),
+        Err(_) => "unknown",
+    }
+}
+
 // 13. move_path (write, destructive)
 struct MovePathTool(Arc<NextcloudClient>);
 
@@ -684,7 +771,7 @@ impl ToolHandler for MovePathTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "move_path".to_string(),
-            description: "Move or rename a file/folder via WebDAV MOVE (traversal-guarded, overwrite defaults to false)."
+            description: "Move or rename a file/folder via WebDAV MOVE (traversal-guarded, overwrite defaults to false). After success, destination_folder is the parent folder and destination_folder_public_link reports only direct public-link records for that exact folder: yes for an exact type-3 folder match, no only when the complete direct OCS lookup returns none, and unknown for unavailable, ambiguous, noncanonical, or incomplete evidence. This does not evaluate ancestor or inherited sharing, link usability, or effective privacy. One read-only lookup follows the move; its failure does not change the completed move or retry it. No share URL, token, or password is returned."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -716,15 +803,22 @@ impl ToolHandler for MovePathTool {
         ticket
             .done(&res, json!({ "status": res.as_ref().ok() }))
             .await;
-        res.map(|status| {
-            json!({
-                "moved": true,
-                "source_path": src,
-                "destination_path": dst,
-                "overwrite": overwrite,
-                "status": status
-            })
-        })
+        match res {
+            Ok(status) => {
+                let folder = destination_folder(&dst).to_string();
+                let public_link = destination_folder_public_link(self.0.as_ref(), &folder).await;
+                Ok(json!({
+                    "moved": true,
+                    "source_path": src,
+                    "destination_path": dst,
+                    "destination_folder": folder,
+                    "destination_folder_public_link": public_link,
+                    "overwrite": overwrite,
+                    "status": status
+                }))
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 

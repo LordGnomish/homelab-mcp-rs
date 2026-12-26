@@ -853,7 +853,7 @@ async fn an_old_value_that_cannot_be_read_is_unknown() {
                     entity["attributes"] = json!({});
                 }
             }
-        } else if !up.reads().is_empty() {
+        } else if up.reads().contains(&0) {
             expected = json!("unknown");
         }
         assert_eq!(intent["details"]["old"], expected, "{tool}");
