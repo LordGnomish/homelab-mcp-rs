@@ -75,3 +75,21 @@ old release cannot substitute for fencing. A rollback is a new generation
 and needs its own fence and independent health observation. The synthetic
 policy models this evidence; the target-side lease/fencing implementation,
 durable persistence, and power-loss tests are not included.
+
+### Append-only journal storage experiment
+
+`journal.py` is a standalone Linux storage experiment. It verifies an
+owner-only directory and regular record/lock files, uses a nonblocking
+exclusive lock, writes a canonical bounded JSON record, fsyncs the file,
+links the final name without replacement, removes the temporary name, and
+fsyncs the directory. All records must form an exact chain and match the
+independently supplied expected head; missing, stale, corrupt, unexpected,
+or ambiguous state is a HOLD, not a reason to retry a real mutation.
+
+The record is an opaque state digest, not a persisted complete policy
+snapshot. A trusted snapshot store, external anchor update/reconciliation
+protocol, authorization, target-side fencing and policy integration are
+still required. The process-death tests use fresh temporary directories
+on hosted CI; they cannot establish power-loss durability on a real
+filesystem or storage controller. This module has no deployment or
+rollback executor, no real targets, and never repairs a journal.
