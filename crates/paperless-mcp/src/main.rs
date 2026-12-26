@@ -27,11 +27,12 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use axum::http::StatusCode;
     use axum::routing::get;
     use axum::{Json, Router};
+    use mcp_core::project::finish;
     use mcp_core::protocol::ToolRegistry;
     use mcp_core::test_support::{
         assert_answers, assert_broken_answers, assert_health, checked, serve, BrokenUpstream,
@@ -96,6 +97,59 @@ mod tests {
                 get(|| async { Json(json!({ "documents_total": 120, "documents_inbox": 3 })) }),
             );
         serve(checked(OPENAPI, app)).await
+    }
+
+    async fn spawn_results_mock(answer: Value) -> (String, Arc<Mutex<Vec<String>>>) {
+        spawn_results_mock_at("/api/documents/", answer).await
+    }
+
+    async fn spawn_results_mock_at(
+        path: &'static str,
+        answer: Value,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let get_calls = Arc::clone(&calls);
+        let get_answer = answer.clone();
+        let post_calls = Arc::clone(&calls);
+        let app = Router::new().route(
+            path,
+            get(move || {
+                let calls = Arc::clone(&get_calls);
+                let answer = get_answer.clone();
+                async move {
+                    calls.lock().unwrap().push(format!("GET {path}"));
+                    Json(answer)
+                }
+            })
+            .post(move || {
+                let calls = Arc::clone(&post_calls);
+                let answer = answer.clone();
+                async move {
+                    calls.lock().unwrap().push(format!("POST {path}"));
+                    Json(answer)
+                }
+            }),
+        );
+        (serve(app).await, calls)
+    }
+
+    fn test_registry(base: String) -> ToolRegistry {
+        let client = Arc::new(PaperlessClient::new_for_test(base, "example-token"));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        reg
+    }
+
+    async fn assert_get_error(
+        reg: &ToolRegistry,
+        tool: &str,
+        calls: &Arc<Mutex<Vec<String>>>,
+        receipt: &str,
+        expected_error: &str,
+    ) {
+        let error = reg.get(tool).unwrap().call(json!({})).await.unwrap_err();
+        assert_eq!(error.to_string(), expected_error);
+        assert_eq!(calls.lock().unwrap().as_slice(), [receipt]);
     }
 
     #[tokio::test]
@@ -325,6 +379,191 @@ mod tests {
             ],
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn document_lists_require_results_but_accept_empty_lists() {
+        for answer in [
+            json!({ "count": 7, "next": null }),
+            json!({ "count": 7, "results": null }),
+            json!({ "count": 7, "results": { "id": 42 } }),
+            json!({ "count": 7, "results": 7 }),
+            json!({ "count": 7, "results": "none" }),
+            json!(null),
+            json!("bad"),
+        ] {
+            let (base, calls) = spawn_results_mock(answer).await;
+            let reg = test_registry(base);
+            assert_get_error(
+                &reg,
+                "search_documents",
+                &calls,
+                "GET /api/documents/",
+                "upstream HTTP 502: the answer has no list of results",
+            )
+            .await;
+        }
+
+        for (answer, expected) in [
+            (json!([]), json!([])),
+            (
+                json!([{ "id": 42, "title": "Invoice" }]),
+                json!([{ "id": 42, "title": "Invoice" }]),
+            ),
+            (
+                json!({ "count": 0, "next": null, "previous": null, "results": [] }),
+                json!({ "count": 0, "next": null, "previous": null, "results": [] }),
+            ),
+            (
+                json!({
+                    "count": 2,
+                    "next": null,
+                    "previous": null,
+                    "results": [{ "id": 42, "title": "Invoice" }]
+                }),
+                json!({
+                    "count": 2,
+                    "next": null,
+                    "previous": null,
+                    "results": [{ "id": 42, "title": "Invoice" }]
+                }),
+            ),
+        ] {
+            let (base, calls) = spawn_results_mock(answer).await;
+            let reg = test_registry(base);
+            let projected = reg
+                .get("search_documents")
+                .unwrap()
+                .call(json!({}))
+                .await
+                .unwrap();
+            assert_eq!(projected, expected);
+            assert_eq!(calls.lock().unwrap().as_slice(), ["GET /api/documents/"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn document_list_entries_must_be_objects() {
+        for answer in [
+            json!([null]),
+            json!([{ "id": 42, "title": "Invoice" }, 7]),
+            json!({
+                "count": 2,
+                "results": [{ "id": 42, "title": "Invoice" }, null]
+            }),
+            json!({
+                "count": 2,
+                "results": [{ "id": 42, "title": "Invoice" }, ["nested"]]
+            }),
+            json!({
+                "count": 2,
+                "results": ["bad", { "id": 42, "title": "Invoice" }]
+            }),
+        ] {
+            let (base, calls) = spawn_results_mock(answer).await;
+            let reg = test_registry(base);
+            assert_get_error(
+                &reg,
+                "search_documents",
+                &calls,
+                "GET /api/documents/",
+                "upstream HTTP 502: the answer has no list of result objects",
+            )
+            .await;
+        }
+
+        let answer = json!({
+            "count": 3,
+            "next": null,
+            "previous": null,
+            "results": [
+                { "id": 42, "title": "Invoice", "unknown": "drop" },
+                { "id": 43, "title": "Receipt", "another_unknown": true }
+            ]
+        });
+        let (base, calls) = spawn_results_mock(answer).await;
+        let reg = test_registry(base);
+        let projected = reg
+            .get("search_documents")
+            .unwrap()
+            .call(json!({}))
+            .await
+            .unwrap();
+        let texts = finish(projected, true).unwrap();
+        assert_eq!(
+            texts,
+            vec![
+                json!({
+                    "count": 3,
+                    "next": null,
+                    "previous": null,
+                    "results": [
+                        { "id": 42, "title": "Invoice" },
+                        { "id": 43, "title": "Receipt" }
+                    ]
+                })
+                .to_string(),
+                "Not shown, because secret or not on the list of this tool: results[].{another_unknown,unknown}".to_string(),
+            ]
+        );
+        assert_eq!(calls.lock().unwrap().as_slice(), ["GET /api/documents/"]);
+    }
+
+    #[tokio::test]
+    async fn macro_list_entries_must_be_objects() {
+        for answer in [
+            json!({
+                "count": 2,
+                "results": [{ "id": 1, "name": "tax" }, null]
+            }),
+            json!({
+                "count": 2,
+                "results": [["nested"], { "id": 1, "name": "tax" }]
+            }),
+            json!({
+                "count": 2,
+                "results": [{ "id": 1, "name": "tax" }, false]
+            }),
+        ] {
+            let (base, calls) = spawn_results_mock_at("/api/tags/", answer).await;
+            let reg = test_registry(base);
+            assert_get_error(
+                &reg,
+                "list_tags",
+                &calls,
+                "GET /api/tags/",
+                "upstream HTTP 502: the answer has no list of result objects",
+            )
+            .await;
+        }
+
+        let answer = json!({
+            "count": 1,
+            "next": null,
+            "previous": null,
+            "results": [
+                { "id": 1, "name": "tax", "document_count": 4, "unknown": "drop" }
+            ]
+        });
+        let (base, calls) = spawn_results_mock_at("/api/tags/", answer).await;
+        let reg = test_registry(base);
+        let projected = reg.get("list_tags").unwrap().call(json!({})).await.unwrap();
+        let texts = finish(projected, true).unwrap();
+        assert_eq!(
+            texts,
+            vec![
+                json!({
+                    "count": 1,
+                    "next": null,
+                    "previous": null,
+                    "results": [{ "id": 1, "name": "tax", "document_count": 4 }]
+                })
+                .to_string(),
+                "Not shown, because secret or not on the list of this tool: results[].unknown"
+                    .to_string(),
+            ]
+        );
+        assert_eq!(calls.lock().unwrap().as_slice(), ["GET /api/tags/"]);
     }
 
     #[tokio::test]
