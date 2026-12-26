@@ -63,3 +63,15 @@ exhaustive test evaluates all 8192 combinations of the 13 evidence flags.
 This proves the modeled Boolean policy, not cryptographic attestations,
 artifact capture, durable ledger, actual safe rollback, or production
 readiness. No registry push, deployment, or live service changes.
+
+### Execution fencing is a separate acceptance gate
+
+A healthy observation of the old or candidate release is not sufficient
+while a prior apply may still execute. Require independent, authenticated,
+target- and generation-bound proof that the old executor lease can never
+mutate again and no mutation is in flight. Inspect health strictly after
+that fence. Acknowledgment, timeout, process exit, or a temporarily healthy
+old release cannot substitute for fencing. A rollback is a new generation
+and needs its own fence and independent health observation. The synthetic
+policy models this evidence; the target-side lease/fencing implementation,
+durable persistence, and power-loss tests are not included.

@@ -50,6 +50,9 @@ pub enum Health {
 pub enum ObservationKind {
     Running { release: Release, health: Health },
     RollbackAvailable { release: Release },
+    /// Independent evidence from the target boundary: no mutation in flight,
+    /// and the execution generation is permanently prevented from mutating again.
+    ExecutionFenced,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,6 +78,7 @@ pub enum Error {
     Identity,
     Stale,
     Health,
+    Fence,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,6 +100,7 @@ pub struct Policy {
     used: BTreeSet<u64>,
     latest_observation: Option<u64>,
     candidate_observed_unhealthy: bool,
+    fenced: bool,
 }
 
 impl Policy {
@@ -128,6 +133,7 @@ impl Policy {
             used: BTreeSet::new(),
             latest_observation: None,
             candidate_observed_unhealthy: false,
+            fenced: false,
         })
     }
 
@@ -179,6 +185,7 @@ impl Policy {
         self.generation = next;
         self.latest_observation = None;
         self.candidate_observed_unhealthy = false;
+        self.fenced = false;
         self.phase = Phase::Pending(advice);
         Ok(advice)
     }
@@ -256,6 +263,26 @@ impl Policy {
         Ok(())
     }
 
+    /// A target-side fence must reject this generation's late writes and
+    /// establish that no write is in flight. Executor acknowledgment alone is
+    /// not this evidence. A trusted adapter must independently verify it.
+    pub fn fence(
+        &mut self,
+        observation: Observation,
+        auth: Option<Observation>,
+        now: u64,
+    ) -> Result<(), Error> {
+        let active = self.active()?;
+        self.verify_observation(observation, auth, now, active.intent.id, active.issued_at)?;
+        if self.fenced || observation.kind != ObservationKind::ExecutionFenced {
+            return Err(Error::Fence);
+        }
+        self.latest_observation = Some(observation.timestamp);
+        self.fenced = true;
+        self.phase = Phase::Blocked(active);
+        Ok(())
+    }
+
     /// Inspect the actual target after an acknowledged OR ambiguous operation.
     /// No repeat apply advice is returned, even if the old release is observed.
     pub fn inspect(
@@ -266,6 +293,9 @@ impl Policy {
     ) -> Result<bool, Error> {
         let active = self.active()?;
         self.verify_observation(observation, auth, now, active.intent.id, active.issued_at)?;
+        if !self.fenced {
+            return Err(Error::Fence);
+        }
         let ObservationKind::Running { release, health } = observation.kind else {
             return Err(Error::Identity);
         };
@@ -307,7 +337,7 @@ impl Policy {
         {
             return Err(Error::Phase);
         }
-        if !self.candidate_observed_unhealthy
+        if !self.fenced || !self.candidate_observed_unhealthy
             || !self
                 .latest_observation
                 .is_some_and(|t| t <= now && now - t <= 30)
@@ -372,7 +402,15 @@ mod tests {
             kind: ObservationKind::Running { release, health },
         }
     }
+    fn fence(p: &mut Policy, a: Advice, timestamp: u64) {
+        let o = Observation {
+            kind: ObservationKind::ExecutionFenced,
+            ..obs(a, timestamp, release(1), Health::Unknown)
+        };
+        p.fence(o, Some(o), timestamp).unwrap();
+    }
     fn bad(p: &mut Policy, a: Advice) {
+        fence(p, a, 10);
         let o = obs(a, 11, release(2), Health::Unhealthy);
         assert_eq!(p.inspect(o, Some(o), 11), Ok(false));
     }
@@ -403,6 +441,7 @@ mod tests {
     fn independently_healthy_candidate_promotes() {
         let mut p = policy(4);
         let a = start(&mut p);
+        fence(&mut p, a, 10);
         let o = obs(a, 11, release(2), Health::Healthy);
         assert_eq!(p.inspect(o, Some(o), 11), Ok(true));
         assert_eq!(p.known_good(), release(2));
@@ -412,6 +451,7 @@ mod tests {
     fn old_healthy_resolves_ambiguous_without_reapply() {
         let mut p = policy(4);
         let a = start(&mut p);
+        fence(&mut p, a, 10);
         let o = obs(a, 11, release(1), Health::Healthy);
         assert_eq!(p.inspect(o, Some(o), 11), Ok(true));
         assert_eq!(p.known_good(), release(1));
@@ -465,6 +505,7 @@ mod tests {
     fn replay_capacity_not_evicted() {
         let mut p = policy(1);
         let a = start(&mut p);
+        fence(&mut p, a, 10);
         let o = obs(a, 11, release(1), Health::Healthy);
         p.inspect(o, Some(o), 11).unwrap();
         let i = intent(2, a.generation, Operation::Apply, release(1), release(3));
@@ -493,6 +534,7 @@ mod tests {
         assert!(!p.ready());
         p.executor_ack(r, 4).unwrap();
         assert!(!p.ready());
+        fence(&mut p, r, 12);
         let final_o = obs(r, 13, release(1), Health::Healthy);
         assert_eq!(p.inspect(final_o, Some(final_o), 13), Ok(true));
         assert!(p.ready());
@@ -502,6 +544,7 @@ mod tests {
     fn old_generation_and_ambiguous_health_cannot_promote() {
         let mut p = policy(4);
         let a = start(&mut p);
+        fence(&mut p, a, 10);
         let o = obs(a, 11, release(2), Health::Unknown);
         assert_eq!(p.inspect(o, Some(o), 11), Ok(false));
         assert!(!p.ready());
@@ -534,6 +577,58 @@ mod tests {
         let mut o = obs(a, 11, release(2), Health::Healthy);
         o.inspector = 4;
         assert_eq!(p.inspect(o, Some(o), 11), Err(Error::Auth));
+    }
+    #[test]
+    fn old_or_candidate_health_without_fence_never_unlocks() {
+        let mut p = policy(4);
+        let a = start(&mut p);
+        for release_id in [1, 2] {
+            let o = obs(a, 11, release(release_id), Health::Healthy);
+            assert_eq!(p.inspect(o, Some(o), 11), Err(Error::Fence));
+        }
+        p.executor_ack(a, 4).unwrap();
+        let o = obs(a, 12, release(1), Health::Healthy);
+        assert_eq!(p.inspect(o, Some(o), 12), Err(Error::Fence));
+        let next = intent(2, a.generation, Operation::Apply, release(1), release(3));
+        assert_eq!(p.apply(next, Some(next), 12), Err(Error::Phase));
+        assert!(!p.ready());
+    }
+    #[test]
+    fn fence_must_be_authenticated_exact_current_and_fresh() {
+        let mut p = policy(4);
+        let a = start(&mut p);
+        let o = Observation { kind: ObservationKind::ExecutionFenced,
+            ..obs(a, 11, release(1), Health::Unknown) };
+        assert_eq!(p.fence(o, None, 11), Err(Error::Auth));
+        assert_eq!(p.fence(o, Some(o), 10), Err(Error::Stale));
+        let wrong = Observation { generation: 0, ..o };
+        assert_eq!(p.fence(wrong, Some(wrong), 11), Err(Error::Generation));
+        let wrong = Observation { target: 9, ..o };
+        assert_eq!(p.fence(wrong, Some(wrong), 11), Err(Error::Target));
+        let wrong = obs(a, 11, release(1), Health::Healthy);
+        assert_eq!(p.fence(wrong, Some(wrong), 11), Err(Error::Fence));
+        assert!(!p.ready());
+        assert_eq!(p.fence(o, Some(o), 11), Ok(()));
+        let same = obs(a, 11, release(2), Health::Healthy);
+        assert_eq!(p.inspect(same, Some(same), 11), Err(Error::Stale));
+        let fresh = obs(a, 12, release(2), Health::Healthy);
+        assert_eq!(p.inspect(fresh, Some(fresh), 12), Ok(true));
+    }
+    #[test]
+    fn rollback_generation_requires_its_own_fence() {
+        let mut p = policy(4);
+        let a = start(&mut p);
+        bad(&mut p, a);
+        let (i, o) = rollback_request(a);
+        let r = p.rollback(i, Some(i), o, Some(o), 12).unwrap();
+        let h = obs(r, 13, release(1), Health::Healthy);
+        assert_eq!(p.inspect(h, Some(h), 13), Err(Error::Fence));
+        let stale = Observation { kind: ObservationKind::ExecutionFenced,
+            ..obs(a, 13, release(1), Health::Unknown) };
+        assert_eq!(p.fence(stale, Some(stale), 13), Err(Error::Generation));
+        fence(&mut p, r, 13);
+        let h = obs(r, 14, release(1), Health::Healthy);
+        assert_eq!(p.inspect(h, Some(h), 14), Ok(true));
     }
     #[test]
     fn generation_overflow_no_state_change() {
