@@ -6,15 +6,27 @@ bash -n "$0"
 rustfmt +1.85.1 --edition 2021 --check "$root/crates/proton-mcp/tests/support/queue_version_fixture.rs"
 historical=7ac696e1bb8b081bd26c24eddb0b52ff78e6b25c
 current=$(git -C "$root" rev-parse HEAD)
+candidate=$current
+if test -n "${GITHUB_EVENT_PATH:-}" && test -f "$GITHUB_EVENT_PATH"; then
+    read -r candidate base < <(python3 -c 'import json, os; event = json.load(open(os.environ["GITHUB_EVENT_PATH"])); print(event["pull_request"]["head"]["sha"], event["pull_request"]["base"]["sha"])')
+    read -r first second extra <<< "$(git -C "$root" show -s --format=%P "$current")"
+    test "$first" = "$base"
+    test "$second" = "$candidate"
+    test -z "${extra:-}"
+else
+    base=$(git -C "$root" rev-parse origin/main)
+fi
+rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/proton-queue-version.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
-printf 'current=%s\nhistorical=%s\n' "$current" "$historical"
-mkdir -p "$tmp/current" "$tmp/historical"
+printf 'checkout=%s\ncandidate=%s\nbase=%s\nhistorical=%s\n' "$current" "$candidate" "$base" "$historical"
+mkdir -p "$tmp/current" "$tmp/historical" "$tmp/home" "$tmp/cargo-home"
 git -C "$root" archive "$current" | tar -x -C "$tmp/current"
 git -C "$tmp/historical" init -q
 git -C "$tmp/historical" remote add origin https://github.com/LordGnomish/homelab-mcp-rs.git
-GIT_TERMINAL_PROMPT=0 git -C "$tmp/historical" -c credential.helper= -c core.askPass= fetch -q --depth=1 origin "$historical"
+env -i PATH="$PATH" HOME="$tmp/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+    timeout 120s git -C "$tmp/historical" -c credential.helper= -c core.askPass= fetch -q --depth=1 origin "$historical"
 git -C "$tmp/historical" checkout -q FETCH_HEAD
 test "$(git -C "$tmp/historical" rev-parse HEAD)" = "$historical"
 
@@ -39,10 +51,11 @@ run_role() {
     printf '\n== %s %s ==\n' "$version" "$role"
     (
         cd "$tmp/$version"
-        PROTON_QUEUE_FIXTURE_ROLE="$role" \
-        PROTON_QUEUE_FIXTURE_DIR="$dir" \
-        CARGO_TARGET_DIR="$target" \
-            cargo +1.85.1 test --locked -p proton-mcp --test approval queue_version_fixture::queue_version_fixture_role -- --exact --nocapture
+        env -i PATH="$PATH" HOME="$tmp/home" RUSTUP_HOME="$rustup_home" CARGO_HOME="$tmp/cargo-home" \
+            PROTON_QUEUE_FIXTURE_ROLE="$role" \
+            PROTON_QUEUE_FIXTURE_DIR="$dir" \
+            CARGO_TARGET_DIR="$target" \
+                timeout 300s cargo +1.85.1 test --locked -p proton-mcp --test approval queue_version_fixture::queue_version_fixture_role -- --exact --nocapture
     )
 }
 

@@ -338,22 +338,43 @@ impl Queue {
     }
 }
 
+fn incompatible(name: &str) -> io::Error {
+    io::Error::other(format!("incompatible approval queue version; HOLD: {name}"))
+}
+
 /// The number of the newest file, 0 if there is none yet. What is older goes, also what a crash has left behind.
 fn newest(dir: &Path) -> io::Result<u64> {
     let mut files = vec![];
     for file in fs::read_dir(dir)? {
         let name = file?.file_name().into_string().unwrap_or_default();
+        if name == "audit.jsonl" {
+            continue;
+        }
         if INCOMPATIBLE_FILES.contains(&name.as_str()) {
-            return Err(io::Error::other(format!(
-                "incompatible approval queue version; HOLD: {name}"
-            )));
+            return Err(incompatible(&name));
         }
-        let number = name
-            .strip_prefix("queue-")
-            .and_then(|n| n.split('.').next());
-        if let Some(Ok(number)) = number.map(str::parse::<u64>) {
-            files.push(((number, name.ends_with(".json")), name));
-        }
+        let mut parts = name.split('.');
+        let number = parts
+            .next()
+            .and_then(|part| part.strip_prefix("queue-"))
+            .and_then(|number| number.parse::<u64>().ok());
+        let suffix = parts.next();
+        let artifact = match (number, suffix, parts.next()) {
+            (Some(number), Some("json"), None) => Some((number, true)),
+            (Some(number), Some(change), None)
+                if change.len() == 32
+                    && change
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+            {
+                Some((number, false))
+            }
+            _ => None,
+        };
+        let Some((number, whole)) = artifact else {
+            return Err(incompatible(&name));
+        };
+        files.push(((number, whole), name));
     }
     let whole = files.iter().filter(|((_, whole), _)| *whole);
     let newest = whole.map(|((number, _), _)| *number).max().unwrap_or(0);

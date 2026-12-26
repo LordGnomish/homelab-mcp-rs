@@ -174,7 +174,7 @@ fn a_mail_whose_end_is_not_certain_keeps_its_text_for_a_day() {
     let (mut queue, id, dir) = waiting("day");
     yes(&mut queue, &id, START).unwrap();
     // The program ends here, and a crash has left two files behind.
-    for left in ["queue-1.json", "queue-2.0123"] {
+    for left in ["queue-1.json", "queue-2.0123456789abcdef0123456789abcdef"] {
         fs::write(dir.join(left), "The text.").unwrap();
     }
     let mut queue = open(&dir, START + DAY - 1);
@@ -289,6 +289,10 @@ fn an_incompatible_queue_version_is_a_hold() {
         "queue.new",
         "queue.json.tmp",
         ".write-check",
+        "queue-v2.json",
+        "queue-2.v2",
+        "queue-2.0123",
+        "future.queue",
     ] {
         let dir = empty_dir(&format!("approval-hold-{name}"));
         fs::write(dir.join(name), "[]").unwrap();
@@ -302,6 +306,39 @@ fn an_incompatible_queue_version_is_a_hold() {
         );
         assert!(!dir.join("queue-1.json").exists());
         assert!(dir.join(name).exists());
+    }
+}
+
+#[test]
+fn a_hold_preserves_recovery_artifacts() {
+    for (name, expected) in [
+        ("queue-v2.json", "incompatible approval queue version; HOLD"),
+        ("queue-1.json", "queue-1.json"),
+    ] {
+        let dir = empty_dir(&format!("approval-preserve-{name}"));
+        let whole = dir.join("queue-1.json");
+        let whole_bytes: &[u8] = if name == "queue-1.json" {
+            b"["
+        } else {
+            b"[[],[]]"
+        };
+        fs::write(&whole, whole_bytes).unwrap();
+        let temporary = dir.join("queue-2.0123456789abcdef0123456789abcdef");
+        fs::write(&temporary, b"recovery".as_slice()).unwrap();
+        let audit = dir.join("audit.jsonl");
+        fs::write(&audit, b"audit".as_slice()).unwrap();
+        if name != "queue-1.json" {
+            fs::write(dir.join(name), "[]").unwrap();
+        }
+        let error = Queue::open(&dir, AuditLogger::new("test"), START)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains(expected), "{name}: {error}");
+        assert_eq!(fs::read(&whole).unwrap(), whole_bytes);
+        assert_eq!(fs::read(&temporary).unwrap(), b"recovery".as_slice());
+        assert_eq!(fs::read(&audit).unwrap(), b"audit".as_slice());
+        assert!(!dir.join("queue-3.json").exists());
     }
 }
 
