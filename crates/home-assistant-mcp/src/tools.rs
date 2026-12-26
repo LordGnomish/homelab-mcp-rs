@@ -521,18 +521,35 @@ async fn audited_write(
         Some(value) => !has_value(&read_states(client, &ids).await[0]["state"], value),
         None => !nameless && states.iter().all(is_gone),
     };
-    // An automation shows when it last ran. The answer does not say if its condition stopped it.
+    // Automations and scripts show when they last ran. The answer does not say whether a new run started.
     let last_run = |states: &[Value]| states[0].pointer("/attributes/last_triggered").cloned();
     let not_started = is_empty
-        && tool == "trigger_automation"
-        && last_run(&states).is_some()
-        && last_run(&states) == last_run(&read_states(client, &ids).await);
+        && match tool {
+            "trigger_automation" => {
+                last_run(&states).is_some()
+                    && last_run(&states) == last_run(&read_states(client, &ids).await)
+            }
+            "run_script" => {
+                let after = read_states(client, &ids).await;
+                states[0]["state"] == "on"
+                    && after[0]["state"] == "on"
+                    && last_run(&states).is_some()
+                    && last_run(&states) == last_run(&after)
+            }
+            _ => false,
+        };
     let res = match answer.map_err(|e| hide_in_error(e, &hidden)) {
-        Ok(_) if not_started => Err(McpError::Upstream {
-            status: 200,
-            message: "it did not start: its own condition is not met, or it is still running"
-                .to_string(),
-        }),
+        Ok(_) if not_started => {
+            let message = if tool == "run_script" {
+                "it did not start again: it is still running from an earlier start"
+            } else {
+                "it did not start: its own condition is not met, or it is still running"
+            };
+            Err(McpError::Upstream {
+                status: 200,
+                message: message.to_string(),
+            })
+        }
         Ok(_) if unchanged => Err(McpError::Upstream {
             status: 200,
             message:
