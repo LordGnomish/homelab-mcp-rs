@@ -27,6 +27,7 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     use axum::routing::get;
@@ -94,6 +95,44 @@ monitor_cert_is_valid{monitor_name="web-edge",monitor_type="http",monitor_url="h
         registry
     }
 
+    async fn counting_range_query_registry() -> (ToolRegistry, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let route_hits = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/api/v1/query_range",
+            get(move || {
+                let hits = Arc::clone(&route_hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "status": "success", "data": { "resultType": "matrix", "result": [] } }))
+                }
+            }),
+        );
+        let base = serve(checked(OPENAPI, app)).await;
+        let client = Arc::new(MetricsClient::new_for_test(Some(base), None));
+        let mut registry = ToolRegistry::new();
+        tools::register_all(&mut registry, client);
+        (registry, hits)
+    }
+
+    async fn call_range(
+        registry: &ToolRegistry,
+        start: &str,
+        end: &str,
+        step: &str,
+    ) -> Result<Value, mcp_core::error::McpError> {
+        registry
+            .get("promql_range_query")
+            .unwrap()
+            .call(json!({
+                "query": "up",
+                "start": start,
+                "end": end,
+                "step": step
+            }))
+            .await
+    }
+
     #[test]
     fn parses_uptime_kuma_exposition_format() {
         let parsed = parse_uptime_kuma_exposition(SAMPLE_KUMA_METRICS);
@@ -112,6 +151,55 @@ monitor_response_time{monitor_name="Servis ⚡",monitor_id="7",monitor_type="htt
         assert_eq!(parsed["total"], 1);
         assert_eq!(parsed["monitors"][0]["name"], "Servis ⚡");
         assert_eq!(parsed["monitors"][0]["response_time_ms"], 12.5);
+    }
+
+    #[test]
+    fn uptime_kuma_decodes_escaped_unicode_labels() {
+        let parsed = parse_uptime_kuma_exposition(
+            r#"monitor_status{monitor_name="Servis \"⚡\" \\ blue\nline",monitor_id="7",monitor_type="http"} 1
+"#,
+        );
+        assert_eq!(parsed["total"], 1);
+        assert_eq!(parsed["monitors"][0]["name"], "Servis \"⚡\" \\ blue\nline");
+        let newline = parse_uptime_kuma_exposition(
+            r#"monitor_status{monitor_name="Line\n⚡",monitor_id="8"} 1
+"#,
+        );
+        assert_eq!(newline["monitors"][0]["name"], "Line\n⚡");
+    }
+
+    #[test]
+    fn uptime_kuma_legacy_without_ids_uses_name_fallback() {
+        let parsed = parse_uptime_kuma_exposition(
+            r#"monitor_status{monitor_name="Legacy",monitor_type="http"} 1
+monitor_response_time{monitor_name="Legacy",monitor_type="http"} 12.5
+"#,
+        );
+        assert_eq!(parsed["total"], 1);
+        assert_eq!(parsed["monitors"][0]["name"], "Legacy");
+        assert_eq!(parsed["monitors"][0]["response_time_ms"], 12.5);
+        assert!(parsed["monitors"][0]["id"].is_null());
+    }
+
+    #[test]
+    fn uptime_kuma_skips_malformed_labels_without_poisoning_valid_monitors() {
+        let parsed = parse_uptime_kuma_exposition(
+            r#"monitor_status{monitor_name="Good ⚡",monitor_id="7"} 1
+monitor_status{monitor_name="Bad\q",monitor_id="8"} 0
+monitor_status{monitor_name="Unclosed,monitor_id="9"} 0
+monitor_status{monitor_name="Duplicate",monitor_id="10",monitor_id="11"} 0
+monitor_status{monitor_id="12"} 0
+monitor_status{monitor_name="Bad value",monitor_id="13"} nope
+monitor_status{monitor_name="Bad label",bad-label="x",monitor_id="16"} 0
+monitor_status{monitor_name="Also good",monitor_id="14"} 0
+"#,
+        );
+        assert_eq!(parsed["total"], 2);
+        assert_eq!(parsed["summary"]["up"], 1);
+        assert_eq!(parsed["summary"]["down"], 1);
+        let monitors = parsed["monitors"].as_array().expect("monitors");
+        assert!(monitors.iter().any(|monitor| monitor["id"] == "7"));
+        assert!(monitors.iter().any(|monitor| monitor["id"] == "14"));
     }
 
     #[test]
@@ -244,6 +332,57 @@ monitor_cert_days_remaining{monitor_name="Duplicate",monitor_id="8",monitor_type
             }))
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn range_cap_counts_both_endpoints_at_exact_boundaries() {
+        let cases = [
+            ("1700000000", "1700000999", "1700001000", "1s"),
+            ("1700000000.000", "1700000999.000", "1700001000.000", "1s"),
+            (
+                "2023-11-14T22:13:20Z",
+                "2023-11-14T22:29:59Z",
+                "2023-11-14T22:30:00Z",
+                "1s",
+            ),
+            (
+                "2023-11-14T23:13:20+01:00",
+                "2023-11-14T23:29:59+01:00",
+                "2023-11-14T23:30:00+01:00",
+                "1s",
+            ),
+            ("1700000000.001", "1700001000.000", "1700001000.001", "1s"),
+            ("1700000000", "1700059940", "1700060000", "60s"),
+            ("1.700000000e9", "1.700000999e9", "1.700001000e9", "1s"),
+        ];
+        let (registry, hits) = counting_range_query_registry().await;
+        for (index, (start, accepted_end, rejected_end, step)) in cases.iter().enumerate() {
+            let accepted = call_range(&registry, start, accepted_end, step)
+                .await
+                .unwrap();
+            assert_eq!(accepted["status"], "success");
+            assert_eq!(hits.load(Ordering::SeqCst), index + 1);
+            assert!(call_range(&registry, start, rejected_end, step)
+                .await
+                .is_err());
+            assert_eq!(hits.load(Ordering::SeqCst), index + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn range_query_rejects_unrepresentable_times_before_upstream() {
+        let cases = [
+            ("1700000000.0005", "1700000001", "1s"),
+            ("2023-11-14T22:13:20.0005Z", "2023-11-14T22:13:21Z", "1s"),
+            ("9007199254740993", "9007199254740994", "1s"),
+            ("1e-4", "1700000001", "1s"),
+            ("1e999", "1700000001", "1s"),
+        ];
+        let (registry, hits) = counting_range_query_registry().await;
+        for (start, end, step) in cases {
+            assert!(call_range(&registry, start, end, step).await.is_err());
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

@@ -158,12 +158,16 @@ pub fn parse_uptime_kuma_exposition(text: &str) -> Value {
             continue;
         };
 
-        let labels = parse_prom_labels(labels_str);
+        let Some(labels) = parse_prom_labels(labels_str) else {
+            continue;
+        };
         let id = labels.get("monitor_id").cloned();
-        let name = labels
-            .get("monitor_name")
-            .cloned()
-            .unwrap_or_else(|| "unknown".to_string());
+        if id.as_deref() == Some("") {
+            continue;
+        }
+        let Some(name) = labels.get("monitor_name").cloned() else {
+            continue;
+        };
         let key = match &id {
             Some(id) => format!("id:{id}"),
             None => format!("name:{name}"),
@@ -242,59 +246,75 @@ pub fn parse_uptime_kuma_exposition(text: &str) -> Value {
     })
 }
 
-fn parse_prom_labels(raw: &str) -> BTreeMap<String, String> {
+fn parse_prom_labels(raw: &str) -> Option<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
     let mut chars = raw.chars().peekable();
-    while chars.peek().is_some() {
-        while chars
-            .peek()
-            .is_some_and(|ch| *ch == ',' || ch.is_whitespace())
-        {
-            chars.next();
-        }
+    while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
+        chars.next();
+    }
+    if chars.peek().is_none() {
+        return Some(map);
+    }
+    loop {
         let mut key = String::new();
         while chars.peek().is_some_and(|ch| *ch != '=') {
-            key.push(chars.next().expect("peeked character"));
+            let ch = chars.next()?;
+            if ch == ',' || ch == '"' || ch.is_control() {
+                return None;
+            }
+            key.push(ch);
         }
         if chars.next() != Some('=') {
-            break;
+            return None;
         }
         while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
             chars.next();
         }
         if chars.next() != Some('"') {
-            for ch in chars.by_ref() {
-                if ch == ',' {
-                    break;
-                }
-            }
-            continue;
+            return None;
         }
         let mut value = String::new();
-        let mut closed = false;
-        while let Some(ch) = chars.next() {
-            match ch {
-                '"' => {
-                    closed = true;
-                    break;
-                }
-                '\\' => match chars.next() {
-                    Some('n') => value.push('\n'),
-                    Some(escaped) => value.push(escaped),
-                    None => break,
+        loop {
+            match chars.next()? {
+                '"' => break,
+                '\\' => match chars.next()? {
+                    'n' => value.push('\n'),
+                    '\\' => value.push('\\'),
+                    '"' => value.push('"'),
+                    _ => return None,
                 },
-                _ => value.push(ch),
+                ch if ch.is_control() => return None,
+                ch => value.push(ch),
             }
         }
-        if !closed {
-            break;
-        }
         let key = key.trim();
-        if !key.is_empty() {
-            map.insert(key.to_string(), value);
+        if !key
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+            || !key
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            return None;
+        }
+        if map.insert(key.to_string(), value).is_some() {
+            return None;
+        }
+        while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
+            chars.next();
+        }
+        match chars.next() {
+            None => return Some(map),
+            Some(',') => {
+                while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
+                    chars.next();
+                }
+                chars.peek()?;
+            }
+            _ => return None,
         }
     }
-    map
 }
 
 #[async_trait]
