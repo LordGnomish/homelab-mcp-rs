@@ -675,7 +675,7 @@ mod tests {
             "EXAMPLE",
             "a b",
             "a/b",
-            "ð§ª",
+            "\u{1f9ea}",
         ] {
             let mut r = receipt();
             let mut x = expected();
