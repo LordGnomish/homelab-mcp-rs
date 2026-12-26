@@ -23,7 +23,7 @@ pub struct RepeatingPlan {
 
 fn re_vehicle_name() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._-]{1,64}$").expect("valid vehicle regex"))
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_.:-]{1,64}$").expect("valid vehicle regex"))
 }
 
 fn re_time_hhmm() -> &'static Regex {
@@ -97,7 +97,7 @@ pub fn validate_phases(phases: i64) -> Result<u8, McpError> {
 pub fn validate_vehicle_name(name: &str) -> Result<String, McpError> {
     if name == "." || name == ".." || name.contains("..") || !re_vehicle_name().is_match(name) {
         return Err(McpError::Validation(
-            "vehicle_name must match ^[A-Za-z0-9._-]{1,64}$ and cannot contain '..'".to_string(),
+            "vehicle_name must match ^[A-Za-z0-9_.:-]{1,64}$ and cannot contain '..'".to_string(),
         ));
     }
     Ok(name.to_string())
