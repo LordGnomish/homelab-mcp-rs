@@ -5,7 +5,7 @@ use mcp_core::args::{opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
 use mcp_core::project::{not_there, project_named_list, take_list};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
-use mcp_core::validate::validate_no_control_chars;
+use mcp_core::validate::{rfc3339_to_unix_seconds, validate_no_control_chars};
 use regex::Regex;
 use serde_json::{json, Value};
 
@@ -62,6 +62,39 @@ fn step_to_seconds(step: &str) -> Option<u64> {
         _ => return None,
     };
     num.checked_mul(mult)
+}
+
+fn query_time(raw: &str, field: &str) -> Result<f64, McpError> {
+    if let Ok(seconds) = raw.parse::<f64>() {
+        if seconds.is_finite() {
+            return Ok(seconds);
+        }
+    }
+    rfc3339_to_unix_seconds(raw).ok_or_else(|| {
+        McpError::Validation(format!(
+            "{field} must be a finite Unix timestamp or an RFC3339 time"
+        ))
+    })
+}
+
+fn validate_range(start: &str, end: &str, step: &str) -> Result<(), McpError> {
+    let start_seconds = query_time(start, "start")?;
+    let end_seconds = query_time(end, "end")?;
+    if end_seconds <= start_seconds {
+        return Err(McpError::Validation(
+            "end timestamp must be greater than start timestamp".to_string(),
+        ));
+    }
+    let step_seconds = step_to_seconds(step)
+        .ok_or_else(|| McpError::Validation("step is too large".to_string()))?
+        as f64;
+    let points = ((end_seconds - start_seconds) / step_seconds).floor();
+    if !points.is_finite() || points > 1000.0 {
+        return Err(McpError::Validation(format!(
+            "range query would return ~{points:.0} points; maximum allowed is 1000 (increase step)"
+        )));
+    }
+    Ok(())
 }
 
 // 1. promql_instant_query
@@ -148,24 +181,7 @@ impl ToolHandler for PromqlRangeQueryTool {
             ));
         }
 
-        // Enforce max 1000 points when start & end are numeric Unix timestamps
-        if let (Ok(s_ts), Ok(e_ts), Some(step_s)) = (
-            start.parse::<i64>(),
-            end.parse::<i64>(),
-            step_to_seconds(&step),
-        ) {
-            if e_ts <= s_ts {
-                return Err(McpError::Validation(
-                    "end timestamp must be greater than start timestamp".to_string(),
-                ));
-            }
-            let points = ((e_ts - s_ts) as u64) / step_s.max(1);
-            if points > 1000 {
-                return Err(McpError::Validation(format!(
-                    "range query would return ~{points} points; maximum allowed is 1000 (increase step)"
-                )));
-            }
-        }
+        validate_range(&start, &end, &step)?;
 
         let params = vec![
             ("query".to_string(), q),

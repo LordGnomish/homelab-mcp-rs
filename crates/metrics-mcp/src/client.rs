@@ -113,6 +113,7 @@ impl MetricsClient {
 pub fn parse_uptime_kuma_exposition(text: &str) -> Value {
     #[derive(Default)]
     struct MonitorRec {
+        id: Option<String>,
         name: String,
         monitor_type: Option<String>,
         url: Option<String>,
@@ -158,11 +159,17 @@ pub fn parse_uptime_kuma_exposition(text: &str) -> Value {
         };
 
         let labels = parse_prom_labels(labels_str);
+        let id = labels.get("monitor_id").cloned();
         let name = labels
             .get("monitor_name")
             .cloned()
             .unwrap_or_else(|| "unknown".to_string());
-        let entry = monitors.entry(name.clone()).or_insert_with(|| MonitorRec {
+        let key = match &id {
+            Some(id) => format!("id:{id}"),
+            None => format!("name:{name}"),
+        };
+        let entry = monitors.entry(key).or_insert_with(|| MonitorRec {
+            id,
             name,
             ..Default::default()
         });
@@ -210,6 +217,7 @@ pub fn parse_uptime_kuma_exposition(text: &str) -> Value {
                 _ => "unknown",
             };
             json!({
+                "id": m.id,
                 "name": m.name,
                 "type": m.monitor_type,
                 "url": m.url,
@@ -236,40 +244,54 @@ pub fn parse_uptime_kuma_exposition(text: &str) -> Value {
 
 fn parse_prom_labels(raw: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i] == b',' || bytes[i] == b' ') {
-            i += 1;
+    let mut chars = raw.chars().peekable();
+    while chars.peek().is_some() {
+        while chars
+            .peek()
+            .is_some_and(|ch| *ch == ',' || ch.is_whitespace())
+        {
+            chars.next();
         }
-        let key_start = i;
-        while i < bytes.len() && bytes[i] != b'=' {
-            i += 1;
+        let mut key = String::new();
+        while chars.peek().is_some_and(|ch| *ch != '=') {
+            key.push(chars.next().expect("peeked character"));
         }
-        if i >= bytes.len() {
+        if chars.next() != Some('=') {
             break;
         }
-        let key = raw[key_start..i].trim().to_string();
-        i += 1; // skip '='
-        if i < bytes.len() && bytes[i] == b'"' {
-            i += 1;
-            let mut val = String::new();
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 1;
-                    val.push(bytes[i] as char);
-                    i += 1;
-                } else if bytes[i] == b'"' {
-                    i += 1;
+        while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
+            chars.next();
+        }
+        if chars.next() != Some('"') {
+            for ch in chars.by_ref() {
+                if ch == ',' {
                     break;
-                } else {
-                    val.push(bytes[i] as char);
-                    i += 1;
                 }
             }
-            if !key.is_empty() {
-                map.insert(key, val);
+            continue;
+        }
+        let mut value = String::new();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                '\\' => match chars.next() {
+                    Some('n') => value.push('\n'),
+                    Some(escaped) => value.push(escaped),
+                    None => break,
+                },
+                _ => value.push(ch),
             }
+        }
+        if !closed {
+            break;
+        }
+        let key = key.trim();
+        if !key.is_empty() {
+            map.insert(key.to_string(), value);
         }
     }
     map

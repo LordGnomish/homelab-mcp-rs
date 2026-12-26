@@ -86,12 +86,55 @@ monitor_cert_is_valid{monitor_name="web-edge",monitor_type="http",monitor_url="h
         serve(checked(OPENAPI, app)).await
     }
 
+    async fn range_query_registry() -> ToolRegistry {
+        let base = spawn_mock_metrics().await;
+        let client = Arc::new(MetricsClient::new_for_test(Some(base), None));
+        let mut registry = ToolRegistry::new();
+        tools::register_all(&mut registry, client);
+        registry
+    }
+
     #[test]
     fn parses_uptime_kuma_exposition_format() {
         let parsed = parse_uptime_kuma_exposition(SAMPLE_KUMA_METRICS);
         assert_eq!(parsed["total"], 2);
         assert_eq!(parsed["summary"]["up"], 1);
         assert_eq!(parsed["summary"]["down"], 1);
+    }
+
+    #[test]
+    fn uptime_kuma_preserves_unicode_monitor_names() {
+        let parsed = parse_uptime_kuma_exposition(
+            r#"monitor_status{monitor_name="Servis ⚡",monitor_id="7",monitor_type="http",monitor_url="https://example.com/a"} 1
+monitor_response_time{monitor_name="Servis ⚡",monitor_id="7",monitor_type="http",monitor_url="https://example.com/a"} 12.5
+"#,
+        );
+        assert_eq!(parsed["total"], 1);
+        assert_eq!(parsed["monitors"][0]["name"], "Servis ⚡");
+        assert_eq!(parsed["monitors"][0]["response_time_ms"], 12.5);
+    }
+
+    #[test]
+    fn uptime_kuma_separates_duplicate_names_by_id() {
+        let parsed = parse_uptime_kuma_exposition(
+            r#"monitor_status{monitor_name="Duplicate",monitor_id="7",monitor_type="http",monitor_url="https://example.com/a"} 1
+monitor_response_time{monitor_name="Duplicate",monitor_id="7",monitor_type="http",monitor_url="https://example.com/a"} 12.5
+monitor_status{monitor_name="Duplicate",monitor_id="8",monitor_type="http",monitor_url="https://example.com/b"} 0
+monitor_cert_days_remaining{monitor_name="Duplicate",monitor_id="8",monitor_type="http",monitor_url="https://example.com/b"} 20
+"#,
+        );
+        assert_eq!(parsed["total"], 2);
+        assert_eq!(parsed["summary"]["up"], 1);
+        assert_eq!(parsed["summary"]["down"], 1);
+        let monitors = parsed["monitors"].as_array().expect("monitors");
+        assert_eq!(monitors.len(), 2);
+        assert!(monitors
+            .iter()
+            .all(|monitor| monitor["name"] == "Duplicate"));
+        assert_eq!(monitors[0]["id"], "7");
+        assert_eq!(monitors[0]["response_time_ms"], 12.5);
+        assert_eq!(monitors[1]["id"], "8");
+        assert_eq!(monitors[1]["cert_days_remaining"], 20.0);
     }
 
     #[tokio::test]
@@ -169,6 +212,87 @@ monitor_cert_is_valid{monitor_name="web-edge",monitor_type="http",monitor_url="h
             }))
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn range_cap_rejects_fractional_numeric_timestamps() {
+        let registry = range_query_registry().await;
+        assert!(registry
+            .get("promql_range_query")
+            .unwrap()
+            .call(json!({
+                "query": "up",
+                "start": "1700000000.5",
+                "end": "1700100000.5",
+                "step": "1s"
+            }))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn range_cap_rejects_rfc3339_timestamps() {
+        let registry = range_query_registry().await;
+        assert!(registry
+            .get("promql_range_query")
+            .unwrap()
+            .call(json!({
+                "query": "up",
+                "start": "2023-11-14T22:13:20Z",
+                "end": "2023-11-16T22:13:20Z",
+                "step": "1s"
+            }))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn range_query_accepts_valid_rfc3339_times() {
+        let registry = range_query_registry().await;
+        let valid = registry
+            .get("promql_range_query")
+            .unwrap()
+            .call(json!({
+                "query": "up",
+                "start": "2023-11-14T22:13:20Z",
+                "end": "2023-11-14T22:14:20Z",
+                "step": "60s"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(valid["status"], "success");
+        let fractional = registry
+            .get("promql_range_query")
+            .unwrap()
+            .call(json!({
+                "query": "up",
+                "start": "2023-11-14T22:13:20.100Z",
+                "end": "2023-11-14T22:13:20.900Z",
+                "step": "1s"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(fractional["status"], "success");
+    }
+
+    #[tokio::test]
+    async fn invalid_range_time_is_rejected_before_upstream() {
+        let (base, _port, hits) = mcp_core::test_support::spawn_counting_tcp_upstream().await;
+        let client = Arc::new(MetricsClient::new_for_test(Some(base), None));
+        let mut registry = ToolRegistry::new();
+        tools::register_all(&mut registry, client);
+        assert!(registry
+            .get("promql_range_query")
+            .unwrap()
+            .call(json!({
+                "query": "up",
+                "start": "not-a-time",
+                "end": "2023-11-14T22:14:20Z",
+                "step": "60s"
+            }))
+            .await
+            .is_err());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

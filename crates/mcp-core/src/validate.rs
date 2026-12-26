@@ -248,6 +248,26 @@ pub fn clamp_pagination(
 /// Strict RFC 3339 timestamp parser (zero dependencies). Returns the instant
 /// normalised to UTC as YYYY-MM-DDTHH:MM:SSZ (fractional seconds truncated).
 pub fn rfc3339_to_utc(input: &str) -> Option<String> {
+    normalize_rfc3339(input).map(|(_, utc)| utc)
+}
+
+pub fn rfc3339_to_unix_seconds(input: &str) -> Option<f64> {
+    let (seconds, _) = normalize_rfc3339(input)?;
+    let bytes = input.as_bytes();
+    let fraction = if bytes.get(19) == Some(&b'.') {
+        let start = 20;
+        let mut end = start;
+        while bytes.get(end).is_some_and(|byte| byte.is_ascii_digit()) {
+            end += 1;
+        }
+        format!("0.{}", &input[start..end]).parse().ok()?
+    } else {
+        0.0
+    };
+    Some(seconds as f64 + fraction)
+}
+
+fn normalize_rfc3339(input: &str) -> Option<(i64, String)> {
     let b = input.as_bytes();
     if b.len() < 20 || !b.is_ascii() {
         return None;
@@ -340,17 +360,20 @@ pub fn rfc3339_to_utc(input: &str) -> Option<String> {
     if !(0..=9999).contains(&yr) {
         return None;
     }
-    Some(format!(
-        "{yr:04}-{mm:02}-{dd:02}T{:02}:{:02}:{:02}Z",
-        tod / 3600,
-        (tod % 3600) / 60,
-        tod % 60
+    Some((
+        secs,
+        format!(
+            "{yr:04}-{mm:02}-{dd:02}T{:02}:{:02}:{:02}Z",
+            tod / 3600,
+            (tod % 3600) / 60,
+            tod % 60
+        ),
     ))
 }
 
 #[cfg(test)]
 mod rfc3339_tests {
-    use super::rfc3339_to_utc;
+    use super::{rfc3339_to_unix_seconds, rfc3339_to_utc};
 
     #[test]
     fn parses_and_normalises() {
@@ -370,6 +393,18 @@ mod rfc3339_tests {
             rfc3339_to_utc("2024-02-29T00:00:00Z").as_deref(),
             Some("2024-02-29T00:00:00Z")
         );
+        assert_eq!(
+            rfc3339_to_unix_seconds("2023-11-14T22:13:20Z"),
+            Some(1_700_000_000.0)
+        );
+        assert_eq!(
+            rfc3339_to_unix_seconds("2023-11-14T23:13:20+01:00"),
+            Some(1_700_000_000.0)
+        );
+        assert_eq!(
+            rfc3339_to_unix_seconds("2023-11-14T22:13:20.25Z"),
+            Some(1_700_000_000.25)
+        );
     }
 
     #[test]
@@ -385,6 +420,7 @@ mod rfc3339_tests {
             "not a date at all!!",
         ] {
             assert!(rfc3339_to_utc(bad).is_none(), "{bad}");
+            assert!(rfc3339_to_unix_seconds(bad).is_none(), "{bad}");
         }
     }
 }
