@@ -290,7 +290,7 @@ impl Policy {
 
     /// Rollback advice requires a separately authenticated exact intent,
     /// independent availability check of the prior artifact and a fresh timestamp.
-    /// This does not claim that the artifact is running or safe to restore.
+    /// This does not establish that the artifact is running or safe to restore.
     pub fn rollback(
         &mut self,
         intent: Intent,
