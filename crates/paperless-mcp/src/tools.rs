@@ -142,7 +142,7 @@ impl ToolHandler for SearchDocumentsTool {
             .0
             .request(Method::GET, "/api/documents/", &query, None)
             .await?;
-        Ok(project_results_page(
+        project_results_page(
             raw,
             &[
                 "id",
@@ -165,7 +165,7 @@ impl ToolHandler for SearchDocumentsTool {
                 "custom_fields.{field,value}",
                 "__search_hit__.{score,rank,highlights,note_highlights}",
             ],
-        ))
+        )
     }
 }
 
@@ -259,7 +259,7 @@ macro_rules! paperless_list_tool {
                     ("page_size".to_string(), page_size.to_string()),
                 ];
                 let raw = self.0.request(Method::GET, $endpoint, &query, None).await?;
-                Ok(project_results_page(raw, $fields))
+                project_results_page(raw, $fields)
             }
         }
     };
