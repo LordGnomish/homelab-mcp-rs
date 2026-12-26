@@ -206,7 +206,7 @@ impl ToolHandler for GetEnergySummaryTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "get_energy_summary".to_string(),
-            description: "Get a compact energy and EV charging overview (PV W, grid W, home W, battery SoC/W, loadpoints, smart cost)."
+            description: "Get a compact energy and EV charging overview (PV W, grid W, home W, battery SoC/W, loadpoints, smart cost). Autarky ratios are between 0 and 1; SoC values are percentages."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -244,6 +244,7 @@ impl ToolHandler for GetEnergySummaryTool {
                             "vehicle_range_km": lp.get("vehicleRange").cloned().unwrap_or(Value::Null),
                             "limit_soc_pct": lp.get("limitSoc").cloned().unwrap_or(Value::Null),
                             "effective_limit_soc_pct": lp.get("effectiveLimitSoc").cloned().unwrap_or(Value::Null),
+                            "effective_plan_soc_pct": lp.get("effectivePlanSoc").cloned().unwrap_or(Value::Null),
                             "limit_energy_kwh": lp.get("limitEnergy").cloned().unwrap_or(Value::Null),
                             "charged_energy_wh": lp.get("chargedEnergy").cloned().unwrap_or(Value::Null),
                             "min_current_a": lp.get("minCurrent").cloned().unwrap_or(Value::Null),
@@ -267,6 +268,8 @@ impl ToolHandler for GetEnergySummaryTool {
             "pv_power_w": extract_pv_power(&state),
             "grid_power_w": extract_grid_power(&state),
             "home_power_w": state.get("homePower").cloned().unwrap_or_else(|| json!(0)),
+            "autarky_home_ratio": state.get("autarkyHome").cloned().unwrap_or(Value::Null),
+            "autarky_loadpoints_ratio": state.get("autarkyLoadpoints").cloned().unwrap_or(Value::Null),
             "green_share_home_pct": state.get("greenShareHome").cloned().unwrap_or(Value::Null),
             "green_share_loadpoints_pct": state.get("greenShareLoadpoints").cloned().unwrap_or(Value::Null),
             "battery": Value::Object(extract_battery_overview(&state)),
