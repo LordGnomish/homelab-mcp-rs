@@ -676,6 +676,67 @@ impl ToolHandler for DeleteShareTool {
     }
 }
 
+fn destination_folder(path: &str) -> &str {
+    path.rsplit_once('/').map_or(
+        "/",
+        |(parent, _)| {
+            if parent.is_empty() {
+                "/"
+            } else {
+                parent
+            }
+        },
+    )
+}
+
+fn visibility_in_shares(raw: &Value, folder: &str) -> &'static str {
+    let Some(shares) = raw.pointer("/ocs/data").and_then(Value::as_array) else {
+        return "unknown";
+    };
+    let mut complete = raw
+        .pointer("/ocs/meta/totalitems")
+        .is_none_or(|total| total.as_u64() == Some(shares.len() as u64));
+    for share in shares {
+        let kind = share.get("share_type").and_then(Value::as_i64);
+        let path = share.get("path").and_then(Value::as_str);
+        let (Some(kind), Some(path)) = (kind, path) else {
+            complete = false;
+            continue;
+        };
+        if kind == 3 && path == folder {
+            return "yes";
+        }
+        match normalize_webdav_path(path) {
+            Ok(normalized) if normalized == path => {}
+            _ => complete = false,
+        }
+    }
+    if complete {
+        "no"
+    } else {
+        "unknown"
+    }
+}
+
+async fn destination_folder_public_link(client: &NextcloudClient, folder: &str) -> &'static str {
+    let query = [
+        ("path".to_string(), folder.to_string()),
+        ("reshares".to_string(), "true".to_string()),
+    ];
+    match client
+        .ocs_request(
+            Method::GET,
+            "/ocs/v2.php/apps/files_sharing/api/v1/shares",
+            &query,
+            None,
+        )
+        .await
+    {
+        Ok(raw) => visibility_in_shares(&raw, folder),
+        Err(_) => "unknown",
+    }
+}
+
 // 13. move_path (write, destructive)
 struct MovePathTool(Arc<NextcloudClient>);
 
@@ -684,7 +745,7 @@ impl ToolHandler for MovePathTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "move_path".to_string(),
-            description: "Move or rename a file/folder via WebDAV MOVE (traversal-guarded, overwrite defaults to false)."
+            description: "Move or rename a file/folder via WebDAV MOVE (traversal-guarded, overwrite defaults to false). After success, destination_folder is the parent folder and destination_folder_public_link is yes, no, or unknown. Unknown means the read-only share lookup was unavailable or incomplete; no share URL, token, or password is returned."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -716,15 +777,22 @@ impl ToolHandler for MovePathTool {
         ticket
             .done(&res, json!({ "status": res.as_ref().ok() }))
             .await;
-        res.map(|status| {
-            json!({
-                "moved": true,
-                "source_path": src,
-                "destination_path": dst,
-                "overwrite": overwrite,
-                "status": status
-            })
-        })
+        match res {
+            Ok(status) => {
+                let folder = destination_folder(&dst).to_string();
+                let public_link = destination_folder_public_link(self.0.as_ref(), &folder).await;
+                Ok(json!({
+                    "moved": true,
+                    "source_path": src,
+                    "destination_path": dst,
+                    "destination_folder": folder,
+                    "destination_folder_public_link": public_link,
+                    "overwrite": overwrite,
+                    "status": status
+                }))
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
