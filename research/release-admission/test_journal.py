@@ -212,5 +212,82 @@ journal.append(sys.argv[1], 'synthetic-journal', 'synthetic-target', sys.argv[2]
     def test_process_death_after_dir_fsync(self):
         self.crash("after_directory_fsync")
 
+    def test_competing_final_name_never_overwritten(self):
+        old = self.record(0).read_bytes()
+        final = self.record(1)
+        sentinel = b"synthetic competing writer"
+        def inject(at):
+            if at == "after_file_fsync":
+                with final.open("xb") as f:
+                    f.write(sentinel)
+        with self.assertRaises(FileExistsError):
+            journal.append(self.path,J,T,self.head,"intent",1,1,D1,_checkpoint=inject)
+        self.assertEqual(self.record(0).read_bytes(), old)
+        self.assertEqual(final.read_bytes(), sentinel)
+        with self.assertRaises(journal.Hold):
+            self.inspect()
+        self.assertEqual(final.read_bytes(), sentinel)
+
+    def test_simultaneous_writers_only_one_receipt(self):
+        import threading
+        barrier = threading.Barrier(2)
+        results = []
+        def writer(intent):
+            try:
+                barrier.wait(timeout=5)
+                results.append(journal.append(self.path,J,T,self.head,"intent",1,intent,D1))
+            except Exception as e:
+                results.append(e)
+        workers = [threading.Thread(target=writer,args=(i,),daemon=True) for i in (1,2)]
+        for t in workers: t.start()
+        for t in workers: t.join(timeout=10)
+        self.assertTrue(all(not t.is_alive() for t in workers))
+        self.assertEqual(len(results),2)
+        wins = [v for v in results if type(v) is str]
+        losses = [v for v in results if isinstance(v,journal.Hold)]
+        self.assertEqual(len(wins),1,results)
+        self.assertEqual(len(losses),1,results)
+        self.assertIn(str(losses[0]),("journal busy","external anchor mismatch"))
+        self.assertEqual(len(self.inspect(wins[0])),2)
+        self.assertFalse(self.record(2).exists())
+        with self.assertRaises(journal.Hold):
+            self.inspect()
+
+    def test_tail_deletion_with_newer_external_anchor(self):
+        newer=self.append()
+        self.record(1).unlink()
+        before={p.name:p.read_bytes() for p in self.path.iterdir()}
+        with self.assertRaises(journal.Hold):
+            self.inspect(newer)
+        with self.assertRaises(journal.Hold):
+            self.append(newer)
+        self.assertEqual({p.name:p.read_bytes() for p in self.path.iterdir()},before)
+        self.assertFalse(self.record(1).exists())
+
+    def test_death_before_temp_creation_no_mutation(self):
+        before={p.name:p.read_bytes() for p in self.path.iterdir()}
+        command = """import os,sys,journal
+def kill(*args, **kwargs):
+    os._exit(73)
+journal.publish_record=kill
+journal.append(sys.argv[1], 'synthetic-journal', 'synthetic-target', sys.argv[2], 'intent', 1, 1, '2'*64)
+"""
+        r=subprocess.run([sys.executable,"-c",command,str(self.path),self.head],
+                         cwd=Path(__file__).resolve().parent,timeout=10,capture_output=True)
+        self.assertEqual(r.returncode,73,r.stderr)
+        self.assertEqual({p.name:p.read_bytes() for p in self.path.iterdir()},before)
+        self.assertEqual(len(self.inspect()),1)
+
+    def test_stale_anchor_denial_does_not_change_snapshot(self):
+        newer=self.append()
+        before={p.name:p.read_bytes() for p in self.path.iterdir()}
+        with self.assertRaises(journal.Hold):
+            self.inspect()
+        with self.assertRaises(journal.Hold):
+            self.append()
+        self.assertEqual({p.name:p.read_bytes() for p in self.path.iterdir()},before)
+        self.assertEqual(len(self.inspect(newer)),2)
+
+
 if __name__ == "__main__":
     unittest.main()
