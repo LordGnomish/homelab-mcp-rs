@@ -642,7 +642,7 @@ mod tests {
             json!({ "id": "a" })
         );
         let page = json!({ "count": 1, "next": null, "results": [{ "id": 4 }] });
-        assert_eq!(project_results_page(page.clone(), &["id"]), page);
+        assert_eq!(project_results_page(page.clone(), &["id"]).unwrap(), page);
     }
 
     #[test]
