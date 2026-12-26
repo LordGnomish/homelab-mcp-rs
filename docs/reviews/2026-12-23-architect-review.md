@@ -51,7 +51,7 @@ The owner's rule of 23 December 2026. This item comes before all other open item
 ### R3. One write switch for all servers (run)
 
 - **Where:** `crates/mcp-core`, then every server.
-- **Now:** unifi, home-assistant, nextcloud, adguard, paperless and immich have no read-only switch. Where a switch exists, writes are on by default. The `confirm_*` fields are filled in by the model itself, so they stop slips, not wrong decisions.
+- **Now:** unifi, home-assistant, nextcloud, paperless and immich have no read-only switch. Where a switch exists, writes are on by default. The `confirm_*` fields are filled in by the model itself, so they stop slips, not wrong decisions.
 - **Must:** one switch in the core, on by default, based on `read_only_hint`. In read-only mode write tools are neither listed nor callable. A value that is not a clear yes or no stops the start. The old names keep working for one release.
 - **Done when:** one table test covers every server with: not set, `true`, `false`, and a bad value.
 
