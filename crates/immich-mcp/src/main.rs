@@ -40,6 +40,8 @@ mod tests {
 
     use axum::http::{Method, Uri};
     use axum::{Json, Router};
+    use mcp_core::error::McpError;
+    use mcp_core::project::finish;
     use mcp_core::protocol::{validate_tool_arguments, ToolRegistry};
     use mcp_core::test_support::{
         assert_answers, assert_broken_answers, assert_health, checked, serve, BrokenUpstream,
@@ -85,6 +87,35 @@ mod tests {
                 Json(marked_answer(uri.path()))
             });
         (serve(checked(OPENAPI, app)).await, requests)
+    }
+
+    async fn call_list_people(
+        answer: Value,
+    ) -> (Result<Value, McpError>, Arc<Mutex<Vec<(String, Value)>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&requests);
+        let app = Router::new().fallback(move |method: Method, uri: Uri, body: String| {
+            let answer = answer.clone();
+            let log = Arc::clone(&log);
+            async move {
+                let body: Value = serde_json::from_str(&body).unwrap_or_default();
+                log.lock().unwrap().push((format!("{method} {uri}"), body));
+                Json(answer)
+            }
+        });
+        let base = serve(app).await;
+        let client = Arc::new(ImmichClient::new_for_test(base, "example-api-key"));
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+        let result = reg.get("list_people").unwrap().call(json!({})).await;
+        (result, requests)
+    }
+
+    fn assert_only_people_get(requests: &Arc<Mutex<Vec<(String, Value)>>>) {
+        assert_eq!(
+            requests.lock().unwrap().as_slice(),
+            [("GET /api/people".to_string(), Value::Null)]
+        );
     }
 
     #[test]
@@ -231,6 +262,79 @@ mod tests {
             ],
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn list_people_rejects_missing_null_and_malformed_lists() {
+        for answer in [
+            json!({ "total": 1, "hidden": 0 }),
+            json!({ "total": 1, "hidden": 0, "people": null }),
+            json!({ "total": 1, "hidden": 0, "people": 7 }),
+            json!({ "total": 1, "hidden": 0, "people": "bad" }),
+            json!({ "total": 1, "hidden": 0, "people": {} }),
+        ] {
+            let (result, requests) = call_list_people(answer).await;
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "upstream HTTP 502: the answer has no list of people"
+            );
+            assert_only_people_get(&requests);
+        }
+    }
+
+    #[tokio::test]
+    async fn list_people_rejects_null_scalar_and_mixed_entries() {
+        for people in [
+            json!([null]),
+            json!([7]),
+            json!([{ "id": SAMPLE_ASSET_ID, "name": "Kim" }, null]),
+            json!([["nested"]]),
+            json!(["bad", { "id": SAMPLE_ASSET_ID, "name": "Kim" }]),
+        ] {
+            let answer = json!({ "total": 2, "hidden": 0, "people": people });
+            let (result, requests) = call_list_people(answer).await;
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "upstream HTTP 502: the answer has no list of person objects"
+            );
+            assert_only_people_get(&requests);
+        }
+    }
+
+    #[tokio::test]
+    async fn list_people_preserves_valid_response_shapes() {
+        for (answer, expected, note) in [
+            (json!([]), json!([]), None),
+            (
+                json!([{ "id": SAMPLE_ASSET_ID, "name": "Kim" }]),
+                json!([{ "id": SAMPLE_ASSET_ID, "name": "Kim" }]),
+                None,
+            ),
+            (
+                json!({ "total": 0, "hidden": 0, "hasNextPage": false, "people": [] }),
+                json!({ "total": 0, "hidden": 0, "hasNextPage": false, "people": [] }),
+                None,
+            ),
+            (
+                json!({
+                    "total": 1,
+                    "hidden": 0,
+                    "people": [{ "id": SAMPLE_ASSET_ID, "name": "Kim", "unknown": "drop" }]
+                }),
+                json!({
+                    "total": 1,
+                    "hidden": 0,
+                    "people": [{ "id": SAMPLE_ASSET_ID, "name": "Kim" }]
+                }),
+                Some("Not shown, because secret or not on the list of this tool: people[].unknown"),
+            ),
+        ] {
+            let (result, requests) = call_list_people(answer).await;
+            let texts = finish(result.unwrap(), true).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&texts[0]).unwrap(), expected);
+            assert_eq!(texts.get(1).map(String::as_str), note);
+            assert_only_people_get(&requests);
+        }
     }
 
     #[tokio::test]
