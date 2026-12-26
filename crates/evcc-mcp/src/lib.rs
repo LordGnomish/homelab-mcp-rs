@@ -708,7 +708,7 @@ mod tests {
             .unwrap();
         reg.get("set_loadpoint_vehicle")
             .unwrap()
-            .call(json!({ "loadpoint_id": 1, "vehicle_name": null, "clear": true }))
+            .call(json!({ "loadpoint_id": 1, "clear": true }))
             .await
             .unwrap();
         reg.get("set_vehicle_plan")
@@ -742,7 +742,7 @@ mod tests {
             .unwrap();
         reg.get("set_battery_grid_charge_limit")
             .unwrap()
-            .call(json!({ "cost": null, "clear": true }))
+            .call(json!({ "clear": true }))
             .await
             .unwrap();
         reg.get("set_battery_discharge_control")
@@ -965,10 +965,35 @@ mod tests {
         let (base_url, mock) = spawn_mock_evcc(None).await;
         let (reg, _) = build_test_registry(base_url, None, AuditLogger::new(SERVICE_NAME));
 
+        for (tool, value_field, value_type) in [
+            ("set_battery_grid_charge_limit", "cost", "number"),
+            ("set_loadpoint_vehicle", "vehicle_name", "string"),
+        ] {
+            let definition = reg.get(tool).unwrap().definition();
+            assert_eq!(
+                definition.input_schema["properties"]["clear"]["type"],
+                json!("boolean")
+            );
+            assert_eq!(
+                definition.input_schema["properties"][value_field]["type"],
+                json!(value_type)
+            );
+            assert!(definition.description.contains("null"));
+        }
+
         for (tool, args) in [
             ("set_battery_grid_charge_limit", json!({})),
             ("set_battery_grid_charge_limit", json!({ "cost": null })),
+            (
+                "set_battery_grid_charge_limit",
+                json!({ "cost": null, "clear": true }),
+            ),
             ("set_battery_grid_charge_limit", json!({ "clear": false })),
+            ("set_battery_grid_charge_limit", json!({ "clear": null })),
+            (
+                "set_battery_grid_charge_limit",
+                json!({ "cost": 0.12, "clear": null }),
+            ),
             ("set_battery_grid_charge_limit", json!({ "clear": "true" })),
             (
                 "set_battery_grid_charge_limit",
@@ -981,11 +1006,27 @@ mod tests {
             ),
             (
                 "set_loadpoint_vehicle",
+                json!({ "loadpoint_id": 1, "vehicle_name": null, "clear": true }),
+            ),
+            (
+                "set_loadpoint_vehicle",
                 json!({ "loadpoint_id": 1, "vehicle_name": "" }),
             ),
             (
                 "set_loadpoint_vehicle",
+                json!({ "loadpoint_id": 1, "vehicle_name": "", "clear": true }),
+            ),
+            (
+                "set_loadpoint_vehicle",
                 json!({ "loadpoint_id": 1, "clear": false }),
+            ),
+            (
+                "set_loadpoint_vehicle",
+                json!({ "loadpoint_id": 1, "clear": null }),
+            ),
+            (
+                "set_loadpoint_vehicle",
+                json!({ "loadpoint_id": 1, "vehicle_name": "vehicle_1", "clear": null }),
             ),
             (
                 "set_loadpoint_vehicle",
@@ -1005,11 +1046,16 @@ mod tests {
         assert!(mock.calls.lock().unwrap().is_empty());
 
         for (tool, args) in [
+            ("set_battery_grid_charge_limit", json!({ "cost": 0.12 })),
             (
                 "set_battery_grid_charge_limit",
                 json!({ "cost": 0.12, "clear": false }),
             ),
             ("set_battery_grid_charge_limit", json!({ "clear": true })),
+            (
+                "set_loadpoint_vehicle",
+                json!({ "loadpoint_id": 1, "vehicle_name": "vehicle_1" }),
+            ),
             (
                 "set_loadpoint_vehicle",
                 json!({ "loadpoint_id": 1, "vehicle_name": "vehicle_1", "clear": false }),
@@ -1028,7 +1074,9 @@ mod tests {
             calls,
             vec![
                 "POST /api/batterygridchargelimit/0.12",
+                "POST /api/batterygridchargelimit/0.12",
                 "DELETE /api/batterygridchargelimit",
+                "POST /api/loadpoints/1/vehicle/vehicle_1",
                 "POST /api/loadpoints/1/vehicle/vehicle_1",
                 "DELETE /api/loadpoints/1/vehicle",
             ]
@@ -1215,13 +1263,24 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err2, mcp_core::error::McpError::Forbidden(_)));
 
+        for (tool, args) in [
+            ("set_battery_grid_charge_limit", json!({ "clear": true })),
+            (
+                "set_loadpoint_vehicle",
+                json!({ "loadpoint_id": 1, "clear": true }),
+            ),
+        ] {
+            let err = reg.get(tool).unwrap().call(args).await.unwrap_err();
+            assert!(matches!(err, mcp_core::error::McpError::Forbidden(_)));
+        }
+
         // Only GET /api/state should have reached upstream
         let calls = mock.calls.lock().unwrap().clone();
         assert_eq!(calls, vec!["GET /api/state"]);
 
         let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
         let audit_lines: Vec<&str> = audit_contents.lines().collect();
-        assert_eq!(audit_lines.len(), 2);
+        assert_eq!(audit_lines.len(), 4);
         for line in audit_lines {
             let parsed: Value = serde_json::from_str(line).unwrap();
             assert_eq!(parsed["outcome"], "denied");

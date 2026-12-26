@@ -46,7 +46,7 @@ const TABLE: &str = r#"[
 ["evcc-mcp", "set_loadpoint_max_current", {"loadpoint_id": 2, "current_a": 15.5}, 16, "args"],
 ["evcc-mcp", "set_loadpoint_phases", {"loadpoint_id": 2, "phases": 3}, 1, "args"],
 ["evcc-mcp", "set_loadpoint_vehicle", {"loadpoint_id": 2, "vehicle_name": "car1"}, "car2", "args"],
-["evcc-mcp", "set_loadpoint_vehicle", {"loadpoint_id": 2, "vehicle_name": null, "clear": true}, "car2", null],
+["evcc-mcp", "set_loadpoint_vehicle", {"loadpoint_id": 2, "clear": true}, "car2", null],
 ["evcc-mcp", "set_vehicle_plan",
     {"vehicle_name": "car1", "target_soc": 80, "target_time": "2030-01-01T07:00:00Z"},
     {"soc": 60, "time": "2030-01-01T06:00:00Z"}, "args"],

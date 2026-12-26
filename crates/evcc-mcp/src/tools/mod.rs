@@ -25,16 +25,6 @@ pub(super) fn require_f64(args: &Value, field: &str) -> Result<f64, McpError> {
         .ok_or_else(|| McpError::Validation(format!("{field} must be a number")))
 }
 
-pub(super) fn optional_f64(args: &Value, field: &str) -> Result<Option<f64>, McpError> {
-    match args.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_f64()
-            .map(Some)
-            .ok_or_else(|| McpError::Validation(format!("{field} must be a number"))),
-    }
-}
-
 /// `old_at` is the place of the setting in `/api/state`, as a JSON pointer.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn audited_control(

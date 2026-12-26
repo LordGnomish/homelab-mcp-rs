@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use mcp_core::args::{opt_bool_or, req_bool, req_i64, req_str};
+use mcp_core::args::{req_bool, req_i64, req_str};
 use mcp_core::audit::AuditLogger;
 use mcp_core::error::McpError;
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
@@ -7,7 +7,7 @@ use reqwest::Method;
 use serde_json::{json, Value};
 use urlencoding::encode;
 
-use super::{audited_control, audited_control_with_body, optional_f64, require_f64};
+use super::{audited_control, audited_control_with_body, require_f64};
 use crate::client::EvccClient;
 use crate::validate::{
     format_num, validate_cost, validate_current, validate_energy_kwh, validate_iso_timestamp,
@@ -72,6 +72,16 @@ pub(super) fn register(registry: &mut ToolRegistry, client: &EvccClient, audit: 
         client: client.clone(),
         audit: audit.clone(),
     });
+}
+
+fn clear_requested(args: &Value) -> Result<bool, McpError> {
+    match args.get("clear") {
+        None => Ok(false),
+        Some(Value::Bool(clear)) => Ok(*clear),
+        Some(_) => Err(McpError::Validation(
+            "clear must be a boolean when provided".to_string(),
+        )),
+    }
 }
 
 // =========================================================================
@@ -347,13 +357,13 @@ impl ToolHandler for SetLoadpointVehicleTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "set_loadpoint_vehicle".to_string(),
-            description: "Assign a vehicle to a loadpoint, or pass clear=true without a vehicle name to clear it (guest vehicle)."
+            description: "Assign a vehicle with vehicle_name and clear omitted/false, or clear it with clear=true and vehicle_name omitted; null and empty vehicle_name values are rejected."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "loadpoint_id": { "type": "integer", "minimum": 1, "maximum": 32 },
-                    "vehicle_name": { "type": ["string", "null"] },
+                    "vehicle_name": { "type": "string", "minLength": 1 },
                     "clear": { "type": "boolean", "default": false }
                 },
                 "required": ["loadpoint_id"],
@@ -365,17 +375,13 @@ impl ToolHandler for SetLoadpointVehicleTool {
 
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let lp_id = validate_loadpoint_id(req_i64(&args, "loadpoint_id")?)?;
-        let clear = opt_bool_or(&args, "clear", false)?;
-        let raw_name = match args.get("vehicle_name") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) if s.is_empty() => None,
-            Some(Value::String(s)) => Some(validate_vehicle_name(s)?),
-            Some(_) => {
-                return Err(McpError::Validation(
-                    "vehicle_name must be a string or null".to_string(),
-                ))
-            }
-        };
+        let clear = clear_requested(&args)?;
+        let raw_name = args
+            .get("vehicle_name")
+            .map(|_| req_str(&args, "vehicle_name"))
+            .transpose()?
+            .map(validate_vehicle_name)
+            .transpose()?;
         if clear && raw_name.is_some() {
             return Err(McpError::Validation(
                 "vehicle_name must be omitted when clear=true".to_string(),
@@ -690,12 +696,12 @@ impl ToolHandler for SetBatteryGridChargeLimitTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "set_battery_grid_charge_limit".to_string(),
-            description: "Set dynamic tariff price limit for grid-charging the home battery, or pass clear=true without a cost to disable it."
+            description: "Set the grid-charging price limit with cost and clear omitted/false, or disable it with clear=true and cost omitted; a null cost is rejected."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "cost": { "type": ["number", "null"], "minimum": -10.0, "maximum": 10.0 },
+                    "cost": { "type": "number", "minimum": -10.0, "maximum": 10.0 },
                     "clear": { "type": "boolean", "default": false }
                 },
                 "additionalProperties": false
@@ -705,8 +711,11 @@ impl ToolHandler for SetBatteryGridChargeLimitTool {
     }
 
     async fn call(&self, args: Value) -> Result<Value, McpError> {
-        let clear = opt_bool_or(&args, "clear", false)?;
-        let raw_cost = optional_f64(&args, "cost")?;
+        let clear = clear_requested(&args)?;
+        let raw_cost = args
+            .get("cost")
+            .map(|_| require_f64(&args, "cost"))
+            .transpose()?;
         if clear && raw_cost.is_some() {
             return Err(McpError::Validation(
                 "cost must be omitted when clear=true".to_string(),
