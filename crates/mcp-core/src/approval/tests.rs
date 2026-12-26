@@ -1,5 +1,6 @@
 //! Settings, time, disk and marks. Login, page and send together stand in `proton-mcp`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::{fs, io, thread};
 
@@ -112,6 +113,19 @@ fn text_is_in(dir: &Path) -> bool {
     files.any(|text| text.unwrap().contains("The text."))
 }
 
+fn directory_bytes(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|file| {
+            let file = file.unwrap();
+            (
+                file.file_name().into_string().unwrap(),
+                fs::read(file.path()).unwrap(),
+            )
+        })
+        .collect()
+}
+
 #[test]
 fn a_mail_waits_for_thirty_minutes_and_then_its_text_is_deleted() {
     let (mut queue, id, dir) = waiting("time");
@@ -174,7 +188,7 @@ fn a_mail_whose_end_is_not_certain_keeps_its_text_for_a_day() {
     let (mut queue, id, dir) = waiting("day");
     yes(&mut queue, &id, START).unwrap();
     // The program ends here, and a crash has left two files behind.
-    for left in ["queue-1.json", "queue-2.0123"] {
+    for left in ["queue-1.json", "queue-2.0123456789abcdef0123456789abcdef"] {
         fs::write(dir.join(left), "The text.").unwrap();
     }
     let mut queue = open(&dir, START + DAY - 1);
@@ -279,6 +293,84 @@ fn a_file_that_cannot_be_read_or_written_stops_the_start() {
     break_or_repair(&dir);
     assert!(start().unwrap().contains(dir.to_str().unwrap()));
     break_or_repair(&dir);
+}
+
+#[test]
+fn an_incompatible_queue_version_is_a_hold() {
+    for name in [
+        "queue.json",
+        "server",
+        "queue.new",
+        "queue.json.tmp",
+        ".write-check",
+        "queue-v2.json",
+        "queue-2.v2",
+        "queue-2.0123",
+        "queue-0.json",
+        "queue-02.json",
+        "queue-+2.json",
+        "queue-2.json.extra",
+        "future.queue",
+    ] {
+        let dir = empty_dir(&format!("approval-hold-{name}"));
+        fs::write(dir.join(name), "[]").unwrap();
+        let error = Queue::open(&dir, AuditLogger::new("test"), START)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("incompatible approval queue version; HOLD"),
+            "{name}: {error}"
+        );
+        assert!(!dir.join("queue-1.json").exists());
+        assert!(dir.join(name).exists());
+    }
+}
+
+#[test]
+fn a_hold_preserves_recovery_artifacts() {
+    let hold = "incompatible approval queue version; HOLD";
+    let scenarios = vec![
+        (
+            "corrupt",
+            "queue-3.json",
+            vec![("queue-3.json", b"[".as_slice())],
+        ),
+        ("malformed", hold, vec![("queue-3.json.extra", b"[]")]),
+        ("noncanonical", hold, vec![("queue-03.json", b"[[],[]]")]),
+        (
+            "ambiguous",
+            hold,
+            vec![("queue-3.json", b"[[],[]]"), ("queue-03.json", b"[[],[]]")],
+        ),
+        ("unknown", hold, vec![("future.queue", b"[]")]),
+    ];
+    for (name, expected, latest) in scenarios {
+        let dir = empty_dir(&format!("approval-preserve-{name}"));
+        let artifacts: [(&str, &[u8]); 5] = [
+            ("queue-1.json", b"[[],[]]"),
+            (
+                "queue-1.0123456789abcdef0123456789abcdef",
+                b"first temporary",
+            ),
+            ("queue-2.json", b"[[],[]]"),
+            (
+                "queue-2.fedcba9876543210fedcba9876543210",
+                b"second temporary",
+            ),
+            ("audit.jsonl", b"audit"),
+        ];
+        for (artifact, bytes) in artifacts.into_iter().chain(latest) {
+            fs::write(dir.join(artifact), bytes).unwrap();
+        }
+        let before = directory_bytes(&dir);
+        let error = Queue::open(&dir, AuditLogger::new("test"), START)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains(expected), "{name}: {error}");
+        assert_eq!(directory_bytes(&dir), before, "{name}");
+    }
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Login, page and queue together. Only Cloudflare Access and Bridge are replaced, by one fake each.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,7 +16,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use http_body_util::BodyExt;
 use mail_parser::{MessageParser, MimeHeaders};
-use mcp_core::approval::ApprovalSettings;
+use mcp_core::approval::{ApprovalHub, ApprovalSettings};
 use mcp_core::audit::AuditLogger;
 use mcp_core::server::{build_router_with, Parts, ServerConfig};
 use mcp_core::test_support::{
@@ -1045,6 +1045,44 @@ async fn a_no_counts_in_both_steps_and_after_a_restart() {
         3
     );
     assert!(!house.is_on_the_disk());
+}
+
+#[tokio::test]
+async fn an_incompatible_queue_version_holds_before_any_smtp() {
+    let house = House::new("incompatible").await;
+    let queue = house.dir.join("queue");
+    for file in std::fs::read_dir(&queue).unwrap() {
+        std::fs::remove_file(file.unwrap().path()).unwrap();
+    }
+    std::fs::write(queue.join("queue.json"), "[]").unwrap();
+    std::fs::write(queue.join("server"), "historical").unwrap();
+    let settings = ApprovalSettings {
+        host: PAGE.into(),
+        team: house.access.team.clone(),
+        audience: "the-page".into(),
+        owner: "owner@example.com".into(),
+        dir: queue.clone(),
+    };
+    let audit = AuditLogger::with_file("proton-mcp", house.dir.join("audit.jsonl"));
+    let client = ProtonClient::from_config(house.config.clone(), audit.clone()).unwrap();
+    let error = ApprovalHub::open(settings, Arc::new(client), audit)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("incompatible approval queue version; HOLD"),
+        "{error}"
+    );
+    assert!(!queue.join("queue-1.json").exists());
+    assert_eq!(house.mails(), 0);
+}
+
+#[tokio::test]
+async fn distinct_queue_versions_restore_each_other_without_duplicate_send() {
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/test_queue_version_compat.sh");
+    let status = tokio::process::Command::new(script).status().await.unwrap();
+    assert!(status.success());
 }
 
 #[tokio::test]

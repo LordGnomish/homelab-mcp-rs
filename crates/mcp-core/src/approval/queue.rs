@@ -18,6 +18,13 @@ pub const MINUTES: u64 = 30;
 const MAX_WAITING: usize = 10;
 const DAY: u64 = 24 * 60 * 60;
 const ENDED: &str = "the server ended during the send";
+const INCOMPATIBLE_FILES: [&str; 5] = [
+    "queue.json",
+    "queue.new",
+    "queue.json.tmp",
+    "server",
+    ".write-check",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum State {
@@ -281,19 +288,21 @@ impl Queue {
 
     /// Goes on from the newest file, whichever server has made it.
     fn catch_up(&mut self) -> io::Result<()> {
-        let number = newest(&self.dir)?;
-        if number == self.number || number == 0 {
-            return Ok(());
+        let (number, old) = newest(&self.dir)?;
+        if number != self.number && number != 0 {
+            let file = self.file(number);
+            let text = match fs::read(&file) {
+                // There is a newer one by now.
+                Err(e) if e.kind() == NotFound => return self.catch_up(),
+                text => text?,
+            };
+            let broken = |e| io::Error::other(format!("{}: {e}", file.display()));
+            let state = serde_json::from_slice(&text).map_err(broken)?;
+            (self.number, (self.changes, self.entries)) = (number, state);
         }
-        let file = self.file(number);
-        let text = match fs::read(&file) {
-            // There is a newer one by now.
-            Err(e) if e.kind() == NotFound => return self.catch_up(),
-            text => text?,
-        };
-        let broken = |e| io::Error::other(format!("{}: {e}", file.display()));
-        let state = serde_json::from_slice(&text).map_err(broken)?;
-        (self.number, (self.changes, self.entries)) = (number, state);
+        for name in old {
+            let _ = fs::remove_file(self.dir.join(name));
+        }
         Ok(())
     }
 
@@ -331,24 +340,62 @@ impl Queue {
     }
 }
 
-/// The number of the newest file, 0 if there is none yet. What is older goes, also what a crash has left behind.
-fn newest(dir: &Path) -> io::Result<u64> {
+fn incompatible(name: &str) -> io::Error {
+    io::Error::other(format!("incompatible approval queue version; HOLD: {name}"))
+}
+
+/// The number of the newest file and what is older, 0 if there is none yet.
+fn newest(dir: &Path) -> io::Result<(u64, Vec<String>)> {
     let mut files = vec![];
     for file in fs::read_dir(dir)? {
         let name = file?.file_name().into_string().unwrap_or_default();
-        let number = name
-            .strip_prefix("queue-")
-            .and_then(|n| n.split('.').next());
-        if let Some(Ok(number)) = number.map(str::parse::<u64>) {
-            files.push(((number, name.ends_with(".json")), name));
+        if name == "audit.jsonl" {
+            continue;
         }
+        if INCOMPATIBLE_FILES.contains(&name.as_str()) {
+            return Err(incompatible(&name));
+        }
+        let mut parts = name.split('.');
+        let number = parts
+            .next()
+            .and_then(|part| part.strip_prefix("queue-"))
+            .and_then(|number| {
+                if number.is_empty()
+                    || !number.bytes().all(|b| b.is_ascii_digit())
+                    || (number.len() > 1 && number.starts_with('0'))
+                {
+                    None
+                } else {
+                    number.parse::<u64>().ok()
+                }
+            })
+            .filter(|number| *number > 0);
+        let suffix = parts.next();
+        let artifact = match (number, suffix, parts.next()) {
+            (Some(number), Some("json"), None) => Some((number, true)),
+            (Some(number), Some(change), None)
+                if change.len() == 32
+                    && change
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+            {
+                Some((number, false))
+            }
+            _ => None,
+        };
+        let Some((number, whole)) = artifact else {
+            return Err(incompatible(&name));
+        };
+        files.push(((number, whole), name));
     }
     let whole = files.iter().filter(|((_, whole), _)| *whole);
     let newest = whole.map(|((number, _), _)| *number).max().unwrap_or(0);
-    for (_, old) in files.iter().filter(|(file, _)| *file < (newest, true)) {
-        let _ = fs::remove_file(dir.join(old));
-    }
-    Ok(newest)
+    let old = files
+        .iter()
+        .filter(|(file, _)| *file < (newest, true))
+        .map(|(_, name)| name.clone())
+        .collect();
+    Ok((newest, old))
 }
 
 /// An empty file that only the user of the program can read.
