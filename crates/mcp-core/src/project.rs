@@ -273,9 +273,20 @@ pub fn project_page(value: Value, items: &[&str]) -> Value {
     project_named_list(value, "data", items, PAGE_FIELDS)
 }
 
-/// Shows the `{ count, next, previous, results }` pages of Paperless-ngx.
-pub fn project_results_page(value: Value, items: &[&str]) -> Value {
-    project_named_list(value, "results", items, PAGE_FIELDS)
+/// Shows the `{ count, next, previous, results }` pages of Paperless-ngx, or a bare list.
+/// Missing or differently shaped results, and non-object entries, are errors, not empty pages.
+pub fn project_results_page(value: Value, items: &[&str]) -> Result<Value, McpError> {
+    let entries = match &value {
+        Value::Array(entries) => entries,
+        _ => match value.get("results") {
+            Some(Value::Array(entries)) => entries,
+            _ => return Err(not_there("list of results")),
+        },
+    };
+    if entries.iter().any(|entry| !entry.is_object()) {
+        return Err(not_there("list of result objects"));
+    }
+    Ok(project_named_list(value, "results", items, PAGE_FIELDS))
 }
 
 /// The names of the missing fields, by the place where they are missing.
@@ -670,7 +681,7 @@ mod tests {
             json!({ "id": "a" })
         );
         let page = json!({ "count": 1, "next": null, "results": [{ "id": 4 }] });
-        assert_eq!(project_results_page(page.clone(), &["id"]), page);
+        assert_eq!(project_results_page(page.clone(), &["id"]).unwrap(), page);
     }
 
     #[test]
