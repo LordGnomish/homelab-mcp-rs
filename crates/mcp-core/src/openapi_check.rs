@@ -135,7 +135,10 @@ fn check_version(extract: &Value, parts: &Parts, body: &[u8]) -> Result<(), Stri
     let sent = match &*text {
         "" => None,
         form if is_text => Some(Value::from_iter(parse_query(Some(form)))),
-        json if is_json => serde_json::from_str(json).ok(),
+        json if is_json => Some(
+            serde_json::from_str(json)
+                .map_err(|error| format!("{called} has malformed JSON: {error}"))?,
+        ),
         // Such as the XML of WebDAV.
         other => Some(other.into()),
     };
@@ -596,6 +599,19 @@ mod tests {
         });
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(refused, [false, true, true]);
+    }
+
+    #[test]
+    fn json_body_must_be_valid_and_published() {
+        let check = |body: &[u8]| {
+            let path = "/proxy/network/integration/v1/sites";
+            let request = Request::get(path).header(CONTENT_TYPE, "application/json");
+            let (parts, ()) = request.body(()).unwrap().into_parts();
+            check_request(UNIFI, &parts, body)
+        };
+        assert_eq!(check(b""), Ok(()));
+        assert!(check(b"null").unwrap_err().contains("takes no body"));
+        assert!(check(b"{").unwrap_err().contains("malformed JSON"));
     }
 
     /// A small tool that asks for `url`, but never with the limit 0.
