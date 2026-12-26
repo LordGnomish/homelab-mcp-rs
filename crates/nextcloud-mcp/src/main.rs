@@ -155,6 +155,53 @@ mod tests {
         (serve(checked(OPENAPI, app)).await, form)
     }
 
+    async fn spawn_move_mock(
+        move_status: StatusCode,
+        share_status: StatusCode,
+        share_answer: Value,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let web_requests = Arc::clone(&requests);
+        let share_requests = Arc::clone(&requests);
+        let app = Router::new()
+            .route(
+                "/remote.php/dav/files/alice/{*path}",
+                any(move |method: Method, uri: Uri, headers: HeaderMap| {
+                    let requests = Arc::clone(&web_requests);
+                    async move {
+                        let header = |name| {
+                            headers
+                                .get(name)
+                                .and_then(|value| value.to_str().ok())
+                                .unwrap_or("")
+                        };
+                        requests.lock().unwrap().push(format!(
+                            "{method} {uri} Destination={} Overwrite={}",
+                            header("Destination"),
+                            header("Overwrite")
+                        ));
+                        (move_status, String::new())
+                    }
+                }),
+            )
+            .route(
+                "/ocs/v2.php/apps/files_sharing/api/v1/shares",
+                get(move |uri: Uri| {
+                    let requests = Arc::clone(&share_requests);
+                    let answer = share_answer.clone();
+                    async move {
+                        let target = uri
+                            .path_and_query()
+                            .map(|target| target.as_str())
+                            .unwrap_or(uri.path());
+                        requests.lock().unwrap().push(format!("GET {target}"));
+                        (share_status, Json(answer))
+                    }
+                }),
+            );
+        (serve(checked(OPENAPI, app)).await, requests)
+    }
+
     fn registry(base: String) -> ToolRegistry {
         let mut reg = ToolRegistry::new();
         let client = NextcloudClient::new_for_test(base, "alice");
@@ -303,6 +350,136 @@ mod tests {
             );
         }
         assert_eq!(*form.lock().unwrap(), "");
+    }
+
+    #[tokio::test]
+    async fn move_path_reports_destination_folder_visibility_without_share_secrets() {
+        let args = || {
+            json!({
+                "source_path": "/Documents/a.txt",
+                "destination_path": "/Documents/b.txt"
+            })
+        };
+        let secret = "example-share-token";
+        let (base, requests) = spawn_move_mock(
+            StatusCode::CREATED,
+            StatusCode::OK,
+            ocs_ok(
+                200,
+                json!([{
+                    "id": "8",
+                    "share_type": 3,
+                    "path": "/Documents",
+                    "item_type": "folder",
+                    "token": secret,
+                    "password": "example-hash",
+                    "url": format!("https://cloud.example.com/s/{secret}")
+                }]),
+            ),
+        )
+        .await;
+        let answer = registry(base)
+            .get("move_path")
+            .unwrap()
+            .call(args())
+            .await
+            .unwrap();
+        let sent = requests.lock().unwrap().clone();
+        assert_eq!(
+            answer["destination_folder"], "/Documents",
+            "{answer} {sent:?}"
+        );
+        assert_eq!(
+            answer["destination_folder_public_link"], "yes",
+            "{answer} {sent:?}"
+        );
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent[0].starts_with("MOVE /remote.php/dav/files/alice/Documents/a.txt"));
+        assert!(sent[0].contains("/Documents/b.txt"));
+        assert!(sent[0].contains("Overwrite=F"));
+        assert!(sent[1].starts_with("GET /ocs/v2.php/apps/files_sharing/api/v1/shares?"));
+        assert!(sent[1].contains("path=%2FDocuments"));
+        assert!(sent[1].contains("reshares=true"));
+        assert!(!sent[1].contains("subfiles"));
+        let shown = answer.to_string();
+        assert!(!shown.contains(secret), "{shown}");
+        assert!(!shown.contains("example-hash"), "{shown}");
+        assert!(!shown.contains("https://"), "{shown}");
+        for field in ["token", "password", "url"] {
+            assert!(answer.get(field).is_none(), "{field} in {answer}");
+        }
+
+        let (base, requests) = spawn_move_mock(
+            StatusCode::CREATED,
+            StatusCode::OK,
+            ocs_ok(
+                200,
+                json!([
+                    { "share_type": 0, "path": "/Documents" },
+                    { "share_type": 3, "path": "/Other", "token": secret }
+                ]),
+            ),
+        )
+        .await;
+        let answer = registry(base)
+            .get("move_path")
+            .unwrap()
+            .call(args())
+            .await
+            .unwrap();
+        assert_eq!(answer["moved"], true);
+        assert_eq!(answer["destination_folder_public_link"], "no");
+        assert!(!answer.to_string().contains(secret));
+        assert_eq!(requests.lock().unwrap().len(), 2);
+
+        let truncated = {
+            let mut answer = ocs_ok(200, json!([]));
+            answer["ocs"]["meta"]["totalitems"] = json!(1);
+            answer
+        };
+        for (share_status, share_answer) in [
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "message": "unavailable" }),
+            ),
+            (StatusCode::OK, json!({})),
+            (StatusCode::OK, ocs_ok(200, json!({ "id": "8" }))),
+            (
+                StatusCode::OK,
+                ocs_ok(
+                    200,
+                    json!([
+                        { "share_type": 3, "path": "/Other" },
+                        { "share_type": 0 }
+                    ]),
+                ),
+            ),
+            (StatusCode::OK, truncated),
+        ] {
+            let (base, requests) =
+                spawn_move_mock(StatusCode::CREATED, share_status, share_answer).await;
+            let answer = registry(base)
+                .get("move_path")
+                .unwrap()
+                .call(args())
+                .await
+                .unwrap_or_else(|error| panic!("a completed move became an error: {error}"));
+            assert_eq!(answer["moved"], true);
+            assert_eq!(answer["destination_folder_public_link"], "unknown");
+            assert_eq!(requests.lock().unwrap().len(), 2);
+        }
+
+        let (base, requests) = spawn_move_mock(
+            StatusCode::BAD_GATEWAY,
+            StatusCode::OK,
+            ocs_ok(200, json!([])),
+        )
+        .await;
+        let answer = registry(base).get("move_path").unwrap().call(args()).await;
+        assert!(answer.is_err());
+        let sent = requests.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].starts_with("MOVE "), "{sent:?}");
     }
 
     #[test]
