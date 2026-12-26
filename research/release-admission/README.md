@@ -93,3 +93,17 @@ still required. The process-death tests use fresh temporary directories
 on hosted CI; they cannot establish power-loss durability on a real
 filesystem or storage controller. This module has no deployment or
 rollback executor, no real targets, and never repairs a journal.
+
+### Independent monotonic storage anchor
+
+`anchor.rs` models a reservation before local append, exact independently
+authenticated observation of the reserved sequence/head/state/event, durable
+file and directory evidence and no extra entries. The old anchor must
+still match exactly before advancing. Interruption holds the reservation;
+recovery needs a separate exact owner authorization and newer independent
+evidence. The model never adopts an arbitrary locally verified newer head,
+never erases intent, never repeats a mutation, and never authorizes target
+actions. An intent record must be anchored before target mutation; the
+target execution fence and health remain separate state machines.
+The real independent durable CAS service, authenticated snapshot store,
+authorization and recovery integration are not implemented here.

@@ -80,6 +80,8 @@ jobs:
           python3 -m unittest discover -s research/release-admission -v
           rustc --edition 2021 --test -D warnings research/release-admission/transaction.rs -o "$RUNNER_TEMP/release-transaction-test"
           "$RUNNER_TEMP/release-transaction-test"
+          rustc --edition 2021 --test -D warnings research/release-admission/anchor.rs -o "$RUNNER_TEMP/release-anchor-test"
+          "$RUNNER_TEMP/release-anchor-test"
 
   docker:
     name: Docker Build, SBOM & Trivy
