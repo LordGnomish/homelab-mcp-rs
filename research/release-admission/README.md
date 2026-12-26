@@ -1,0 +1,65 @@
+# Research: release admission (not an installer)
+
+The adjacent Rust module models a fail-closed **policy decision**, not a
+trusted verifier or release authorization system. Its synthetic evidence is
+deliberately supplied by the test caller. It must not be wired to a live
+deployment until the independent verifier, target-bound authorization, and
+durable transaction/replay boundary are implemented and tested.
+
+## Provenance boundary
+
+The manual CI capture retains an archive, SBOM, and eight-field receipt. A
+hash in the receipt alone cannot establish artifact origin. An independent
+consumer must know the expected repository, protected source commit/ref,
+reviewed signer workflow digest, invocation, service and target. The trusted
+build should create the receipt from the scanned image in the **same vetted
+build execution**, then attest the final receipt bytes (which bind the
+archive and SBOM hashes). Attesting arbitrary downloaded files in a later
+workflow does not by itself establish the first build's provenance.
+
+GitHub's [artifact attestation documentation](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations)
+and [CLI manual](https://cli.github.com/manual/gh_attestation_verify) document
+build provenance and the verifier's repository, signer workflow/digest,
+source digest/ref, and hosted-runner restrictions. For a future approved
+public-repository proof, the verifier has this shape (all variables set from
+independently trusted policy, never from the receipt):
+
+```sh
+gh attestation verify receipt.json --repo "$EXPECTED_REPO" \
+  --signer-workflow "$EXPECTED_SIGNER_WORKFLOW" \
+  --signer-digest "$EXPECTED_SIGNER_DIGEST" \
+  --source-digest "$EXPECTED_SOURCE_COMMIT" \
+  --source-ref "$EXPECTED_SOURCE_REF" --deny-self-hosted-runners --format json
+```
+
+This command is a proposed verification step, not an observed successful
+attestation. The returned signed identity is not proof of arbitrary
+predicate values. Check the exact invocation against authoritative run/job
+metadata and independently recompute both file digests; reject duplicate
+JSON keys, extra/missing fields, substituted files, paths escaping the
+artifact directory, and any ambiguous or stale result. No signing action or
+permission change is included here. Private build provenance needs its own
+trusted signing approach if GitHub's plan does not support private artifacts.
+
+## Policy and evidence
+
+The model checks all eight receipt fields, trusted expected identity,
+evidence identity, replay state, 6 source integrity facts and 7 deployment
+facts. Private runner verification refers to the separate admission/consumer
+execution; the public artifact producer must remain GitHub-hosted. A future
+consumer must also bind authorization and backup/rollback evidence to a
+specific target and transaction generation, use a durable atomic intent
+record and handle ambiguous crash outcomes without repeating apply.
+
+Run the standalone synthetic tests:
+
+```sh
+rustc --edition 2021 --test -D warnings research/release-admission/admission.rs -o /tmp/release-admission-test
+/tmp/release-admission-test
+```
+
+Independent isolated research execution: 33/33 named tests passed; the
+exhaustive test evaluates all 8192 combinations of the 13 evidence flags.
+This proves the modeled Boolean policy, not cryptographic attestations,
+artifact capture, durable ledger, actual safe rollback, or production
+readiness. No registry push, deployment, or live service changes.
