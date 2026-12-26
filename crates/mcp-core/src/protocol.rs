@@ -11,14 +11,77 @@ use crate::project::{finish, hide_secrets_in_text};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct JsonRpcRequest {
     pub jsonrpc: String,
-    #[serde(default)]
     pub id: Option<Value>,
     pub method: String,
-    #[serde(default)]
     pub params: Option<Value>,
+}
+
+#[derive(Default)]
+enum IdPresence {
+    #[default]
+    Missing,
+    Null,
+    Present(Value),
+}
+
+fn deserialize_id_presence<'de, D>(deserializer: D) -> Result<IdPresence, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(|value| match value {
+        Value::Null => IdPresence::Null,
+        value => IdPresence::Present(value),
+    })
+}
+
+#[derive(Deserialize)]
+struct WireJsonRpcRequest {
+    jsonrpc: String,
+    #[serde(default, deserialize_with = "deserialize_id_presence")]
+    id: IdPresence,
+    method: String,
+    #[serde(default)]
+    params: Option<Value>,
+}
+
+impl<'de> Deserialize<'de> for JsonRpcRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = WireJsonRpcRequest::deserialize(deserializer)?;
+        let preserve_null = wire.jsonrpc == "2.0" && wire.method == "notifications/cancelled";
+        let id = match wire.id {
+            IdPresence::Missing => None,
+            IdPresence::Null if preserve_null => Some(Value::Null),
+            IdPresence::Null => None,
+            IdPresence::Present(value) => Some(value),
+        };
+        Ok(Self {
+            jsonrpc: wire.jsonrpc,
+            id,
+            method: wire.method,
+            params: wire.params,
+        })
+    }
+}
+
+fn valid_cancellation_params(params: &Option<Value>) -> bool {
+    let Some(Value::Object(map)) = params else {
+        return false;
+    };
+    if !map.keys().all(|key| key == "requestId" || key == "reason") {
+        return false;
+    }
+    let valid_request_id = match map.get("requestId") {
+        Some(Value::String(_)) => true,
+        Some(Value::Number(number)) => number.is_i64() || number.is_u64(),
+        _ => false,
+    };
+    valid_request_id && matches!(map.get("reason"), None | Some(Value::String(_)))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,6 +286,19 @@ impl ToolRegistry {
                 }),
             )),
             "notifications/initialized" => None,
+            "notifications/cancelled"
+                if req.id.is_none() && valid_cancellation_params(&req.params) =>
+            {
+                None
+            }
+            "notifications/cancelled" => Some(JsonRpcResponse::err(
+                match req.id {
+                    Some(Value::Null) => None,
+                    id => id,
+                },
+                -32601,
+                "Method not found: notifications/cancelled",
+            )),
             "ping" => Some(JsonRpcResponse::ok(req.id, json!({}))),
             "tools/list" => Some(JsonRpcResponse::ok(req.id, json!({ "tools": self.list() }))),
             "tools/call" => {

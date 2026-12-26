@@ -10,6 +10,11 @@
 //! - `source.**`: everything below, for a part that is only right as a whole
 //! - `description.~`: a text that a person or a program wrote, without the secrets in it
 
+mod result;
+
+use result::has_nothing;
+pub use result::{known, not_there, take_list, unpack};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
@@ -273,9 +278,20 @@ pub fn project_page(value: Value, items: &[&str]) -> Value {
     project_named_list(value, "data", items, PAGE_FIELDS)
 }
 
-/// Shows the `{ count, next, previous, results }` pages of Paperless-ngx.
-pub fn project_results_page(value: Value, items: &[&str]) -> Value {
-    project_named_list(value, "results", items, PAGE_FIELDS)
+/// Shows the `{ count, next, previous, results }` pages of Paperless-ngx, or a bare list.
+/// Missing or differently shaped results, and non-object entries, are errors, not empty pages.
+pub fn project_results_page(value: Value, items: &[&str]) -> Result<Value, McpError> {
+    let entries = match &value {
+        Value::Array(entries) => entries,
+        _ => match value.get("results") {
+            Some(Value::Array(entries)) => entries,
+            _ => return Err(not_there("list of results")),
+        },
+    };
+    if entries.iter().any(|entry| !entry.is_object()) {
+        return Err(not_there("list of result objects"));
+    }
+    Ok(project_named_list(value, "results", items, PAGE_FIELDS))
 }
 
 /// The names of the missing fields, by the place where they are missing.
@@ -352,50 +368,6 @@ fn list_names(missing: &Missing) -> String {
         return names;
     }
     format!("{names} and {more} more")
-}
-
-/// The error for an answer without the part that a tool is about.
-pub fn not_there(what: &str) -> McpError {
-    McpError::Upstream {
-        status: 502,
-        message: format!("the answer has no {what}"),
-    }
-}
-
-/// Takes the list at `place`, a JSON pointer, out of an answer. Without it the upstream sent
-/// something else, and that is not an empty list.
-pub fn take_list(mut answer: Value, place: &str, what: &str) -> Result<Vec<Value>, McpError> {
-    match answer.pointer_mut(place).map(Value::take) {
-        Some(Value::Array(list)) => Ok(list),
-        _ => Err(not_there(&format!("list of {what}"))),
-    }
-}
-
-/// Takes the part `name` out of an answer, or the whole answer if it is not packed.
-pub fn unpack(mut answer: Value, name: &str) -> Value {
-    match answer.get_mut(name) {
-        Some(part) => part.take(),
-        None => answer,
-    }
-}
-
-/// One part of an answer. If nothing in it is known, the upstream sent something else.
-pub fn known(part: Value) -> Result<Value, McpError> {
-    if has_nothing(&part) {
-        return Err(not_there("field that this tool knows"));
-    }
-    Ok(part)
-}
-
-fn has_nothing(value: &Value) -> bool {
-    match value {
-        Value::Null => true,
-        Value::Object(map) => map
-            .iter()
-            .all(|(name, child)| name == LEFT_OUT || has_nothing(child)),
-        Value::Array(items) => !items.is_empty() && items.iter().all(has_nothing),
-        _ => false,
-    }
 }
 
 /// The texts that go out for an answer: the answer itself, the names of what is missing in it, and
@@ -670,7 +642,7 @@ mod tests {
             json!({ "id": "a" })
         );
         let page = json!({ "count": 1, "next": null, "results": [{ "id": 4 }] });
-        assert_eq!(project_results_page(page.clone(), &["id"]), page);
+        assert_eq!(project_results_page(page.clone(), &["id"]).unwrap(), page);
     }
 
     #[test]

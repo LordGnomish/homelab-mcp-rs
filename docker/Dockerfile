@@ -15,8 +15,8 @@ RUN test -n "${BIN_NAME}" \
     && cargo build --release --target x86_64-unknown-linux-musl --bin "${BIN_NAME}" \
     && cp "/src/target/x86_64-unknown-linux-musl/release/${BIN_NAME}" /mcp-server
 
-# gcr.io/distroless/static-debian12:nonroot
-FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+# gcr.io/distroless/static-debian13:nonroot
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 ARG BIN_NAME
 LABEL org.opencontainers.image.title="${BIN_NAME}" \
       org.opencontainers.image.description="Hardened static Rust MCP Streamable HTTP server" \

@@ -78,6 +78,12 @@ mod tests {
         }
     }
 
+    fn echo_registry() -> ToolRegistry {
+        let mut registry = ToolRegistry::new();
+        registry.register(EchoTool);
+        registry
+    }
+
     fn test_config() -> ServerConfig {
         ServerConfig::with_defaults(
             "test-mcp",
@@ -203,8 +209,7 @@ mod tests {
 
     #[tokio::test]
     async fn healthz_and_mcp_jsonrpc_flow() {
-        let mut reg = ToolRegistry::new();
-        reg.register(EchoTool);
+        let reg = echo_registry();
         let app = build_router(test_config(), reg, Arc::new(StaticHealth(true, true)));
 
         // /healthz works without Bearer token on allowed Host
@@ -343,8 +348,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_origin_header_validation_and_security_headers() {
-        let mut reg = ToolRegistry::new();
-        reg.register(EchoTool);
+        let reg = echo_registry();
         let mut cfg = test_config();
         cfg.allowed_origins = parse_allowed_origins(Some(
             "http://localhost:*,http://127.0.0.1:*,https://portal.example.com",
@@ -466,8 +470,7 @@ mod tests {
 
     #[tokio::test]
     async fn rate_limiting_returns_429_with_retry_after() {
-        let mut reg = ToolRegistry::new();
-        reg.register(EchoTool);
+        let reg = echo_registry();
         let mut cfg = test_config();
         cfg.rate_limit_max_requests = 2;
         cfg.rate_limit_window = Duration::from_secs(60);
@@ -530,8 +533,7 @@ mod tests {
 
     #[tokio::test]
     async fn timeout_returns_408_and_concurrency_cap_bounds_inflight() {
-        let mut reg = ToolRegistry::new();
-        reg.register(EchoTool);
+        let reg = echo_registry();
         let mut cfg = test_config();
         cfg.request_timeout = Duration::from_millis(80);
         cfg.max_concurrency = 1;
@@ -559,8 +561,7 @@ mod tests {
 
         // With max_concurrency=1 and handler taking 55ms, two concurrent requests serialize
         // so the first completes within 90ms and the second waits and times out at 90ms.
-        let mut reg2 = ToolRegistry::new();
-        reg2.register(EchoTool);
+        let reg2 = echo_registry();
         let mut cfg2 = test_config();
         cfg2.request_timeout = Duration::from_millis(90);
         cfg2.max_concurrency = 1;
