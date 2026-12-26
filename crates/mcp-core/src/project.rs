@@ -274,10 +274,17 @@ pub fn project_page(value: Value, items: &[&str]) -> Value {
 }
 
 /// Shows the `{ count, next, previous, results }` pages of Paperless-ngx, or a bare list.
-/// Missing or differently shaped results are an error, not an empty page.
+/// Missing or differently shaped results, and non-object entries, are errors, not empty pages.
 pub fn project_results_page(value: Value, items: &[&str]) -> Result<Value, McpError> {
-    if !value.is_array() && !matches!(value.get("results"), Some(Value::Array(_))) {
-        return Err(not_there("list of results"));
+    let entries = match &value {
+        Value::Array(entries) => entries,
+        _ => match value.get("results") {
+            Some(Value::Array(entries)) => entries,
+            _ => return Err(not_there("list of results")),
+        },
+    };
+    if entries.iter().any(|entry| !entry.is_object()) {
+        return Err(not_there("list of result objects"));
     }
     Ok(project_named_list(value, "results", items, PAGE_FIELDS))
 }
