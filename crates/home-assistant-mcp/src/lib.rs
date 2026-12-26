@@ -854,6 +854,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_script_distinguishes_an_existing_run_from_a_new_start() {
+        #[derive(Clone, Default)]
+        struct MockScript {
+            started: Arc<Mutex<Vec<String>>>,
+            calls: Arc<Mutex<Vec<String>>>,
+        }
+
+        let mock = MockScript::default();
+        let states = get(
+            |State(mock): State<MockScript>, Path(entity_id): Path<String>| async move {
+                let started = mock.started.lock().unwrap().contains(&entity_id);
+                let (state, last_triggered) = match (entity_id.as_str(), started) {
+                    ("script.already_running", _) => ("on", "before"),
+                    ("script.started", false) => ("off", "before"),
+                    ("script.started", true) => ("on", "now"),
+                    ("script.restarted", false) => ("on", "before"),
+                    ("script.restarted", true) => ("on", "now"),
+                    _ => return Err(StatusCode::NOT_FOUND),
+                };
+                Ok(Json(json!({
+                    "entity_id": entity_id,
+                    "state": state,
+                    "attributes": { "last_triggered": last_triggered }
+                })))
+            },
+        );
+        let services = post(
+            |State(mock): State<MockScript>,
+             Path((domain, service)): Path<(String, String)>,
+             Json(body): Json<Value>| async move {
+                assert_eq!((domain.as_str(), service.as_str()), ("script", "turn_on"));
+                let entity_id = body["entity_id"].as_str().unwrap().to_string();
+                mock.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("POST {domain}/{service} {body}"));
+                if entity_id != "script.already_running" {
+                    mock.started.lock().unwrap().push(entity_id);
+                }
+                Json(json!([]))
+            },
+        );
+        let app = Router::new()
+            .route("/api/states/{entity_id}", states)
+            .route("/api/services/{domain}/{service}", services)
+            .with_state(mock.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let actions = [
+            "script.already_running",
+            "script.started",
+            "script.restarted",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let (reg, _) = build_test_registry_with_lists(
+            base_url,
+            MOCK_HA_TOKEN,
+            AuditLogger::new(SERVICE_NAME),
+            vec![],
+            actions,
+        );
+
+        let mut answers = Vec::new();
+        for entity_id in [
+            "script.already_running",
+            "script.started",
+            "script.restarted",
+        ] {
+            answers.push(
+                reg.get("run_script")
+                    .unwrap()
+                    .call(json!({ "entity_id": entity_id, "confirm_sensitive": true }))
+                    .await,
+            );
+        }
+        let calls = mock.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        let mut answers = answers.into_iter();
+        let error = answers.next().unwrap().err().unwrap_or_else(|| {
+            panic!("an existing run was acknowledged as a new start: {calls:?}")
+        });
+        assert!(error.to_string().contains("did not start again"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("still running from an earlier start"),
+            "{error}"
+        );
+        for (entity_id, answer) in ["script.started", "script.restarted"]
+            .into_iter()
+            .zip(answers)
+        {
+            let error = answer.err();
+            assert!(error.is_none(), "{entity_id}: {error:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn unauthorized_upstream_token_and_healthz_behave_correctly() {
         let (base_url, _) = spawn_mock_ha().await;
         let (reg_bad, client_bad) = build_test_registry(
