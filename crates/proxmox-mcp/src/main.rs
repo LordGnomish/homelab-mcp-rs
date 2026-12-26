@@ -38,7 +38,7 @@ mod tests {
     use mcp_core::server::HealthProbe;
     use mcp_core::test_support::{
         assert_answers, assert_broken_answers, assert_every_part_is_checked, assert_health,
-        checked, serve, BrokenUpstream, MarkedUpstream, R5_SECRET_MARKER as MARKER,
+        audit_path, checked, serve, BrokenUpstream, MarkedUpstream, R5_SECRET_MARKER as MARKER,
     };
     use serde_json::{json, Value};
 
@@ -49,12 +49,7 @@ mod tests {
     const OPENAPI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/openapi");
 
     fn test_audit_path(label: &str) -> PathBuf {
-        let audit_dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-audit");
-        std::fs::create_dir_all(&audit_dir).unwrap();
-        let path = audit_dir.join(format!("proxmox-mcp-{label}-{}.jsonl", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        path
+        audit_path(env!("CARGO_MANIFEST_DIR"), SERVICE_NAME, label)
     }
 
     fn read_audit_events(path: &PathBuf) -> Vec<Value> {
