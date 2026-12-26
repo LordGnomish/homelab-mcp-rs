@@ -2,6 +2,8 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
+bash -n "$0"
+rustfmt +1.85.1 --edition 2021 --check "$root/crates/proton-mcp/tests/support/queue_version_fixture.rs"
 historical=7ac696e1bb8b081bd26c24eddb0b52ff78e6b25c
 current=$(git -C "$root" rev-parse HEAD)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/proton-queue-version.XXXXXX")
