@@ -1048,6 +1048,86 @@ async fn a_no_counts_in_both_steps_and_after_a_restart() {
 }
 
 #[tokio::test]
+async fn compatible_queue_files_survive_restarts_without_sending() {
+    let mut house = House::new("compatible").await;
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mail = json!({
+        "from": { "address": "bob@example.com", "name": "Bob" },
+        "to": [{ "address": "ada@example.com", "name": "Ada" }],
+        "cc": [],
+        "bcc": [],
+        "subject": "Hello",
+        "body": "The text.",
+        "attachments": [{ "name": "a.txt", "content": "VGhlIGZpbGUu" }]
+    });
+    let entry = |id: &str, state: &str, problem: &str, mail: Value| {
+        json!({
+            "id": id,
+            "state": state,
+            "first": "1".repeat(32),
+            "second": "2".repeat(32),
+            "problem": problem,
+            "created": created,
+            "mail": mail,
+        })
+    };
+    let fixture = json!([
+        ["0123456789abcdef0123456789abcdef"],
+        [
+            entry(
+                "00000000000000000000000000000001",
+                "Waiting",
+                "",
+                mail.clone()
+            ),
+            entry("00000000000000000000000000000002", "Sent", "", Value::Null),
+            entry(
+                "00000000000000000000000000000003",
+                "NotCertain",
+                "the server ended during the send",
+                mail,
+            ),
+        ]
+    ]);
+    let dir = house.dir.join("queue");
+    for file in std::fs::read_dir(&dir).unwrap() {
+        std::fs::remove_file(file.unwrap().path()).unwrap();
+    }
+    std::fs::write(
+        dir.join("queue-7.json"),
+        serde_json::to_vec(&fixture).unwrap(),
+    )
+    .unwrap();
+
+    for number in 8..=9 {
+        house.start();
+        assert_eq!(house.file(), dir.join(format!("queue-{number}.json")));
+        for (id, expected) in [
+            ("00000000000000000000000000000001", "Send this mail?"),
+            ("00000000000000000000000000000002", "Sent"),
+            ("00000000000000000000000000000003", "Not certain"),
+        ] {
+            let html = house.see(&format!("/approve/{id}")).await;
+            assert_eq!(title(&html), expected);
+        }
+        let other = house.access.login(json!({ "email": "other@example.com" }));
+        let (status, _, _) = house
+            .http(
+                "GET",
+                "/approve/00000000000000000000000000000001",
+                &[("host", PAGE), (LOGIN, &other)],
+                "",
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(house.mails(), 0);
+    }
+}
+
+#[tokio::test]
 async fn without_a_mail_out_the_owner_decides_again_and_otherwise_it_is_not_certain() {
     let mut house = House::new("results").await;
     let endless: &str = "354 ".repeat(1_000).leak();

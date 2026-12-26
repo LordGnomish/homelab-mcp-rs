@@ -27,18 +27,18 @@ jobs:
       postgres:
         image: postgres:16.16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
         env:
-          POSTGRES_USER: teslamate
+          POSTGRES_USER: teslamate_test_admin
           POSTGRES_PASSWORD: example
-          POSTGRES_DB: teslamate
+          POSTGRES_DB: teslamate_mcp_test_admin
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U teslamate -d teslamate"
+          --health-cmd "pg_isready -U teslamate_test_admin -d teslamate_mcp_test_admin"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
     env:
-      TESLAMATE_TEST_DATABASE_URL: postgres://teslamate:example@127.0.0.1:5432/teslamate
+      TESLAMATE_TEST_DATABASE_URL: postgres://teslamate_test_admin:example@127.0.0.1:5432/teslamate_mcp_test_admin
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust toolchain

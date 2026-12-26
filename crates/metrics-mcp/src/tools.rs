@@ -5,7 +5,7 @@ use mcp_core::args::{opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
 use mcp_core::project::{not_there, project_named_list, take_list};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
-use mcp_core::validate::validate_no_control_chars;
+use mcp_core::validate::{rfc3339_to_unix_milliseconds, validate_no_control_chars};
 use regex::Regex;
 use serde_json::{json, Value};
 
@@ -62,6 +62,113 @@ fn step_to_seconds(step: &str) -> Option<u64> {
         _ => return None,
     };
     num.checked_mul(mult)
+}
+
+fn decimal_milliseconds(raw: &str) -> Option<i64> {
+    let (mantissa, exponent) = match raw.find(['e', 'E']) {
+        Some(index) => {
+            if raw[index + 1..].contains(['e', 'E']) {
+                return None;
+            }
+            (&raw[..index], raw[index + 1..].parse::<i32>().ok()?)
+        }
+        None => (raw, 0),
+    };
+    let (negative, unsigned) = match mantissa.as_bytes().first() {
+        Some(b'-') => (true, &mantissa[1..]),
+        Some(b'+') => (false, &mantissa[1..]),
+        _ => (false, mantissa),
+    };
+    let mut parts = unsigned.split('.');
+    let integer = parts.next()?;
+    let fraction = parts.next().unwrap_or("");
+    if parts.next().is_some()
+        || (integer.is_empty() && fraction.is_empty())
+        || !integer.bytes().all(|byte| byte.is_ascii_digit())
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let digits = format!("{integer}{fraction}");
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return Some(0);
+    }
+    let scale = i64::from(exponent) - fraction.len() as i64 + 3;
+    let value = if scale >= 0 {
+        if scale > 19 {
+            return None;
+        }
+        let mut value = significant.parse::<i128>().ok()?;
+        for _ in 0..scale {
+            value = value.checked_mul(10)?;
+        }
+        value
+    } else {
+        let divisor = (-scale) as usize;
+        if divisor >= significant.len() {
+            return None;
+        }
+        let split = significant.len() - divisor;
+        if significant.as_bytes()[split..]
+            .iter()
+            .any(|digit| *digit != b'0')
+        {
+            return None;
+        }
+        significant[..split].parse::<i128>().ok()?
+    };
+    let signed = if negative {
+        value.checked_neg()?
+    } else {
+        value
+    };
+    i64::try_from(signed).ok()
+}
+
+fn parse_unix_milliseconds(raw: &str) -> Option<i64> {
+    let exact = decimal_milliseconds(raw)?;
+    let upstream_ms = raw.parse::<f64>().ok()? * 1000.0;
+    if upstream_ms.is_finite()
+        && upstream_ms.fract() == 0.0
+        && upstream_ms as i128 == i128::from(exact)
+    {
+        Some(exact)
+    } else {
+        None
+    }
+}
+
+fn query_time(raw: &str, field: &str) -> Result<i64, McpError> {
+    if let Some(milliseconds) = parse_unix_milliseconds(raw) {
+        return Ok(milliseconds);
+    }
+    rfc3339_to_unix_milliseconds(raw).ok_or_else(|| {
+        McpError::Validation(format!(
+            "{field} must be an exactly representable millisecond Unix timestamp or RFC3339 time"
+        ))
+    })
+}
+
+fn validate_range(start: &str, end: &str, step: &str) -> Result<(), McpError> {
+    let start_ms = query_time(start, "start")?;
+    let end_ms = query_time(end, "end")?;
+    if end_ms <= start_ms {
+        return Err(McpError::Validation(
+            "end timestamp must be greater than start timestamp".to_string(),
+        ));
+    }
+    let step_ms = i128::from(
+        step_to_seconds(step)
+            .ok_or_else(|| McpError::Validation("step is too large".to_string()))?,
+    ) * 1000;
+    let samples = (i128::from(end_ms) - i128::from(start_ms)) / step_ms + 1;
+    if samples > 1000 {
+        return Err(McpError::Validation(format!(
+            "range query would return {samples} points; maximum allowed is 1000 (increase step)"
+        )));
+    }
+    Ok(())
 }
 
 // 1. promql_instant_query
@@ -148,24 +255,7 @@ impl ToolHandler for PromqlRangeQueryTool {
             ));
         }
 
-        // Enforce max 1000 points when start & end are numeric Unix timestamps
-        if let (Ok(s_ts), Ok(e_ts), Some(step_s)) = (
-            start.parse::<i64>(),
-            end.parse::<i64>(),
-            step_to_seconds(&step),
-        ) {
-            if e_ts <= s_ts {
-                return Err(McpError::Validation(
-                    "end timestamp must be greater than start timestamp".to_string(),
-                ));
-            }
-            let points = ((e_ts - s_ts) as u64) / step_s.max(1);
-            if points > 1000 {
-                return Err(McpError::Validation(format!(
-                    "range query would return ~{points} points; maximum allowed is 1000 (increase step)"
-                )));
-            }
-        }
+        validate_range(&start, &end, &step)?;
 
         let params = vec![
             ("query".to_string(), q),
