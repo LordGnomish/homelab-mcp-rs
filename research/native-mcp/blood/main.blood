@@ -48,3 +48,209 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         mcp.stdio.Error { .. } => 1,
     }
 }
+
+// Synthetic messaging metadata shape without upstream/account access.
+priv fn metadata_admitted(operation: u32, verified_account: u32, requested_account: u32, event_account: u32, expected_conversation: u32, event_conversation: u32, event_sender: u32, verified_participant: u32, event_id: u32, bound_event_id: u32, expected_namespace: u32, event_namespace: u32, fresh: bool, authenticated: bool, read_only: bool, inbound: bool, exact_participant_set: bool, previously_seen: bool) -> u32 {
+    if operation != 1 { return 0 }
+    if verified_account == 0 || requested_account != verified_account || event_account != verified_account { return 0 }
+    if expected_conversation == 0 || event_conversation != expected_conversation { return 0 }
+    if event_sender == 0 || event_sender != verified_participant { return 0 }
+    if event_id == 0 || event_id != bound_event_id { return 0 }
+    if (expected_namespace != 1 && expected_namespace != 2) || event_namespace != expected_namespace { return 0 }
+    if !fresh || !authenticated || !read_only || !inbound || !exact_participant_set || previously_seen { return 0 }
+    return 1
+}
+
+test "metadata exact_metadata" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, true, true, false) == 1
+}
+
+test "metadata alternate_namespace_exact" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 2, 2, true, true, true, true, true, false) == 1
+}
+
+test "metadata zero_token_1" {
+    assert metadata_admitted(1, 0, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata zero_token_2" {
+    assert metadata_admitted(1, 11, 0, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata zero_token_3" {
+    assert metadata_admitted(1, 11, 11, 0, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata zero_token_4" {
+    assert metadata_admitted(1, 11, 11, 11, 0, 21, 31, 31, 41, 41, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata zero_token_5" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 0, 31, 31, 41, 41, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata zero_token_6" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 0, 31, 41, 41, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata zero_token_7" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 0, 41, 41, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata zero_token_8" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 0, 41, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata zero_token_9" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 0, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata mismatch_token_1" {
+    assert metadata_admitted(1, 99, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata mismatch_token_2" {
+    assert metadata_admitted(1, 11, 99, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata mismatch_token_3" {
+    assert metadata_admitted(1, 11, 11, 99, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata mismatch_token_4" {
+    assert metadata_admitted(1, 11, 11, 11, 99, 21, 31, 31, 41, 41, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata mismatch_token_5" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 99, 31, 31, 41, 41, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata mismatch_token_6" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 99, 31, 41, 41, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata mismatch_token_7" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 99, 41, 41, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata mismatch_token_8" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 99, 41, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata mismatch_token_9" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 99, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata namespace_mismatch" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 2, true, true, true, true, true, false) == 0
+}
+
+test "metadata unexpected_namespace" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 3, 3, true, true, true, true, true, false) == 0
+}
+
+test "metadata namespace_zero" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 0, 0, true, true, true, true, true, false) == 0
+}
+
+test "metadata no_operation" {
+    assert metadata_admitted(0, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata non_metadata_operation" {
+    assert metadata_admitted(2, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata operation_max" {
+    assert metadata_admitted(4294967295, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, true, true, false) == 0
+}
+
+test "metadata stale_binding" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, true, true, true, true, false) == 0
+}
+
+test "metadata unauthenticated" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, false, true, true, true, false) == 0
+}
+
+test "metadata readonly_disabled" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, false, true, true, false) == 0
+}
+
+test "metadata outbound" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, false, true, false) == 0
+}
+
+test "metadata participant_set_inexact" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, true, false, false) == 0
+}
+
+test "metadata replay" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, true, true, true) == 0
+}
+test "metadata all 64 evidence combinations" {
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, false, false, false, false, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, false, false, false, false, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, true, false, false, false, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, false, false, false, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, false, true, false, false, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, false, true, false, false, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, true, true, false, false, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, false, false, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, false, false, true, false, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, false, false, true, false, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, true, false, true, false, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, false, true, false, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, false, true, true, false, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, false, true, true, false, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, true, true, true, false, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, true, false, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, false, false, false, true, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, false, false, false, true, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, true, false, false, true, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, false, false, true, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, false, true, false, true, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, false, true, false, true, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, true, true, false, true, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, false, true, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, false, false, true, true, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, false, false, true, true, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, true, false, true, true, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, false, true, true, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, false, true, true, true, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, false, true, true, true, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, true, true, true, true, false) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, true, true, false) == 1
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, false, false, false, false, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, false, false, false, false, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, true, false, false, false, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, false, false, false, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, false, true, false, false, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, false, true, false, false, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, true, true, false, false, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, false, false, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, false, false, true, false, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, false, false, true, false, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, true, false, true, false, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, false, true, false, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, false, true, true, false, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, false, true, true, false, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, true, true, true, false, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, true, false, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, false, false, false, true, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, false, false, false, true, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, true, false, false, true, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, false, false, true, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, false, true, false, true, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, false, true, false, true, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, true, true, false, true, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, false, true, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, false, false, true, true, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, false, false, true, true, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, true, false, true, true, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, false, true, true, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, false, true, true, true, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, false, true, true, true, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, true, true, true, true, true) == 0
+    assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, true, true, true) == 0
+}

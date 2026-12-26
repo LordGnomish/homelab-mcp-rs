@@ -1,0 +1,8 @@
+module(name = "native_mcp_fixture")
+
+bazel_dep(name = "rattle")
+# Research only: official Rattle checkout next to homelab-mcp-rs root.
+local_path_override(
+    module_name = "rattle",
+    path = "../../../../rattle/rattle",
+)
