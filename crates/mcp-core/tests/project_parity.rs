@@ -116,7 +116,10 @@ fn pagination_and_list_envelopes_are_characterized() {
         json!({"id": "a"})
     );
     let results = json!({"count": 1, "next": null, "results": [{"id": 4}]});
-    assert_eq!(project_results_page(results.clone(), &["id"]), results);
+    assert_eq!(
+        project_results_page(results.clone(), &["id"]).unwrap(),
+        results
+    );
 }
 
 #[test]
