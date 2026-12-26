@@ -1,0 +1,3 @@
+# Native MCP research: parallel policy and transport slices
+
+The Blood example uses the official v0.0.23 MCP SDK (https://github.com/anomalyco/blood/blob/v0.0.23/pkg/mcp/README.md), no private upstream, no network capability in the application, and one synthetic tool. Its stdio fixture is not a production server or auth boundary. Rattle policy source is independent, native proof pending. Do not connect real WhatsApp/HA/other accounts or implement custom TLS/crypto; the upstream Blood security policy explicitly states pre-alpha and unaudited cryptography/TLS. SDK dependency lock produced by hosted isolated CI must be reviewed before a reproducibility claim. No modifications to existing Rust services or deployments.

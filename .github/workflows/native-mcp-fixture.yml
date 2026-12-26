@@ -1,0 +1,48 @@
+name: Native MCP fixture research
+on:
+  pull_request:
+    paths: ['research/native-mcp/**', '.github/workflows/native-mcp-fixture.yml']
+  push:
+    branches: ['research/native-mcp-fixture']
+permissions:
+  contents: read
+jobs:
+  blood-sdk:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Pinned Blood SDK synthetic stdio
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d "$RUNNER_TEMP/native-mcp.XXXXXX")
+          export BLOOD_CACHE_DIR="$tmp/cache"
+          export BLOOD_TOOLCHAIN=local
+          export BLOOD_CC=$(command -v clang)
+          export NO_COLOR=1
+          mkdir -p "$tmp/toolchain"
+          file="$tmp/blood-0.0.23.tar.gz"
+          curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' --max-time 180 --output "$file" https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
+          printf '%s  %s\n' 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a "$file" | sha256sum --check
+          tar --extract --gzip --file "$file" --directory "$tmp/toolchain" --no-same-owner --no-same-permissions
+          blood="$tmp/toolchain/blood"
+          "$blood" --version
+          cd research/native-mcp/blood
+          "$blood" pkg lock
+          "$blood" check
+          "$blood" lint
+          "$blood" build --release -o "$tmp/fixture"
+          python3 check_stdio.py "$tmp/fixture"
+          test -f package.lock
+          cp package.lock "$RUNNER_TEMP/native-mcp-package.lock"
+          sha256sum "$tmp/fixture" "$RUNNER_TEMP/native-mcp-package.lock"
+      - name: Preserve generated lock for review
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: native-mcp-lock-${{ github.sha }}
+          path: ${{ runner.temp }}/native-mcp-package.lock
+          retention-days: 7

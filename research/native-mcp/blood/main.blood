@@ -1,0 +1,50 @@
+namespace fixture_status
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FixtureArgs {
+    pub probe: bool
+}
+
+// This process has no network or private upstream access. It only responds
+// to one synthetic read-only fixture over stdio.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let schema = mcp.Schema.parse(
+            r#"{"type":"object","properties":{"probe":{"type":"boolean"}},"required":["probe"],"additionalProperties":false}"#,
+        )?
+        let tool = mcp.Tool.new("fixture_status", "Synthetic read-only status", move schema)
+        let tool = mcp.Tool.with_annotations(move tool, mcp.Tool.Annotations {
+            read_only_hint: .Some(true),
+            destructive_hint: .Some(false),
+            idempotent_hint: .Some(true),
+            open_world_hint: .Some(false),
+        })
+        let catalog = mcp.Catalog.new(tools: [move tool])?
+        let session = mcp.Session.new(mcp.Session.Config.new("native-fixture", "0.1.0"), move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let out = if call.name != "fixture_status" {
+                        mcp.Tool.Result.error("unknown synthetic tool")
+                    } else {
+                        match try call.decode<FixtureArgs>() {
+                            .Ok(args) => {
+                                if args.probe { mcp.Tool.Result.text("synthetic-status-ok") }
+                                else { mcp.Tool.Result.error("probe must be true") }
+                            },
+                            .Err(_) => mcp.Tool.Result.error("invalid fixture arguments"),
+                        }
+                    }
+                    let _ = session.reply_tool(call.id, move out)
+                }
+                _ => ()
+            }
+        }
+        0
+    } catch {
+        mcp.Error { .. } => 1,
+        mcp.stdio.Error { .. } => 1,
+    }
+}

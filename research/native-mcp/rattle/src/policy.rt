@@ -1,0 +1,56 @@
+#![targets("x86_64-linux")]
+
+/// All inputs are server-derived facts, never caller assertions.
+#[total]
+pub fn read_admitted(authenticated: bool, trusted_origin: bool, schema_valid: bool, is_read_tool: bool, upstream_available: bool) -> bool
+    ensures exact { result ≡ (authenticated && trusted_origin && schema_valid && is_read_tool && upstream_available) }
+{
+    return authenticated && trusted_origin && schema_valid && is_read_tool && upstream_available;
+}
+
+#[total]
+pub fn write_admitted() -> bool
+    ensures exact { result ≡ false }
+{
+    return false;
+}
+
+#[test]
+fn read_boundary_0() {
+    assert!(read_admitted(true, true, true, true, true));
+}
+
+#[test]
+fn read_boundary_1() {
+    assert!(!read_admitted(false, true, true, true, true));
+}
+
+#[test]
+fn read_boundary_2() {
+    assert!(!read_admitted(true, false, true, true, true));
+}
+
+#[test]
+fn read_boundary_3() {
+    assert!(!read_admitted(true, true, false, true, true));
+}
+
+#[test]
+fn read_boundary_4() {
+    assert!(!read_admitted(true, true, true, false, true));
+}
+
+#[test]
+fn read_boundary_5() {
+    assert!(!read_admitted(true, true, true, true, false));
+}
+
+#[test]
+fn read_boundary_6() {
+    assert!(!read_admitted(false, false, false, false, false));
+}
+
+#[test]
+fn all_writes_denied() {
+    assert!(!write_admitted());
+}

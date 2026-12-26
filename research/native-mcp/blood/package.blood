@@ -1,0 +1,11 @@
+Package {
+    name: "fixture_status"
+    entry: "fixture_status.main"
+    caps: [.Stdio]
+    test_caps: []
+    toolchain: "0.0.23"
+    deps: [
+        Dep { name: "mcp", source: .Blood, caps: [] },
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}
