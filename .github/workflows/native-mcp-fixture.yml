@@ -38,7 +38,7 @@ jobs:
           python3 - "$tmp/native-tests.txt" <<'PY'
           import pathlib,re,sys
           rows=re.findall(r"(?m)^ok listed=(\d+) picked=(\d+) executed=(\d+) passed=(\d+) failed=(\d+) skipped=(\d+) refused=(\d+)\s*$",pathlib.Path(sys.argv[1]).read_text())
-          assert len(rows)==1 and tuple(map(int,rows[0][1:]))==(33,33,33,0,0,0),rows
+          assert len(rows)==1 and tuple(map(int,rows[0][1:]))==(71,71,71,0,0,0),rows
           PY
           "$blood" build --release -o "$tmp/fixture"
           python3 check_stdio.py "$tmp/fixture"

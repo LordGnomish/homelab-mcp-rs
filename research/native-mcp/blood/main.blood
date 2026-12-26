@@ -254,3 +254,253 @@ test "metadata all 64 evidence combinations" {
     assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, false, true, true, true, true, true) == 0
     assert metadata_admitted(1, 11, 11, 11, 21, 21, 31, 31, 41, 41, 1, 1, true, true, true, true, true, true) == 0
 }
+
+// Synthetic trusted-ingest cursor policy only. No persistence or actual message processing.
+@derive(Copy)
+struct CursorResult { status: u32, cursor: u64 }
+priv fn cursor_result(status: u32, cursor: u64) -> CursorResult { return CursorResult { status: status, cursor: cursor } }
+priv fn cursor_policy(account: u64, conversation: u64, namespace: u64, epoch: u64, bound_account: u64, bound_conversation: u64, bound_namespace: u64, bound_epoch: u64, event_seq: u64, bound_seq: u64, event_id: u64, bound_event_id: u64, prior: u64, ledger_cursor: u64, committed_seq: u64, committed_event_id: u64, commit_seq: u64, commit_event_id: u64, commit_prior: u64, commit_new: u64, authenticated: bool, readonly_metadata: bool, fresh: bool, ledger_durable: bool, ledger_scope_bound: bool, commit_confirmed: bool, commit_scope_bound: bool) -> CursorResult {
+    if !authenticated || !readonly_metadata || !fresh || !ledger_durable || !ledger_scope_bound { return cursor_result(0, prior) }
+    if account == 0 || conversation == 0 || epoch == 0 || (namespace != 1 && namespace != 2) { return cursor_result(0, prior) }
+    if account != bound_account || conversation != bound_conversation || namespace != bound_namespace || epoch != bound_epoch { return cursor_result(0, prior) }
+    if event_seq == 0 || event_seq != bound_seq || event_id == 0 || event_id != bound_event_id || prior != ledger_cursor { return cursor_result(0, prior) }
+    if event_seq <= prior {
+        if committed_seq == event_seq && committed_event_id == event_id { return cursor_result(2, prior) }
+        return cursor_result(0, prior)
+    }
+    if committed_seq != 0 || committed_event_id != 0 { return cursor_result(0, prior) }
+    if prior == 18446744073709551615 { return cursor_result(0, prior) }
+    let next = prior + 1
+    if event_seq != next { return cursor_result(0, prior) }
+    if !commit_confirmed { return cursor_result(1, prior) }
+    if !commit_scope_bound || commit_seq != event_seq || commit_event_id != event_id || commit_prior != prior || commit_new != next { return cursor_result(0, prior) }
+    return cursor_result(3, next)
+}
+
+test "cursor next_eligible" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 6, 6, 99, 99, 5, 5, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 1
+    assert x.cursor == 5
+}
+
+test "cursor exact_commit" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 6, 6, 99, 99, 5, 5, 0, 0, 6, 99, 5, 6, true, true, true, true, true, true, true)
+    assert x.status == 3
+    assert x.cursor == 6
+}
+
+test "cursor commit_failure" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 6, 6, 99, 99, 5, 5, 0, 0, 6, 99, 5, 6, true, true, true, true, true, false, true)
+    assert x.status == 1
+    assert x.cursor == 5
+}
+
+test "cursor commit_wrong_scope" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 6, 6, 99, 99, 5, 5, 0, 0, 6, 99, 5, 6, true, true, true, true, true, true, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor commit_wrong_seq" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 6, 6, 99, 99, 5, 5, 0, 0, 7, 99, 5, 6, true, true, true, true, true, true, true)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor commit_wrong_id" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 6, 6, 99, 99, 5, 5, 0, 0, 6, 98, 5, 6, true, true, true, true, true, true, true)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor commit_wrong_prior" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 6, 6, 99, 99, 5, 5, 0, 0, 6, 99, 4, 6, true, true, true, true, true, true, true)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor commit_wrong_new" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 6, 6, 99, 99, 5, 5, 0, 0, 6, 99, 5, 7, true, true, true, true, true, true, true)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor duplicate_exact" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 5, 5, 99, 99, 5, 5, 5, 99, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 2
+    assert x.cursor == 5
+}
+
+test "cursor duplicate_wrong_id" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 5, 5, 99, 99, 5, 5, 5, 98, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor duplicate_missing_record" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 5, 5, 99, 99, 5, 5, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor older_exact_duplicate" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 1, 1, 99, 99, 5, 5, 1, 99, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 2
+    assert x.cursor == 5
+}
+
+test "cursor gap" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 7, 7, 99, 99, 5, 5, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor seq_zero" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 0, 0, 99, 99, 5, 5, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor seq_binding_mismatch" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 6, 7, 99, 99, 5, 5, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor id_zero" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 6, 6, 0, 0, 5, 5, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor id_binding_mismatch" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 6, 6, 99, 98, 5, 5, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor scope_zero_0" {
+    let x = cursor_policy(0, 22, 1, 7, 0, 22, 1, 7, 6, 6, 99, 99, 5, 5, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor scope_mismatch_0" {
+    let x = cursor_policy(11, 22, 1, 7, 88, 22, 1, 7, 6, 6, 99, 99, 5, 5, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor scope_zero_1" {
+    let x = cursor_policy(11, 0, 1, 7, 11, 0, 1, 7, 6, 6, 99, 99, 5, 5, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor scope_mismatch_1" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 88, 1, 7, 6, 6, 99, 99, 5, 5, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor scope_zero_2" {
+    let x = cursor_policy(11, 22, 0, 7, 11, 22, 0, 7, 6, 6, 99, 99, 5, 5, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor scope_mismatch_2" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 88, 7, 6, 6, 99, 99, 5, 5, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor scope_zero_3" {
+    let x = cursor_policy(11, 22, 1, 0, 11, 22, 1, 0, 6, 6, 99, 99, 5, 5, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor scope_mismatch_3" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 88, 6, 6, 99, 99, 5, 5, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor namespace_unsupported" {
+    let x = cursor_policy(11, 22, 3, 7, 11, 22, 3, 7, 6, 6, 99, 99, 5, 5, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor auth_missing" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 6, 6, 99, 99, 5, 5, 0, 0, 0, 0, 0, 0, false, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor not_metadata_readonly" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 6, 6, 99, 99, 5, 5, 0, 0, 0, 0, 0, 0, true, false, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor stale" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 6, 6, 99, 99, 5, 5, 0, 0, 0, 0, 0, 0, true, true, false, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor ledger_not_durable" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 6, 6, 99, 99, 5, 5, 0, 0, 0, 0, 0, 0, true, true, true, false, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor ledger_scope_mismatch" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 6, 6, 99, 99, 5, 5, 0, 0, 0, 0, 0, 0, true, true, true, true, false, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor ledger_cursor_mismatch" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 6, 6, 99, 99, 5, 4, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor conflicting_next_record" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 6, 6, 99, 99, 5, 5, 6, 99, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 5
+}
+
+test "cursor first_event" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 1, 1, 99, 99, 0, 0, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 1
+    assert x.cursor == 0
+}
+
+test "cursor max_cursor_exact_duplicate" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 18446744073709551615, 18446744073709551615, 99, 99, 18446744073709551615, 18446744073709551615, 18446744073709551615, 99, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 2
+    assert x.cursor == 18446744073709551615
+}
+
+test "cursor max_cursor_unknown_duplicate" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 18446744073709551615, 18446744073709551615, 99, 99, 18446744073709551615, 18446744073709551615, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 0
+    assert x.cursor == 18446744073709551615
+}
+
+test "cursor max_next_eligible" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 18446744073709551615, 18446744073709551615, 99, 99, 18446744073709551614, 18446744073709551614, 0, 0, 0, 0, 0, 0, true, true, true, true, true, false, false)
+    assert x.status == 1
+    assert x.cursor == 18446744073709551614
+}
+
+test "cursor max_exact_commit" {
+    let x = cursor_policy(11, 22, 1, 7, 11, 22, 1, 7, 18446744073709551615, 18446744073709551615, 99, 99, 18446744073709551614, 18446744073709551614, 0, 0, 18446744073709551615, 99, 18446744073709551614, 18446744073709551615, true, true, true, true, true, true, true)
+    assert x.status == 3
+    assert x.cursor == 18446744073709551615
+}

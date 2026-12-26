@@ -18,3 +18,15 @@ The Rattle fixture can be tested using the official research compiler in an
 isolated environment, with the compiler source checkout placed beside the
 root repository directory: from `research/native-mcp/rattle`, run
 `bazel test //:policy_test`. No public self-hosted CI or production execution.
+
+## Cursor proposal
+
+`fixtures/cursor-v1.json` contains 38 synthetic cursor vectors, including
+full uint64 boundaries. The sequence is a trusted ingestion sequence, not a
+provider event order. An independently verified exact prior ledger and scope
+are required. Replayed sequences need an exact committed event identifier;
+future gaps and uncertain evidence are held. Status1 is eligible without
+advancement, status2 is an exact duplicate without advancement, status3 is
+an externally confirmed exact commit observation. No transaction, persistence,
+provider messages or account operations are implemented. An actual consumer
+must authenticate both the ledger and commit receipt and persist atomically.
