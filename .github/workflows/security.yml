@@ -14,7 +14,7 @@ permissions:
 jobs:
   gitleaks:
     name: Secrets (Gitleaks)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -27,7 +27,7 @@ jobs:
 
   semgrep:
     name: SAST (Semgrep Rust)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Run Semgrep Rust & secrets ruleset
@@ -38,7 +38,7 @@ jobs:
 
   codeql:
     name: SAST (GitHub CodeQL Rust)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       actions: read
       contents: read
@@ -59,7 +59,7 @@ jobs:
 
   sca:
     name: SCA (cargo-audit & cargo-deny)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust toolchain
@@ -75,7 +75,7 @@ jobs:
 
   dast-zap:
     name: DAST (OWASP ZAP Baseline)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust toolchain

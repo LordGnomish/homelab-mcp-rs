@@ -12,7 +12,7 @@ permissions:
 jobs:
   hygiene:
     name: Open-Source Hygiene
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Run hygiene scan
@@ -22,7 +22,7 @@ jobs:
 
   rust-check:
     name: Rust fmt, clippy & test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     services:
       postgres:
         image: postgres:16.16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
@@ -55,7 +55,7 @@ jobs:
 
   docker:
     name: Docker Build, SBOM & Trivy
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [hygiene, rust-check]
     strategy:
       fail-fast: false
