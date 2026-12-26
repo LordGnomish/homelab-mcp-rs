@@ -1,3 +1,7 @@
+mod audit;
+
+pub use audit::audit_path;
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};

@@ -10,7 +10,7 @@ All servers in `homelab-mcp-rs` are built on `mcp-core` and enforce:
 - **SHA-256 TLS certificate fingerprint pinning** via a custom `rustls` `ServerCertVerifier` for self-signed local appliances (Proxmox VE, UniFi Gateways) — never disabling certificate verification.
 - **Strict input validation** on all tool arguments (IDs, node names, VMIDs, IPv4/CIDR, MAC addresses, disk paths, snapshot names, UPIDs).
 - **Structured JSON audit logging** for every state-changing action with automatic secret redaction.
-- **Hardened non-root containers** (`gcr.io/distroless/cc-debian12:nonroot`, `UID 65532`, read-only root filesystem, `cap_drop: [ALL]`, `no-new-privileges`).
+- **Hardened non-root containers** (`gcr.io/distroless/static-debian13:nonroot`, `UID 65532`, read-only root filesystem, `cap_drop: [ALL]`, `no-new-privileges`).
 
 ## Reporting a Vulnerability
 
