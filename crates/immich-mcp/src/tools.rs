@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use mcp_core::args::{opt_bool, opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
-use mcp_core::project::{project, project_named_list, project_page};
+use mcp_core::project::{not_there, project, project_named_list, project_page};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
 use mcp_core::validate::validate_no_control_chars;
 use regex::Regex;
@@ -378,6 +378,33 @@ impl ToolHandler for SearchAssetsTool {
     }
 }
 
+fn project_people(raw: Value) -> Result<Value, McpError> {
+    let entries = match &raw {
+        Value::Array(entries) => entries,
+        _ => match raw.get("people") {
+            Some(Value::Array(entries)) => entries,
+            _ => return Err(not_there("list of people")),
+        },
+    };
+    if entries.iter().any(|entry| !entry.is_object()) {
+        return Err(not_there("list of person objects"));
+    }
+    Ok(project_named_list(
+        raw,
+        "people",
+        &[
+            "id",
+            "name",
+            "birthDate",
+            "isHidden",
+            "isFavorite",
+            "updatedAt",
+            "color",
+        ],
+        &["total", "hidden", "hasNextPage"],
+    ))
+}
+
 // 7. list_people
 struct ListPeopleTool(Arc<ImmichClient>);
 
@@ -420,20 +447,7 @@ impl ToolHandler for ListPeopleTool {
             .0
             .request(Method::GET, "/api/people", &query, None)
             .await?;
-        Ok(project_named_list(
-            raw,
-            "people",
-            &[
-                "id",
-                "name",
-                "birthDate",
-                "isHidden",
-                "isFavorite",
-                "updatedAt",
-                "color",
-            ],
-            &["total", "hidden", "hasNextPage"],
-        ))
+        project_people(raw)
     }
 }
 
