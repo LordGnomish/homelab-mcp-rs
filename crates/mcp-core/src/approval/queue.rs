@@ -18,6 +18,13 @@ pub const MINUTES: u64 = 30;
 const MAX_WAITING: usize = 10;
 const DAY: u64 = 24 * 60 * 60;
 const ENDED: &str = "the server ended during the send";
+const INCOMPATIBLE_FILES: [&str; 5] = [
+    "queue.json",
+    "queue.new",
+    "queue.json.tmp",
+    "server",
+    ".write-check",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum State {
@@ -336,6 +343,11 @@ fn newest(dir: &Path) -> io::Result<u64> {
     let mut files = vec![];
     for file in fs::read_dir(dir)? {
         let name = file?.file_name().into_string().unwrap_or_default();
+        if INCOMPATIBLE_FILES.contains(&name.as_str()) {
+            return Err(io::Error::other(format!(
+                "incompatible approval queue version; HOLD: {name}"
+            )));
+        }
         let number = name
             .strip_prefix("queue-")
             .and_then(|n| n.split('.').next());

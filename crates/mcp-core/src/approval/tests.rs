@@ -282,6 +282,30 @@ fn a_file_that_cannot_be_read_or_written_stops_the_start() {
 }
 
 #[test]
+fn an_incompatible_queue_version_is_a_hold() {
+    for name in [
+        "queue.json",
+        "server",
+        "queue.new",
+        "queue.json.tmp",
+        ".write-check",
+    ] {
+        let dir = empty_dir(&format!("approval-hold-{name}"));
+        fs::write(dir.join(name), "[]").unwrap();
+        let error = Queue::open(&dir, AuditLogger::new("test"), START)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("incompatible approval queue version; HOLD"),
+            "{name}: {error}"
+        );
+        assert!(!dir.join("queue-1.json").exists());
+        assert!(dir.join(name).exists());
+    }
+}
+
+#[test]
 fn what_a_screen_does_not_show_has_a_mark() {
     let normal = "Grüße, Çiğdem! 😀 ❤️ 👩🏽‍💻 1️⃣ é\t|\u{a0}x\n\n   עדה 日本";
     assert_eq!(plain(normal), normal);
