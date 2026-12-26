@@ -10,7 +10,7 @@ mod tests {
 
     use axum::body::Body;
     use axum::extract::{Path, Query, State};
-    use axum::http::{header, HeaderMap, Request, StatusCode};
+    use axum::http::{header, HeaderMap, Request, StatusCode, Uri};
     use axum::routing::{delete, get, post};
     use axum::{Json, Router};
     use http_body_util::BodyExt;
@@ -38,6 +38,7 @@ mod tests {
     #[derive(Default, Clone)]
     struct MockState {
         calls: Arc<Mutex<Vec<String>>>,
+        vehicle_uris: Arc<Mutex<Vec<String>>>,
         repeating_plans_bodies: Arc<Mutex<Vec<(String, Value)>>>,
         expected_bearer: Option<String>,
     }
@@ -121,6 +122,7 @@ mod tests {
     async fn spawn_mock_evcc(expected_bearer: Option<String>) -> (String, MockState) {
         let state = MockState {
             calls: Arc::new(Mutex::new(Vec::new())),
+            vehicle_uris: Arc::new(Mutex::new(Vec::new())),
             repeating_plans_bodies: Arc::new(Mutex::new(Vec::new())),
             expected_bearer,
         };
@@ -311,10 +313,15 @@ mod tests {
                 post(
                     |State(st): State<MockState>,
                      headers: HeaderMap,
+                     uri: Uri,
                      Path((id, name)): Path<(u32, String)>| async move {
                         if let Err(code) = check_auth(&headers, &st) {
                             return (code, Json(json!({ "error": "unauthorized" })));
                         }
+                        st.vehicle_uris
+                            .lock()
+                            .unwrap()
+                            .push(uri.path().to_string());
                         st.calls
                             .lock()
                             .unwrap()
@@ -773,6 +780,146 @@ mod tests {
         let _ = std::fs::remove_file(&audit_path);
     }
 
+    #[tokio::test]
+    async fn colon_vehicle_names_use_canonical_segments_and_preserve_validation() {
+        let (base_url, mock) = spawn_mock_evcc(None).await;
+        let audit_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-audit");
+        std::fs::create_dir_all(&audit_dir).unwrap();
+        let audit_path = audit_dir.join(format!(
+            "evcc-mcp-colon-vehicle-audit-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&audit_path);
+        let audit = AuditLogger::with_file(SERVICE_NAME, audit_path.clone());
+        let (reg, _) = build_test_registry(base_url, None, audit);
+        let cases = [
+            ("vehicle_1", "/api/loadpoints/1/vehicle/vehicle_1"),
+            ("fleet:car:01", "/api/loadpoints/1/vehicle/fleet%3Acar%3A01"),
+        ];
+
+        for &(name, raw_uri) in &cases {
+            let answer = reg
+                .get("set_loadpoint_vehicle")
+                .unwrap()
+                .call(json!({ "loadpoint_id": 1, "vehicle_name": name }))
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "vehicle {name} rejected: {error}; calls={:?}; uris={:?}",
+                        mock.calls.lock().unwrap(),
+                        mock.vehicle_uris.lock().unwrap()
+                    )
+                });
+            assert_eq!(answer["status"], "ok");
+            assert_eq!(
+                answer["args"],
+                json!({ "loadpoint_id": 1, "vehicle_name": name })
+            );
+            assert_eq!(answer["result"]["result"], name);
+            assert_eq!(mock.vehicle_uris.lock().unwrap().last().unwrap(), raw_uri);
+        }
+
+        let expected_uris: Vec<String> = cases.iter().map(|(_, uri)| uri.to_string()).collect();
+        assert_eq!(*mock.vehicle_uris.lock().unwrap(), expected_uris);
+        let writes: Vec<String> = mock
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| !call.starts_with("GET "))
+            .cloned()
+            .collect();
+        assert_eq!(
+            writes,
+            [
+                "POST /api/loadpoints/1/vehicle/vehicle_1".to_string(),
+                "POST /api/loadpoints/1/vehicle/fleet:car:01".to_string(),
+            ]
+        );
+
+        let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
+        let events: Vec<Value> = audit_contents
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), cases.len() * 2);
+        for (index, &(name, raw_uri)) in cases.iter().enumerate() {
+            let intent = &events[index * 2];
+            let result = &events[index * 2 + 1];
+            let action = format!("POST {raw_uri}");
+            assert_eq!(intent["phase"], "intent");
+            assert_eq!(intent["outcome"], "intent");
+            assert_eq!(result["phase"], "result");
+            assert_eq!(result["outcome"], "ok");
+            for event in [intent, result] {
+                assert_eq!(event["tool"], "set_loadpoint_vehicle");
+                assert_eq!(event["target"], "loadpoint:1");
+                assert_eq!(event["action"], action);
+                assert_eq!(event["details"]["old"], "vehicle_1");
+                assert_eq!(
+                    event["details"]["new"],
+                    json!({ "loadpoint_id": 1, "vehicle_name": name })
+                );
+            }
+            assert_eq!(intent["id"], result["id"]);
+        }
+
+        let max_colon_name = format!("{}:", "a".repeat(63));
+        assert_eq!(
+            validate_vehicle_name(&max_colon_name).unwrap(),
+            max_colon_name
+        );
+        assert_eq!(
+            validate_vehicle_name("fleet:car:01").unwrap(),
+            "fleet:car:01"
+        );
+        let too_long = format!("{}:", "a".repeat(64));
+        assert!(validate_vehicle_name(&too_long).is_err());
+
+        let calls_before = mock.calls.lock().unwrap().len();
+        let uris_before = mock.vehicle_uris.lock().unwrap().len();
+        for name in [
+            "../escape",
+            "..",
+            ".",
+            "foo..bar",
+            "fleet/car",
+            "fleet\\car",
+            "fleet%3Acar",
+            "fleet%2Fcar",
+            "fleet?car",
+            "fleet#car",
+            "fleet car",
+            "fleet:../car",
+            too_long.as_str(),
+        ] {
+            assert!(
+                reg.get("set_loadpoint_vehicle")
+                    .unwrap()
+                    .call(json!({ "loadpoint_id": 1, "vehicle_name": name }))
+                    .await
+                    .is_err(),
+                "{name:?}"
+            );
+        }
+        for name in [json!(1), json!(true), json!([])] {
+            assert!(reg
+                .get("set_loadpoint_vehicle")
+                .unwrap()
+                .call(json!({ "loadpoint_id": 1, "vehicle_name": name }))
+                .await
+                .is_err());
+        }
+        assert_eq!(mock.calls.lock().unwrap().len(), calls_before);
+        assert_eq!(mock.vehicle_uris.lock().unwrap().len(), uris_before);
+        assert_eq!(
+            std::fs::read_to_string(&audit_path).unwrap(),
+            audit_contents
+        );
+        let _ = std::fs::remove_file(&audit_path);
+    }
+
     /// The `intent` lines belong to one table for all servers.
     fn is_result(line: &&str) -> bool {
         !line.contains("\"phase\":\"intent\"")
@@ -1140,13 +1287,21 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err2, mcp_core::error::McpError::Forbidden(_)));
 
+        let err3 = reg
+            .get("set_loadpoint_vehicle")
+            .unwrap()
+            .call(json!({ "loadpoint_id": 1, "vehicle_name": "fleet:car:01" }))
+            .await
+            .unwrap_err();
+        assert!(matches!(err3, mcp_core::error::McpError::Forbidden(_)));
+
         // Only GET /api/state should have reached upstream
         let calls = mock.calls.lock().unwrap().clone();
         assert_eq!(calls, vec!["GET /api/state"]);
 
         let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
         let audit_lines: Vec<&str> = audit_contents.lines().collect();
-        assert_eq!(audit_lines.len(), 2);
+        assert_eq!(audit_lines.len(), 3);
         for line in audit_lines {
             let parsed: Value = serde_json::from_str(line).unwrap();
             assert_eq!(parsed["outcome"], "denied");
