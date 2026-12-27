@@ -13,17 +13,25 @@ a fully reproducible security result.
   successful execution/upload. This does not claim zero undiscovered defects.
 - Syft v1.58.0, official Docker Hub manifest; require non-empty CycloneDX component
   inventory and fail upload on missing file. This is inventory, not vulnerability clearance.
-- Trivy v0.77.0, official Docker Hub manifest; existing HIGH/CRITICAL OS/library
-  and ignore-unfixed policy unchanged. This means unfixed vulnerabilities are
-  **not** cleared. Require a real result list and fail on reported gate findings
-  or the scanner's nonzero exit; only counts are uploaded, since raw results
-  could contain sensitive snippets. Database updates remain enabled. Separately
-  compare full unfixed/fixed findings on exact synthetic image digests before
-  proposing stricter severity policy.
+- Trivy v0.77.0, official Docker Hub manifest; the HIGH/CRITICAL OS/library
+  gate now explicitly includes findings without a reported fix
+  (`--ignore-unfixed=false`). Both scanner exit and independent report gate
+  must succeed. Aggregate summary distinguishes severe findings with a reported
+  fix-version from those without one; lack of a fix is not clearance and a
+  reported version is not a guarantee of an installable patch. Reported secret
+  findings require review even if scanner exit were incorrectly successful.
+  Raw JSON and scanner log remain on the disposable runner and are removed
+  after validation; only aggregate counts/exit statuses are published. Scanner
+  database updates remain enabled.
 - OWASP ZAP v2.17.1, official GHCR manifest; preserve passive localhost health
-  baseline and unauthenticated /mcp 401 assertion, existing -I warning behavior,
-  require readable HTML and JSON reports. No active scan, real credentials or
-  network provider; warnings are reported, not automatically treated as failures.
+  baseline and independently execute unauthenticated /mcp 401 assertion.
+  Remove `-I`: any nonzero scanner exit, including warning exit, fails the gate.
+  The independent report gate additionally rejects any reported risk-code 1,
+  2 or 3 alert even if scanner exit is 0, and requires the exact loopback origin
+  in the report. Require nonempty HTML and readable JSON. Raw HTML/JSON/log stay
+  on the disposable runner; publish aggregate severity counts and exit status
+  only. No active scan, real credentials or network provider.
+  This remains a narrow unauthenticated health probe, not authenticated API DAST.
 
 Next separately scoped DAST candidate: run a synthetic in-process provider/mock
 backend, bind only loopback, use an ephemeral test bearer, test authenticated
@@ -48,4 +56,14 @@ Run synthetic checker tests:
 ```sh
 python3 -m unittest discover -s security -p test_check_reports.py
 ```
+Policy change is intentionally stricter. Actual failed findings require independent
+review and remediation or a separately approved, time-limited exact exception;
+no blanket ignore flags or vulnerability suppression are introduced.
+
+Official scanner semantics: 
+- https://trivy.dev/docs/v0.77/guide/configuration/filtering/
+- https://www.zaproxy.org/docs/docker/baseline-scan/
+- https://www.zaproxy.org/docs/desktop/addons/report-generation/report-traditional-json/
+
 No release attestation, deployment or private runner configuration is changed.
+Synthetic checker tests do not establish scanner runtime behavior or real vulnerability counts.

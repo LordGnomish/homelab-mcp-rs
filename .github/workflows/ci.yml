@@ -108,13 +108,18 @@ jobs:
             -v /var/run/docker.sock:/var/run/docker.sock \
             aquasec/trivy:0.77.0@sha256:2549d88efbca87517ad102cbd43e741624b5ecd04cb86fa17798774f5a80844c image \
             --exit-code 1 \
-            --ignore-unfixed \
+            --ignore-unfixed=false \
             --vuln-type os,library \
             --severity CRITICAL,HIGH \
-            --format json "${{ matrix.bin }}:ci" > "$RUNNER_TEMP/trivy.json" || rc=$?
-          python3 security/check_reports.py trivy "$RUNNER_TEMP/trivy.json" > "${{ matrix.bin }}-trivy-summary.txt"
-          cat "${{ matrix.bin }}-trivy-summary.txt"
-          test "$rc" = 0
+            --format json "${{ matrix.bin }}:ci" > "$RUNNER_TEMP/trivy.json" 2> "$RUNNER_TEMP/trivy-scanner.log" || rc=$?
+          checker_rc=0
+          summary="${{ matrix.bin }}-trivy-summary.txt"
+          # Preserve aggregate evidence even for gated findings or scanner failure.
+          python3 security/check_reports.py trivy "$RUNNER_TEMP/trivy.json" > "$summary" || checker_rc=$?
+          printf 'Scanner exit: %s; report gate exit: %s\n' "$rc" "$checker_rc" >> "$summary"
+          cat "$summary"
+          rm -f -- "$RUNNER_TEMP/trivy.json" "$RUNNER_TEMP/trivy-scanner.log"
+          test "$rc" = 0 && test "$checker_rc" = 0
       - name: Upload redacted Trivy result summary
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

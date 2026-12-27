@@ -44,14 +44,98 @@ class Reports(unittest.TestCase):
         result = {"Target": "synthetic", "Vulnerabilities": None}
         data = {"SchemaVersion": 2, "Results": [result]}
         self.checked(trivy, data, True)
-        result["Vulnerabilities"] = [{"Severity": "HIGH"}]
+        result["Vulnerabilities"] = [{"Severity": "HIGH", "FixedVersion": "1.0.1"}]
         self.checked(trivy, data, False)
+        result["Vulnerabilities"] = [{"Severity": "CRITICAL"}]
+        self.checked(trivy, data, False)
+        result["Vulnerabilities"] = [{"Severity": "HIGH", "FixedVersion": ""}]
+        self.checked(trivy, data, False)
+        result["Vulnerabilities"] = [{"Severity": "CRITICAL", "FixedVersion": " "}]
+        self.checked(trivy, data, False)
+        result["Vulnerabilities"] = [{"Severity": "MEDIUM", "FixedVersion": "1.0.1"}]
+        self.checked(trivy, data, True)
+        result["Vulnerabilities"] = [{"Severity": "HIGH", "FixedVersion": []}]
+        self.checked(trivy, data, False)
+        result["Vulnerabilities"] = [{}]
+        self.checked(trivy, data, False)
+        result["Vulnerabilities"] = [{"Severity": "unknown"}]
+        self.checked(trivy, data, False)
+        result["Vulnerabilities"] = []
+        result["Secrets"] = [{"Match": "synthetic-only-marker"}]
+        self.checked(trivy, data, False)
+        result["Secrets"] = []
+        self.checked(trivy, data, True)
         self.checked(trivy, {"SchemaVersion": 2, "Results": []}, False)
+        self.checked(trivy, {"SchemaVersion": 2, "Results": [{"Target": " "}]}, False)
+
+    def test_trivy_aggregate_no_finding_details(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "report.json"
+            p.write_text(json.dumps({"SchemaVersion": 2, "Results": [{
+                "Target": "target-marker-never-output", "Vulnerabilities": [
+                    {"Severity": "HIGH", "FixedVersion": "version-marker-never-output",
+                     "VulnerabilityID": "synthetic-id-marker-never-output"},
+                    {"Severity": "HIGH"}, {"Severity": "CRITICAL", "FixedVersion": ""}
+                ], "Secrets": [{"Match": "secret-marker-never-output"}]
+            }]}))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(ValueError):
+                trivy(p)
+            summary = out.getvalue()
+            self.assertIn("HIGH=2", summary)
+            self.assertIn("CRITICAL=1", summary)
+            self.assertIn("HIGH: fix-version-reported=1; no-fix-version-reported=1", summary)
+            self.assertIn("CRITICAL: fix-version-reported=0; no-fix-version-reported=1", summary)
+            self.assertIn("secret findings=1", summary)
+            self.assertNotIn("marker-never-output", summary)
 
     def test_zap(self):
-        self.checked(zap, {"site": [{"alerts": [{"riskcode": "2"}]}]}, True)
+        site = {"@name": "http://127.0.0.1:8766", "alerts": []}
+        data = {"site": [site]}
+        self.checked(zap, data, True)
+        site["alerts"] = [{"riskcode": "0"}]
+        self.checked(zap, data, True)
+        for risk in ("1", "2", "3", "unknown", 2, None):
+            with self.subTest(risk=risk):
+                site["alerts"] = [{"riskcode": risk}]
+                self.checked(zap, data, False)
+        site["alerts"] = [None]
+        self.checked(zap, data, False)
+        site["alerts"] = []
+        self.checked(zap, data, True)
+        site["@name"] = "https://example.invalid"
+        self.checked(zap, data, False)
         self.checked(zap, {"site": []}, False)
-        self.checked(zap, {"site": [{"alerts": [{"riskcode": "unknown"}]}]}, False)
+        self.checked(zap, {"site": [{"alerts": []}]}, False)
+        self.checked(zap, {"site": [{"@name": "http://127.0.0.1:8766/"}]}, False)
+        self.checked(zap, {"site": [{"@name": "http://127.0.0.1:8766/", "alerts": []}]}, True)
+
+    def test_zap_aggregate_no_evidence(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "report.json"
+            p.write_text(json.dumps({"site": [{
+                "@name": "http://127.0.0.1:8766",
+                "alerts": [{"riskcode": "3", "evidence": "synthetic-marker-never-output"}]
+            }]}))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(ValueError):
+                zap(p)
+            self.assertIn("'3': 1", out.getvalue())
+            self.assertNotIn("synthetic-marker-never-output", out.getvalue())
+
+    def test_duplicate_and_nonfinite_reports_fail_closed(self):
+        cases = [
+            (trivy, '{"SchemaVersion":2,"Results":[{"Target":"synthetic","Vulnerabilities":[{"Severity":"CRITICAL"}],"Vulnerabilities":[]}]}'),
+            (zap, '{"site":[{"@name":"http://127.0.0.1:8766","alerts":[{"riskcode":"3"}],"alerts":[]}]}'),
+            (trivy, '{"SchemaVersion":2,"Results":[{"Target":"synthetic","extra":NaN}]}'),
+        ]
+        for checker, raw in cases:
+            with self.subTest(checker=checker.__name__):
+                with tempfile.TemporaryDirectory() as d:
+                    p = pathlib.Path(d) / "report.json"
+                    p.write_text(raw)
+                    with self.assertRaises(ValueError):
+                        checker(p)
 
 
 if __name__ == "__main__":

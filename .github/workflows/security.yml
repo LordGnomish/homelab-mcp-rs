@@ -95,9 +95,10 @@ jobs:
           export MCP_PORT="8766"
           export MCP_BEARER_TOKEN="dast-ephemeral-ci-token-000000"
           export MCP_ALLOWED_HOSTS="127.0.0.1:*,localhost:*"
+          zap_dir=$(mktemp -d "$RUNNER_TEMP/zap-report.XXXXXX")
           ./target/debug/hetzner-mcp &
           SERVER_PID=$!
-          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+          trap 'kill "$SERVER_PID" 2>/dev/null || true; rm -rf -- "$zap_dir"' EXIT
 
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8766/healthz >/dev/null 2>&1; then
@@ -105,31 +106,37 @@ jobs:
             fi
             sleep 0.5
           done
-          curl -fsS http://127.0.0.1:8766/healthz
-          echo ""
+          curl -fsS http://127.0.0.1:8766/healthz >/dev/null
+          echo "Loopback health check passed"
 
-          mkdir -p zap-report
-          chmod 777 zap-report
+          # Scanner output is private to the disposable runner; publish aggregate evidence only.
+          chmod 777 "$zap_dir"
+          zap_rc=0
           docker run --rm --network host \
-            -v "${{ github.workspace }}/zap-report:/zap/wrk:rw" \
+            -v "$zap_dir:/zap/wrk:rw" \
             ghcr.io/zaproxy/zaproxy:2.17.1@sha256:5ca82326d46caeb263d64ace43af453219ba1c86375017d079b315680e24e2d7 \
             zap-baseline.py \
             -t http://127.0.0.1:8766/healthz \
             -r zap-healthz.html \
-            -J zap-healthz.json \
-            -I
-          # A successful passive baseline must still produce actual readable reports.
-          test -s zap-report/zap-healthz.html
-          python3 security/check_reports.py zap zap-report/zap-healthz.json
+            -J zap-healthz.json > "$zap_dir/scanner.log" 2>&1 || zap_rc=$?
+          # No -I: warnings retain their nonzero scanner exit status.
+          checker_rc=0
+          html_rc=0
+          test -s "$zap_dir/zap-healthz.html" || html_rc=$?
+          python3 security/check_reports.py zap "$zap_dir/zap-healthz.json" > zap-baseline-summary.txt || checker_rc=$?
+          printf 'Scanner exit: %s; report gate exit: %s; HTML presence exit: %s\n' "$zap_rc" "$checker_rc" "$html_rc" >> zap-baseline-summary.txt
+          cat zap-baseline-summary.txt
 
           # Verify /mcp rejects unauthenticated requests with 401
           HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' http://127.0.0.1:8766/mcp)"
           echo "Unauthenticated /mcp status: ${HTTP_CODE}"
+          # Check this independently even if the scanner reported findings.
           test "${HTTP_CODE}" = "401"
-      - name: Upload ZAP Baseline report
+          test "$zap_rc" = 0 && test "$checker_rc" = 0 && test "$html_rc" = 0
+      - name: Upload aggregate ZAP Baseline report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: zap-baseline-report
-          path: zap-report/
+          path: zap-baseline-summary.txt
           if-no-files-found: error
