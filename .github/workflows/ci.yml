@@ -91,21 +91,34 @@ jobs:
         run: |
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
-            anchore/syft:latest \
+            anchore/syft:v1.58.0@sha256:e96d72ce7bc45d33395174ad37c1569433ec07e8aa162c2f36f94f51a8b2f42f \
             "docker:${{ matrix.bin }}:ci" -o cyclonedx-json > "${{ matrix.bin }}-sbom.cdx.json"
+          python3 security/check_reports.py sbom "${{ matrix.bin }}-sbom.cdx.json"
           ls -lh "${{ matrix.bin }}-sbom.cdx.json"
       - name: Upload CycloneDX SBOM artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.bin }}-sbom-cyclonedx
           path: ${{ matrix.bin }}-sbom.cdx.json
+          if-no-files-found: error
       - name: Scan image with Trivy
         run: |
+          rc=0
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
-            aquasec/trivy:latest image \
+            aquasec/trivy:0.77.0@sha256:2549d88efbca87517ad102cbd43e741624b5ecd04cb86fa17798774f5a80844c image \
             --exit-code 1 \
             --ignore-unfixed \
             --vuln-type os,library \
             --severity CRITICAL,HIGH \
-            "${{ matrix.bin }}:ci"
+            --format json "${{ matrix.bin }}:ci" > "$RUNNER_TEMP/trivy.json" || rc=$?
+          python3 security/check_reports.py trivy "$RUNNER_TEMP/trivy.json" > "${{ matrix.bin }}-trivy-summary.txt"
+          cat "${{ matrix.bin }}-trivy-summary.txt"
+          test "$rc" = 0
+      - name: Upload redacted Trivy result summary
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.bin }}-trivy-report
+          path: ${{ matrix.bin }}-trivy-summary.txt
+          if-no-files-found: error

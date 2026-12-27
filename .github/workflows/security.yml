@@ -22,8 +22,8 @@ jobs:
       - name: Run Gitleaks scan
         run: |
           docker run --rm -v "${{ github.workspace }}:/repo:ro" \
-            ghcr.io/gitleaks/gitleaks:latest \
-            detect --source /repo --verbose --redact
+            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:b109bc5f8f76a38196a3e413704fc5b9e3c32360bce4e4b603bd6f45b3721dbb \
+            git /repo --verbose --redact=100
 
   semgrep:
     name: SAST (Semgrep Rust)
@@ -33,8 +33,8 @@ jobs:
       - name: Run Semgrep Rust & secrets ruleset
         run: |
           docker run --rm -v "${{ github.workspace }}:/src:ro" \
-            semgrep/semgrep:latest \
-            semgrep scan --config p/rust --config p/secrets --error --metrics=off /src
+            semgrep/semgrep:1.190.0@sha256:0c0fe9fef107f51e1f5b14be4214f6763da376af817efef17e30a859671dbdf9 \
+            semgrep scan --config p/rust --config p/secrets --error --strict --metrics=off /src
 
   codeql:
     name: SAST (GitHub CodeQL Rust)
@@ -56,6 +56,12 @@ jobs:
         run: cargo build --workspace --all-targets
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        with:
+          output: ${{ runner.temp }}/codeql-results-rust
+      - name: Require actual SARIF and review reported findings
+        run: |
+          python3 -m unittest discover -s security -p test_check_reports.py
+          python3 security/check_reports.py codeql "$RUNNER_TEMP/codeql-results-rust"
 
   sca:
     name: SCA (cargo-audit & cargo-deny)
@@ -106,12 +112,15 @@ jobs:
           chmod 777 zap-report
           docker run --rm --network host \
             -v "${{ github.workspace }}/zap-report:/zap/wrk:rw" \
-            ghcr.io/zaproxy/zaproxy:stable \
+            ghcr.io/zaproxy/zaproxy:2.17.1@sha256:5ca82326d46caeb263d64ace43af453219ba1c86375017d079b315680e24e2d7 \
             zap-baseline.py \
             -t http://127.0.0.1:8766/healthz \
             -r zap-healthz.html \
             -J zap-healthz.json \
             -I
+          # A successful passive baseline must still produce actual readable reports.
+          test -s zap-report/zap-healthz.html
+          python3 security/check_reports.py zap zap-report/zap-healthz.json
 
           # Verify /mcp rejects unauthenticated requests with 401
           HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' http://127.0.0.1:8766/mcp)"
@@ -123,3 +132,4 @@ jobs:
         with:
           name: zap-baseline-report
           path: zap-report/
+          if-no-files-found: error
