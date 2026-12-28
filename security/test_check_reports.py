@@ -138,6 +138,39 @@ class Reports(unittest.TestCase):
             "alerts": [{"riskcode": "0"}]
         }]}, False)
 
+    def test_zap_reference_aggregate_preserves_gate(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "report.json"
+            p.write_text(json.dumps({"site": [{
+                "@name": "http://127.0.0.1:8766",
+                "alerts": [
+                    {"pluginid": "10020", "alertRef": "10020-1", "riskcode": "0",
+                     "evidence": "synthetic-never-output"},
+                    {"pluginid": "10020", "alertRef": "10020-2", "riskcode": "0"},
+                    {"pluginid": "10020", "alertRef": "10020-1", "riskcode": "0"},
+                    {"pluginid": "10021", "alertRef": "10021", "riskcode": "1"},
+                    {"pluginid": "10020", "riskcode": "0"}
+                ]
+            }]}))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(ValueError):
+                zap(p)
+            self.assertIn('"alertRef":"10020-1","riskcode":"0","count":2', out.getvalue())
+            self.assertIn('"alertRef":"10020-2","riskcode":"0","count":1', out.getvalue())
+            self.assertIn('"alertRef":"10021","riskcode":"1","count":1', out.getvalue())
+            self.assertIn("missing references=1", out.getvalue())
+            self.assertIn('"pluginid":"10020","riskcode":"0","count":4', out.getvalue())
+            self.assertNotIn("synthetic-never-output", out.getvalue())
+
+    def test_zap_invalid_reference_fails_closed(self):
+        for ref in (None, 10020, True, "", "10021-1", "10020-x", "10020-１２",
+                    "10020-1234567", "10020-1\nsynthetic"):
+            with self.subTest(ref=ref):
+                self.checked(zap, {"site": [{
+                    "@name": "http://127.0.0.1:8766",
+                    "alerts": [{"pluginid": "10020", "alertRef": ref, "riskcode": "0"}]
+                }]}, False)
+
     def test_duplicate_and_nonfinite_reports_fail_closed(self):
         cases = [
             (trivy, '{"SchemaVersion":2,"Results":[{"Target":"synthetic","Vulnerabilities":[{"Severity":"CRITICAL"}],"Vulnerabilities":[]}]}'),

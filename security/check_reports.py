@@ -109,6 +109,8 @@ def zap(path):
     require(isinstance(data.get("site"), list) and data["site"], "Missing ZAP target report")
     counts = {risk: 0 for risk in ("0", "1", "2", "3")}
     plugin_counts = {}
+    ref_counts = {}
+    missing_refs = 0
     # This gate is scoped to the existing isolated health endpoint origin only.
     expected = {"http://127.0.0.1:8766", "http://127.0.0.1:8766/"}
     for site in data["site"]:
@@ -125,11 +127,24 @@ def zap(path):
             counts[risk] += 1
             key = (plugin, risk)
             plugin_counts[key] = plugin_counts.get(key, 0) + 1
+            if "alertRef" in alert:
+                ref = alert["alertRef"]
+                require(isinstance(ref, str)
+                        and re.fullmatch(re.escape(plugin) + r"(?:-[0-9]{1,6})?", ref),
+                        "Invalid ZAP alert reference")
+                ref_key = (ref, risk)
+                ref_counts[ref_key] = ref_counts.get(ref_key, 0) + 1
+            else:
+                missing_refs += 1
     plugin_summary = [
         {"pluginid": p, "riskcode": r, "count": n}
         for (p, r), n in sorted(plugin_counts.items(), key=lambda item: (int(item[0][0]), item[0]))
     ]
     print(f"ZAP plugin/risk aggregate: {json.dumps(plugin_summary, separators=(',', ':'))}")
+    ref_summary = [{"alertRef": ref, "riskcode": risk, "count": n}
+                   for (ref, risk), n in sorted(ref_counts.items())]
+    print(f"ZAP reference/risk aggregate: {json.dumps(ref_summary, separators=(',', ':'))}; "
+          f"missing references={missing_refs}")
     print(f"ZAP passive baseline on isolated loopback: risk-code alert counts {counts}; "
           "not authenticated or active DAST")
     require(not any(counts[risk] for risk in ("1", "2", "3")),
