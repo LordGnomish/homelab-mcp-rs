@@ -1,5 +1,7 @@
 # Architect review of `main`, 23 December 2026
 
+The open items stand in [2026-12-28-architect-review.md](2026-12-28-architect-review.md) now. This file stays as the reason for what was changed.
+
 Commit reviewed: `aa37ff4`. All 13 crates were read.
 
 "Run" means the behaviour was reproduced with a local fake upstream, or checked against the vendor's published API file. "Read" means code and vendor documentation only.

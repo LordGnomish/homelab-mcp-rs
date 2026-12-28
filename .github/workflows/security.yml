@@ -19,10 +19,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+      # For a newer version change the version and the digest (linux/amd64) together.
       - name: Run Gitleaks scan
         run: |
           docker run --rm -v "${{ github.workspace }}:/repo:ro" \
-            ghcr.io/gitleaks/gitleaks:latest \
+            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:b109bc5f8f76a38196a3e413704fc5b9e3c32360bce4e4b603bd6f45b3721dbb \
             detect --source /repo --verbose --redact
 
   semgrep:
@@ -33,7 +34,7 @@ jobs:
       - name: Run Semgrep Rust & secrets ruleset
         run: |
           docker run --rm -v "${{ github.workspace }}:/src:ro" \
-            semgrep/semgrep:latest \
+            semgrep/semgrep:1.190.0@sha256:0c0fe9fef107f51e1f5b14be4214f6763da376af817efef17e30a859671dbdf9 \
             semgrep scan --config p/rust --config p/secrets --error --metrics=off /src
 
   codeql:
@@ -106,7 +107,7 @@ jobs:
           chmod 777 zap-report
           docker run --rm --network host \
             -v "${{ github.workspace }}/zap-report:/zap/wrk:rw" \
-            ghcr.io/zaproxy/zaproxy:stable \
+            ghcr.io/zaproxy/zaproxy:2.17.1@sha256:5ca82326d46caeb263d64ace43af453219ba1c86375017d079b315680e24e2d7 \
             zap-baseline.py \
             -t http://127.0.0.1:8766/healthz \
             -r zap-healthz.html \
