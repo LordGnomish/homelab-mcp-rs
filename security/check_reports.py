@@ -205,6 +205,36 @@ def zap_expected_warning(report_path, log_path, headers_path):
     print("ZAP expected informational 10049-1 verified; no other findings, no-store present")
 
 
+ZAP_EXPECTED_FAILURE_CODES = {
+    "Unexpected ZAP sites": "SITE_COUNT",
+    "Unexpected ZAP site": "SITE_IDENTITY",
+    "Unexpected ZAP findings": "ALERT_COUNT",
+    "Unexpected ZAP alert reference or risk": "ALERT_IDENTITY",
+    "Incomplete ZAP instance evidence": "INSTANCE_COUNT",
+    "Unexpected ZAP alert instance": "INSTANCE_SCOPE",
+    "Missing or oversized scanner log": "LOG_BOUNDS",
+    "Missing or ambiguous scanner summary": "SUMMARY_MISSING_OR_AMBIGUOUS",
+    "Unexpected scanner warning summary": "SUMMARY_COUNTERS",
+    "Scanner error diagnostic": "SCANNER_ERROR",
+    "Missing or oversized HTTP header readback": "HEADER_BOUNDS",
+    "Unexpected health response status": "HEALTH_STATUS",
+    "Ambiguous health response": "HEALTH_AMBIGUOUS",
+    "Missing or ambiguous no-store readback": "NO_STORE_READBACK",
+    "Invalid expected-warning arguments": "ARGUMENTS",
+    "Missing, empty or oversized scanner report": "REPORT_BOUNDS",
+    "Duplicate scanner report JSON member": "REPORT_DUPLICATE",
+    "Invalid scanner report JSON number": "REPORT_NUMBER",
+    "Scanner report must be an object": "REPORT_TYPE"
+}
+
+
+def zap_expected_failure_code(error):
+    """Emit only fixed clause codes, never scanner-derived evidence."""
+    if type(error) is ValueError and len(error.args) == 1 and isinstance(error.args[0], str):
+        return ZAP_EXPECTED_FAILURE_CODES.get(error.args[0], "VALIDATOR_ERROR")
+    return "VALIDATOR_ERROR"
+
+
 if __name__ == "__main__":
     try:
         validators = {"codeql": codeql, "sbom": sbom, "trivy": trivy, "zap": zap}
@@ -213,6 +243,8 @@ if __name__ == "__main__":
             zap_expected_warning(*(pathlib.Path(p) for p in sys.argv[2:]))
         else:
             validators[sys.argv[1]](pathlib.Path(sys.argv[2]))
-    except (ValueError, KeyError, TypeError, AttributeError, OSError, IndexError, RecursionError):
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, IndexError, RecursionError) as error:
+        if len(sys.argv) > 1 and sys.argv[1] == "zap-expected-warning":
+            raise SystemExit("ZAP expected-warning gate rejected: " + zap_expected_failure_code(error))
         # Do not expose scanner report content (including possible secret matches).
         raise SystemExit("Required scanner report/result failed validation or contains gated findings")

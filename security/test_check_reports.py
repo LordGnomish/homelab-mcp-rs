@@ -218,6 +218,46 @@ class Reports(unittest.TestCase):
                 with self.subTest(response=response), self.assertRaises(ValueError):
                     check(response=response)
 
+    def test_expected_warning_fixed_diagnostics_no_evidence(self):
+        import subprocess
+        import sys
+        from copy import deepcopy
+        base = {"site":[{"@name":"http://127.0.0.1:8766","alerts":[{
+            "pluginid":"10049","alertRef":"10049-1","riskcode":"0","count":"1",
+            "instances":[{"uri":"http://127.0.0.1:8766/healthz","method":"GET"}]}]}]}
+        summary = "FAIL-NEW: 0\tFAIL-INPROG: 0\tWARN-NEW: 1\tWARN-INPROG: 0\tINFO: 0\tIGNORE: 0\tPASS: 42\n"
+        headers = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n\r\n"
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            p, log, h = root / "report.json", root / "scanner.log", root / "headers"
+            def check(data, output, response, reason):
+                p.write_text(json.dumps(data))
+                log.write_text(output)
+                h.write_text(response)
+                r = subprocess.run([sys.executable, str(pathlib.Path(__file__).with_name("check_reports.py")),
+                    "zap-expected-warning",str(p),str(log),str(h)], capture_output=True,text=True)
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(r.stdout, "")
+                self.assertEqual(r.stderr.strip(), "ZAP expected-warning gate rejected: " + reason)
+                self.assertNotIn("synthetic-secret-evidence",r.stderr)
+            for key, value, reason in [
+                ("pluginid","synthetic-secret-evidence","ALERT_IDENTITY"),
+                ("count","2","INSTANCE_COUNT"),
+                ("instances",[{"method":"GET","uri":"http://synthetic-secret-evidence.invalid"}],"INSTANCE_SCOPE")]:
+                data = deepcopy(base)
+                data["site"][0]["alerts"][0][key] = value
+                check(data, summary, headers, reason)
+            check(base,"synthetic-secret-evidence",headers,"SUMMARY_MISSING_OR_AMBIGUOUS")
+            check(base,summary+summary,headers,"SUMMARY_MISSING_OR_AMBIGUOUS")
+            check(base,summary.replace("WARN-NEW: 1","WARN-NEW: 2"),headers,"SUMMARY_COUNTERS")
+            check(base,summary+"ERROR synthetic-secret-evidence\n",headers,"SCANNER_ERROR")
+            check(base,summary,headers.replace("no-store","synthetic-secret-evidence"),"NO_STORE_READBACK")
+
+    def test_expected_warning_unknown_error_stays_generic(self):
+        from check_reports import zap_expected_failure_code
+        self.assertEqual(zap_expected_failure_code(ValueError("synthetic-secret-evidence")), "VALIDATOR_ERROR")
+        self.assertEqual(zap_expected_failure_code(OSError("synthetic-secret-evidence")), "VALIDATOR_ERROR")
+
     def test_duplicate_and_nonfinite_reports_fail_closed(self):
         cases = [
             (trivy, '{"SchemaVersion":2,"Results":[{"Target":"synthetic","Vulnerabilities":[{"Severity":"CRITICAL"}],"Vulnerabilities":[]}]}'),
