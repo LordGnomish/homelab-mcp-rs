@@ -80,7 +80,8 @@ mod tests {
             "loadpoints": [
                 {
                     "title": "Garage Wallbox",
-                    "mode": "pv",
+                    "mode": "smart",
+                    "alwaysCharge": "on",
                     "chargePower": 3600,
                     "connected": true,
                     "charging": true,
@@ -517,6 +518,7 @@ mod tests {
         assert!(validate_energy_kwh(500.1).is_err());
 
         assert_eq!(validate_mode("pv").unwrap(), "pv");
+        assert_eq!(validate_mode("smart").unwrap(), "smart");
         assert!(validate_mode("turbo").is_err());
 
         assert_eq!(validate_phases(0).unwrap(), 0);
@@ -524,6 +526,7 @@ mod tests {
         assert!(validate_phases(2).is_err());
 
         assert_eq!(validate_vehicle_name("vehicle_1").unwrap(), "vehicle_1");
+        assert_eq!(validate_vehicle_name("db:1").unwrap(), "db:1");
         assert!(validate_vehicle_name("../bad").is_err());
         assert!(validate_vehicle_name("..").is_err());
         assert!(validate_vehicle_name(".").is_err());
@@ -605,6 +608,7 @@ mod tests {
             .unwrap();
         assert_eq!(summary["pv_power_w"], 4200.0);
         assert_eq!(summary["grid_power_w"], -1500.0);
+        assert_eq!(summary["loadpoints"][0]["always_charge"], "on");
         assert_eq!(summary["battery"]["soc_pct"], 78);
         assert_eq!(summary["loadpoints"][0]["id"], 1);
         assert_eq!(summary["loadpoints"][0]["effective_plan_soc_pct"], 90);
@@ -618,6 +622,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(lps["count"], 1);
+        assert_eq!(lps["loadpoints"][0]["alwaysCharge"], "on");
 
         let vehicles = reg
             .get("list_vehicles")
@@ -707,12 +712,12 @@ mod tests {
             .unwrap();
         reg.get("set_loadpoint_vehicle")
             .unwrap()
-            .call(json!({ "loadpoint_id": 1, "vehicle_name": "vehicle_1" }))
+            .call(json!({ "loadpoint_id": 1, "vehicle_name": "db:1" }))
             .await
             .unwrap();
         reg.get("set_loadpoint_vehicle")
             .unwrap()
-            .call(json!({ "loadpoint_id": 1, "vehicle_name": null }))
+            .call(json!({ "loadpoint_id": 1, "clear": true }))
             .await
             .unwrap();
         reg.get("set_vehicle_plan")
@@ -746,7 +751,7 @@ mod tests {
             .unwrap();
         reg.get("set_battery_grid_charge_limit")
             .unwrap()
-            .call(json!({ "cost": null }))
+            .call(json!({ "cost": null, "clear": true }))
             .await
             .unwrap();
         reg.get("set_battery_discharge_control")
@@ -759,6 +764,7 @@ mod tests {
         calls.retain(|call| !call.starts_with("GET "));
         assert_eq!(calls.len(), 15);
         assert!(calls.contains(&"POST /api/loadpoints/1/mode/minpv".to_string()));
+        assert!(calls.contains(&"POST /api/loadpoints/1/vehicle/db:1".to_string()));
         assert!(calls.contains(&"DELETE /api/loadpoints/1/vehicle".to_string()));
         assert!(calls.contains(&"DELETE /api/batterygridchargelimit".to_string()));
         assert!(calls.contains(&"POST /api/batterydischargecontrol/true".to_string()));
@@ -961,6 +967,32 @@ mod tests {
             .call(json!({ "cost": 99.0 }))
             .await
             .is_err());
+        // An argument that was forgotten clears nothing.
+        for (tool, args) in [
+            ("set_battery_grid_charge_limit", json!({})),
+            ("set_battery_grid_charge_limit", json!({ "cost": null })),
+            ("set_battery_grid_charge_limit", json!({ "clear": false })),
+            (
+                "set_battery_grid_charge_limit",
+                json!({ "cost": 0.12, "clear": true }),
+            ),
+            ("set_loadpoint_vehicle", json!({ "loadpoint_id": 1 })),
+            (
+                "set_loadpoint_vehicle",
+                json!({ "loadpoint_id": 1, "vehicle_name": null }),
+            ),
+            (
+                "set_loadpoint_vehicle",
+                json!({ "loadpoint_id": 1, "vehicle_name": "" }),
+            ),
+            (
+                "set_loadpoint_vehicle",
+                json!({ "loadpoint_id": 1, "vehicle_name": "db:1", "clear": true }),
+            ),
+        ] {
+            let answer = reg.get(tool).unwrap().call(args.clone()).await;
+            assert!(answer.is_err(), "{tool} {args}");
+        }
         assert!(mock.calls.lock().unwrap().is_empty());
     }
 
@@ -1244,6 +1276,14 @@ mod tests {
         // evcc itself says OK there, as plain text.
         assert_health(&EvccHealthProbe::new(client), &upstream, &["", "OK\n"]).await;
         let plan = json!({ "vehicle_name": "car1", "target_soc": 80, "target_time": "2030-01-01T07:00:00Z" });
-        assert_broken_answers(&reg, &upstream, &[("set_vehicle_plan", plan)]).await;
+        let args = [
+            ("set_vehicle_plan", plan),
+            (
+                "set_loadpoint_vehicle",
+                json!({ "loadpoint_id": 1, "clear": true }),
+            ),
+            ("set_battery_grid_charge_limit", json!({ "clear": true })),
+        ];
+        assert_broken_answers(&reg, &upstream, &args).await;
     }
 }

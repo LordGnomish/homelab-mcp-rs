@@ -521,18 +521,20 @@ async fn audited_write(
         Some(value) => !has_value(&read_states(client, &ids).await[0]["state"], value),
         None => !nameless && states.iter().all(is_gone),
     };
-    // An automation shows when it last ran. The answer does not say if its condition stopped it.
+    // A script or an automation shows when it last ran. The answer does not say whether this call has started it: for a
+    // script that is still running, Home Assistant before 2026.12 sends the state of that run, or does not answer in time.
     let last_run = |states: &[Value]| states[0].pointer("/attributes/last_triggered").cloned();
-    let not_started = is_empty
-        && tool == "trigger_automation"
+    let not_started = ["run_script", "trigger_automation"].contains(&tool)
         && last_run(&states).is_some()
         && last_run(&states) == last_run(&read_states(client, &ids).await);
     let res = match answer.map_err(|e| hide_in_error(e, &hidden)) {
-        Ok(_) if not_started => Err(McpError::Upstream {
-            status: 200,
-            message: "it did not start: its own condition is not met, or it is still running"
-                .to_string(),
-        }),
+        Ok(_) | Err(McpError::Upstream { status: 504, .. }) if not_started => {
+            Err(McpError::Upstream {
+                status: 200,
+                message: "it did not start: it is still running from an earlier start, or its own condition is not met"
+                    .to_string(),
+            })
+        }
         Ok(_) if unchanged => Err(McpError::Upstream {
             status: 200,
             message:

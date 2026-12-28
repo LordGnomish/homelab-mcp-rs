@@ -6,7 +6,7 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 
-pub const ALLOWED_MODES: &[&str] = &["off", "now", "minpv", "pv"];
+pub const ALLOWED_MODES: &[&str] = &["off", "now", "minpv", "pv", "smart"];
 pub const ALLOWED_PHASES: &[i64] = &[0, 1, 3];
 pub const ALLOWED_TARIFF_TYPES: &[&str] = &["grid", "feedin", "solar", "co2"];
 pub const DEFAULT_TIMEZONE: &str = "Europe/Berlin";
@@ -23,7 +23,7 @@ pub struct RepeatingPlan {
 
 fn re_vehicle_name() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._-]{1,64}$").expect("valid vehicle regex"))
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._:-]{1,64}$").expect("valid vehicle regex"))
 }
 
 fn re_time_hhmm() -> &'static Regex {
@@ -82,7 +82,9 @@ pub fn validate_mode(mode: &str) -> Result<&'static str, McpError> {
         .iter()
         .copied()
         .find(|&m| m == mode)
-        .ok_or_else(|| McpError::Validation("mode must be one of: off, now, minpv, pv".to_string()))
+        .ok_or_else(|| {
+            McpError::Validation(format!("mode must be one of: {}", ALLOWED_MODES.join(", ")))
+        })
 }
 
 pub fn validate_phases(phases: i64) -> Result<u8, McpError> {
@@ -97,7 +99,7 @@ pub fn validate_phases(phases: i64) -> Result<u8, McpError> {
 pub fn validate_vehicle_name(name: &str) -> Result<String, McpError> {
     if name == "." || name == ".." || name.contains("..") || !re_vehicle_name().is_match(name) {
         return Err(McpError::Validation(
-            "vehicle_name must match ^[A-Za-z0-9._-]{1,64}$ and cannot contain '..'".to_string(),
+            "vehicle_name must match ^[A-Za-z0-9._:-]{1,64}$ and cannot contain '..'".to_string(),
         ));
     }
     Ok(name.to_string())

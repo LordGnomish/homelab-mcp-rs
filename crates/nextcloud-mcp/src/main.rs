@@ -58,6 +58,10 @@ mod tests {
 
     const NEW_LINK: &str = r#"{"id":"8","share_type":3,"uid_owner":"alice","displayname_owner":"Alice Example","permissions":17,"can_edit":true,"can_delete":true,"stime":1798124520,"parent":null,"expiration":"2026-12-31 23:59:59","token":"sharetok","uid_file_owner":"alice","note":"","label":"","displayname_file_owner":"Alice Example","path":"\/Documents","item_type":"folder","item_permissions":31,"is-mount-root":false,"mount-type":"","mimetype":"httpd\/unix-directory","has_preview":false,"storage_id":"home::alice","storage":3,"item_source":118,"file_source":118,"file_parent":85,"file_target":"\/Documents","item_size":4152,"item_mtime":1798124520,"share_with":"example-hash","share_with_displayname":"(Shared link)","password":"example-hash","send_password_by_talk":false,"url":"https:\/\/cloud.example.com\/index.php\/s\/sharetok","mail_send":1,"hide_download":0,"attributes":null}"#;
 
+    /// The shares around a file in `Photos/2026`, recorded on 28 December 2026 and shortened. `Photos` has a link and is
+    /// shared with Bob. It belongs to another user, so `path` is empty.
+    const INHERITED: &str = r#"[{"id":"1","share_type":3,"path":null,"item_type":"folder","via_path":"\/Photos"},{"id":"3","share_type":0,"path":null,"item_type":"folder","share_with":"bob","via_path":"\/Photos"}]"#;
+
     /// The code is 200 for `ocs/v2.php` and 100 for `ocs/v1.php`.
     fn ocs_ok(statuscode: i64, data: Value) -> Value {
         json!({ "ocs": { "meta": { "status": "ok", "statuscode": statuscode, "message": "OK" }, "data": data } })
@@ -102,15 +106,23 @@ mod tests {
                     Json(ocs_ok(
                         200,
                         json!([
-                            { "id": 7, "share_type": 3, "password": "example-hash", "share_with": "example-hash" },
-                            { "id": 8, "share_type": 3, "password": null },
-                            { "id": 9, "share_type": 0, "share_with": "bob" }
+                            { "id": "7", "share_type": 3, "password": "example-hash", "share_with": "example-hash" },
+                            { "id": "8", "share_type": 3, "password": null },
+                            { "id": "9", "share_type": 0, "share_with": "bob" }
                         ]),
                     ))
                 })
                 .post(|body: String| async move {
                     *last_form.lock().unwrap() = body;
                     Json(ocs_ok(200, serde_json::from_str(NEW_LINK).unwrap()))
+                }),
+            )
+            .route(
+                "/ocs/v2.php/apps/files_sharing/api/v1/shares/inherited",
+                get(|uri: Uri| async move {
+                    let here = uri.query().unwrap().contains("path=%2FDocuments%2Fb.txt&");
+                    let shares = if here { INHERITED } else { "[]" };
+                    Json(ocs_ok(200, serde_json::from_str(shares).unwrap()))
                 }),
             )
             .route(
@@ -254,6 +266,30 @@ mod tests {
         }
     }
 
+    /// The move is done, so an answer that does not tell is no error.
+    #[tokio::test]
+    async fn move_path_does_not_guess_who_can_see_the_file() {
+        for (answer, folders) in [
+            (ocs_ok(200, json!([])), json!([])),
+            (
+                json!({ "ocs": { "meta": { "status": "failure" } } }),
+                json!("unknown"),
+            ),
+            (
+                json!({ "ocs": { "meta": { "status": "ok" } } }),
+                json!("unknown"),
+            ),
+        ] {
+            let app = Router::new().fallback(move || async move { Json(answer) });
+            let move_path = registry(serve(app).await).get("move_path").unwrap();
+            let args = json!({ "source_path": "/a.txt", "destination_path": "/b.txt" });
+            assert_eq!(
+                move_path.call(args).await.unwrap()["public_folders"],
+                folders
+            );
+        }
+    }
+
     /// The form has to arrive byte by byte. The answer is always the same link, with a password.
     #[tokio::test]
     async fn a_link_is_sent_as_asked_and_shown_as_made() {
@@ -362,13 +398,24 @@ mod tests {
             .unwrap();
         assert_eq!(sh["ocs"]["data"]["id"], "8");
 
-        let del = reg
-            .get("delete_share")
-            .unwrap()
-            .call(json!({ "share_id": 8 }))
-            .await
-            .unwrap();
-        assert_eq!(del["ocs"]["meta"]["statuscode"], 200);
+        // The id as the two other tools show it, and as a number.
+        assert_eq!(shares[1]["id"], "8");
+        for id in [&sh["ocs"]["data"]["id"], &json!(8)] {
+            let del = reg.get("delete_share").unwrap();
+            let args = json!({ "share_id": id });
+            mcp_core::protocol::validate_tool_arguments(&del.definition().input_schema, &args)
+                .unwrap();
+            assert_eq!(
+                del.call(args).await.unwrap()["ocs"]["meta"]["statuscode"],
+                200
+            );
+        }
+        for id in ["", "8x", "-8"] {
+            let del = reg.get("delete_share").unwrap();
+            let error = del.call(json!({ "share_id": id })).await.unwrap_err();
+            // It is refused here, before anything is sent.
+            assert!(error.to_string().contains("share_id must be"), "{error}");
+        }
 
         let mv = reg
             .get("move_path")
@@ -377,6 +424,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mv["moved"], true);
+        assert_eq!(mv["public_folders"], json!(["/Photos"]));
 
         // Traversal rejected on move_path
         assert!(reg
@@ -469,7 +517,11 @@ mod tests {
         let mut reg = ToolRegistry::new();
         tools::register_all(&mut reg, client);
         let to = json!({ "source_path": "/a.txt", "destination_path": "/b.txt" });
-        let args = [("create_share", public_link("/a.txt")), ("move_path", to)];
+        let args = [
+            ("create_share", public_link("/a.txt")),
+            ("delete_share", json!({ "share_id": "8" })),
+            ("move_path", to),
+        ];
         assert_broken_answers(&reg, &upstream, &args).await;
     }
 

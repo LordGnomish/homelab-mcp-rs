@@ -1,6 +1,7 @@
 mod read;
 mod write;
 
+use mcp_core::args::opt_bool_or;
 use mcp_core::audit::{old_value, AuditLogger};
 use mcp_core::error::McpError;
 use mcp_core::protocol::ToolRegistry;
@@ -25,14 +26,15 @@ pub(super) fn require_f64(args: &Value, field: &str) -> Result<f64, McpError> {
         .ok_or_else(|| McpError::Validation(format!("{field} must be a number")))
 }
 
-pub(super) fn optional_f64(args: &Value, field: &str) -> Result<Option<f64>, McpError> {
-    match args.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_f64()
-            .map(Some)
-            .ok_or_else(|| McpError::Validation(format!("{field} must be a number"))),
+/// Whether the call clears this value. A call that has just forgotten it must not clear anything.
+pub(super) fn clears(args: &Value, field: &str) -> Result<bool, McpError> {
+    let clear = opt_bool_or(args, "clear", false)?;
+    let is_given = args.get(field).is_some_and(|value| !value.is_null());
+    if clear == is_given {
+        let why = format!("give either {field}, or clear=true to have none");
+        return Err(McpError::Validation(why));
     }
+    Ok(clear)
 }
 
 /// `old_at` is the place of the setting in `/api/state`, as a JSON pointer.

@@ -10,6 +10,7 @@
  "GET /ocs/v1.php/cloud/users/{userId}": {"header": {"OCS-APIRequest": {"type": "boolean"}}, "query": {"format": {"enum": ["json"]}}},
  "GET /ocs/v2.php/apps/serverinfo/api/v1/info": {"header": {"OCS-APIRequest": {"type": "boolean"}}, "query": {"format": {"enum": ["json"]}}},
  "GET /ocs/v2.php/apps/files_sharing/api/v1/shares": {"query": {"format": {"enum": ["json"]}}},
+ "GET /ocs/v2.php/apps/files_sharing/api/v1/shares/inherited": {"query": {"format": {"enum": ["json"]}}, "answer": ["ocs.data[].via_path"]},
  "GET /ocs/v2.php/apps/files_sharing/api/v1/shares/{id}": {"query": {"format": {"enum": ["json"]}}},
  "POST /ocs/v2.php/apps/files_sharing/api/v1/shares": {"form": true, "query": {"format": {"enum": ["json"]}}},
  "DELETE /ocs/v2.php/apps/files_sharing/api/v1/shares/{id}": {"query": {"format": {"enum": ["json"]}}},

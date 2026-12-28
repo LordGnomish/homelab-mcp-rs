@@ -33,8 +33,9 @@ const TABLE: &str = r#"[
 ["evcc-mcp", "set_loadpoint_min_current", {"loadpoint_id": 2, "current_a": 7.5}, 6, "args"],
 ["evcc-mcp", "set_loadpoint_max_current", {"loadpoint_id": 2, "current_a": 15.5}, 16, "args"],
 ["evcc-mcp", "set_loadpoint_phases", {"loadpoint_id": 2, "phases": 3}, 1, "args"],
-["evcc-mcp", "set_loadpoint_vehicle", {"loadpoint_id": 2, "vehicle_name": "car1"}, "car2", "args"],
-["evcc-mcp", "set_loadpoint_vehicle", {"loadpoint_id": 2, "vehicle_name": null}, "car2", null],
+["evcc-mcp", "set_loadpoint_mode", {"loadpoint_id": 2, "mode": "smart"}, "now", "args"],
+["evcc-mcp", "set_loadpoint_vehicle", {"loadpoint_id": 2, "vehicle_name": "db:1"}, "car2", "args"],
+["evcc-mcp", "set_loadpoint_vehicle", {"loadpoint_id": 2, "clear": true}, "car2", null],
 ["evcc-mcp", "set_vehicle_plan",
     {"vehicle_name": "car1", "target_soc": 80, "target_time": "2030-01-01T07:00:00Z"},
     {"soc": 60, "time": "2030-01-01T06:00:00Z"}, "args"],
@@ -826,7 +827,8 @@ async fn an_old_value_that_cannot_be_read_is_unknown() {
                     entity["attributes"] = json!({});
                 }
             }
-        } else if !up.reads().is_empty() {
+        } else if up.reads().contains(&0) {
+            // It was read before the first line of the log.
             expected = json!("unknown");
         }
         assert_eq!(intent["details"]["old"], expected, "{tool}");

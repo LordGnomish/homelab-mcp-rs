@@ -792,7 +792,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_answer_is_an_error_only_if_nothing_can_have_changed() {
         static SET_BY_ANOTHER_CALL: AtomicBool = AtomicBool::new(false);
-        static STARTED: AtomicBool = AtomicBool::new(false);
+        static READ: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let states = get(|Path(entity_id): Path<String>| async move {
             let state = match entity_id.as_str() {
                 "input_text.late" if !SET_BY_ANOTHER_CALL.swap(true, Ordering::Relaxed) => "",
@@ -801,18 +801,31 @@ mod tests {
                 "input_select.mode" => "home",
                 "input_boolean.guests" | "light.hall" => "on",
                 "automation.stopped" | "automation.started" => "on",
+                "script.running" | "script.waiting" | "script.long" | "script.restarted" => "on",
                 "lock.cellar" => "unavailable",
                 "light.slow" | "automation.unread" => return Err(StatusCode::BAD_GATEWAY),
                 _ => return Err(StatusCode::NOT_FOUND),
             };
             let mut attributes = json!({ "mode": "text" });
-            if entity_id.starts_with("automation.") {
-                let again = entity_id.ends_with("started") && STARTED.swap(true, Ordering::Relaxed);
-                attributes["last_triggered"] = json!(if again { "now" } else { "before" });
+            if entity_id.starts_with("automation.") || entity_id.starts_with("script.") {
+                let mut read = READ.lock().unwrap();
+                let started = entity_id.ends_with("started") && read.contains(&entity_id);
+                attributes["last_triggered"] = json!(if started { "now" } else { "before" });
+                read.push(entity_id);
             }
             Ok(Json(json!({ "state": state, "attributes": attributes })))
         });
-        let services = post(|| async { Json(json!([])) });
+        // For a script that is still running, tried on 28 December 2026: Home Assistant 2026.12.3 sends an empty list at
+        // once. 2026.2.3 answers when that run goes on, with its state or with nothing, and after a long wait not in time.
+        let services = post(|Json(body): Json<Value>| async move {
+            match body["entity_id"].as_str() {
+                Some("script.long") => Err(StatusCode::GATEWAY_TIMEOUT),
+                Some(id @ ("script.running" | "script.restarted")) => {
+                    Ok(Json(json!([{ "entity_id": id, "state": "on" }])))
+                }
+                _ => Ok(Json(json!([]))),
+            }
+        });
         let app = Router::new()
             .route("/api/states/{entity_id}", states)
             .route("/api/services/{domain}/{service}", services);
@@ -820,7 +833,8 @@ mod tests {
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let audit = AuditLogger::new(SERVICE_NAME);
-        let ids = "script.gone automation.stopped automation.started automation.unread";
+        let ids = "script.gone script.running script.waiting script.long script.restarted \
+            automation.stopped automation.started automation.unread";
         let actions = ids.split(' ').map(str::to_string).collect();
         let (reg, _) =
             build_test_registry_with_lists(base_url, MOCK_HA_TOKEN, audit, vec![], actions);
@@ -842,6 +856,9 @@ mod tests {
             [true, "call_service", {"domain": "light", "service": "toggle", "service_data": {"area_id": "hall"}}],
             [false, "call_service", {"domain": "lock", "service": "lock", "entity_id": "lock.cellar", "confirm_sensitive": true}],
             [false, "run_script", {"entity_id": "script.gone", "confirm_sensitive": true}],
+            [false, "run_script", {"entity_id": "script.running", "confirm_sensitive": true}],
+            [false, "run_script", {"entity_id": "script.waiting", "confirm_sensitive": true}],
+            [true, "run_script", {"entity_id": "script.restarted", "confirm_sensitive": true}],
             [false, "trigger_automation", {"entity_id": "automation.stopped", "confirm_sensitive": true}],
             [true, "trigger_automation", {"entity_id": "automation.started", "confirm_sensitive": true}],
             [true, "trigger_automation", {"entity_id": "automation.unread", "confirm_sensitive": true}]
@@ -851,6 +868,13 @@ mod tests {
             let answer = reg.get(&tool).unwrap().call(args.clone()).await;
             assert_eq!(answer.is_ok(), is_ok, "{tool} {args}");
         }
+        let long = json!({ "entity_id": "script.long", "confirm_sensitive": true });
+        let answer = reg.get("run_script").unwrap().call(long).await;
+        let error = answer.unwrap_err().to_string();
+        assert!(
+            error.contains("did not start: it is still running"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -1109,7 +1133,10 @@ mod tests {
             if id.starts_with("light.slow") {
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
-            let mut attributes = json!({ "last_triggered": "2026-12-01T07:00:00+00:00" });
+            let called = reads.lock().unwrap().iter().any(|r| r.starts_with("POST"));
+            let hour = if called { 8 } else { 7 };
+            let mut attributes =
+                json!({ "last_triggered": format!("2026-12-01T0{hour}:00:00+00:00") });
             if !inside.is_null() {
                 attributes["entity_id"] = inside;
             }
@@ -1186,13 +1213,16 @@ mod tests {
 
     /// The call goes out once, after this many states were read. Returns the request.
     async fn assert_sent(list: &[&str], tool: &str, args: &Value, read: usize) -> String {
-        let (error, mut requests, lines) = call_in_house(list, tool, args).await;
+        let (error, requests, lines) = call_in_house(list, tool, args).await;
         assert!(error.is_empty(), "{tool} {args}: refused");
         assert_eq!(lines.len(), 2, "{tool} {args}: audit lines");
-        let sent = requests.pop().unwrap();
-        assert!(sent.starts_with("POST"), "{tool} {args}: not sent");
-        assert_eq!(requests.len(), read, "{tool} {args}: states read");
-        sent
+        let mut sent = requests.iter().filter(|r| r.starts_with("POST"));
+        assert!(
+            requests[read].starts_with("POST"),
+            "{tool} {args}: states read"
+        );
+        assert_eq!(sent.clone().count(), 1, "{tool} {args}: sent once");
+        sent.next().unwrap().clone()
     }
 
     #[tokio::test]
