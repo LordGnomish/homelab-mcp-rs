@@ -5,14 +5,14 @@ use mcp_core::args::{opt_i64, opt_str, req_str};
 use mcp_core::error::McpError;
 use mcp_core::project::{not_there, project_named_list, take_list};
 use mcp_core::protocol::{ToolAnnotations, ToolDefinition, ToolHandler, ToolRegistry};
-use mcp_core::validate::{rfc3339_to_unix_milliseconds, validate_no_control_chars};
+use mcp_core::validate::{rfc3339_to_unix, validate_no_control_chars};
 use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::client::{parse_uptime_kuma_exposition, MetricsClient};
 
 /// The `data` of an answer, with the status and the messages around it.
-fn project_prom(raw: Value, data_fields: &[&str]) -> Value {
+fn project_prom(raw: Value, data_fields: &[&str]) -> Result<Value, McpError> {
     let around = ["status", "errorType", "error", "warnings", "infos"];
     project_named_list(raw, "data", data_fields, &around)
 }
@@ -64,111 +64,14 @@ fn step_to_seconds(step: &str) -> Option<u64> {
     num.checked_mul(mult)
 }
 
-fn decimal_milliseconds(raw: &str) -> Option<i64> {
-    let (mantissa, exponent) = match raw.find(['e', 'E']) {
-        Some(index) => {
-            if raw[index + 1..].contains(['e', 'E']) {
-                return None;
-            }
-            (&raw[..index], raw[index + 1..].parse::<i32>().ok()?)
-        }
-        None => (raw, 0),
-    };
-    let (negative, unsigned) = match mantissa.as_bytes().first() {
-        Some(b'-') => (true, &mantissa[1..]),
-        Some(b'+') => (false, &mantissa[1..]),
-        _ => (false, mantissa),
-    };
-    let mut parts = unsigned.split('.');
-    let integer = parts.next()?;
-    let fraction = parts.next().unwrap_or("");
-    if parts.next().is_some()
-        || (integer.is_empty() && fraction.is_empty())
-        || !integer.bytes().all(|byte| byte.is_ascii_digit())
-        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return None;
-    }
-    let digits = format!("{integer}{fraction}");
-    let significant = digits.trim_start_matches('0');
-    if significant.is_empty() {
-        return Some(0);
-    }
-    let scale = i64::from(exponent) - fraction.len() as i64 + 3;
-    let value = if scale >= 0 {
-        if scale > 19 {
-            return None;
-        }
-        let mut value = significant.parse::<i128>().ok()?;
-        for _ in 0..scale {
-            value = value.checked_mul(10)?;
-        }
-        value
-    } else {
-        let divisor = (-scale) as usize;
-        if divisor >= significant.len() {
-            return None;
-        }
-        let split = significant.len() - divisor;
-        if significant.as_bytes()[split..]
-            .iter()
-            .any(|digit| *digit != b'0')
-        {
-            return None;
-        }
-        significant[..split].parse::<i128>().ok()?
-    };
-    let signed = if negative {
-        value.checked_neg()?
-    } else {
-        value
-    };
-    i64::try_from(signed).ok()
-}
-
-fn parse_unix_milliseconds(raw: &str) -> Option<i64> {
-    let exact = decimal_milliseconds(raw)?;
-    let upstream_ms = raw.parse::<f64>().ok()? * 1000.0;
-    if upstream_ms.is_finite()
-        && upstream_ms.fract() == 0.0
-        && upstream_ms as i128 == i128::from(exact)
-    {
-        Some(exact)
-    } else {
-        None
-    }
-}
-
-fn query_time(raw: &str, field: &str) -> Result<i64, McpError> {
-    if let Some(milliseconds) = parse_unix_milliseconds(raw) {
-        return Ok(milliseconds);
-    }
-    rfc3339_to_unix_milliseconds(raw).ok_or_else(|| {
-        McpError::Validation(format!(
-            "{field} must be an exactly representable millisecond Unix timestamp or RFC3339 time"
-        ))
-    })
-}
-
-fn validate_range(start: &str, end: &str, step: &str) -> Result<(), McpError> {
-    let start_ms = query_time(start, "start")?;
-    let end_ms = query_time(end, "end")?;
-    if end_ms <= start_ms {
-        return Err(McpError::Validation(
-            "end timestamp must be greater than start timestamp".to_string(),
-        ));
-    }
-    let step_ms = i128::from(
-        step_to_seconds(step)
-            .ok_or_else(|| McpError::Validation("step is too large".to_string()))?,
-    ) * 1000;
-    let samples = (i128::from(end_ms) - i128::from(start_ms)) / step_ms + 1;
-    if samples > 1000 {
-        return Err(McpError::Validation(format!(
-            "range query would return {samples} points; maximum allowed is 1000 (increase step)"
-        )));
-    }
-    Ok(())
+/// Seconds since 1970. Prometheus reads a number or an RFC 3339 text.
+fn query_time(raw: &str, field: &str) -> Result<f64, McpError> {
+    let number = raw.parse().ok().filter(|seconds: &f64| seconds.is_finite());
+    number
+        .or_else(|| rfc3339_to_unix(raw).map(|seconds| seconds as f64))
+        .ok_or_else(|| {
+            McpError::Validation(format!("{field} must be Unix seconds or an RFC 3339 time"))
+        })
 }
 
 // 1. promql_instant_query
@@ -214,7 +117,7 @@ impl ToolHandler for PromqlInstantQueryTool {
             ));
         }
         let raw = self.0.prometheus_get("/api/v1/query", &params).await?;
-        Ok(project_prom(raw, QUERY_FIELDS))
+        project_prom(raw, QUERY_FIELDS)
     }
 }
 
@@ -255,7 +158,18 @@ impl ToolHandler for PromqlRangeQueryTool {
             ));
         }
 
-        validate_range(&start, &end, &step)?;
+        let seconds = query_time(&end, "end")? - query_time(&start, "start")?;
+        if seconds <= 0.0 {
+            return Err(McpError::Validation(
+                "end timestamp must be greater than start timestamp".to_string(),
+            ));
+        }
+        let points = (seconds / step_to_seconds(&step).unwrap_or(1) as f64).floor();
+        if points > 1000.0 {
+            return Err(McpError::Validation(format!(
+                "range query would return ~{points} points; maximum allowed is 1000 (increase step)"
+            )));
+        }
 
         let params = vec![
             ("query".to_string(), q),
@@ -268,7 +182,7 @@ impl ToolHandler for PromqlRangeQueryTool {
             .0
             .prometheus_get("/api/v1/query_range", &params)
             .await?;
-        Ok(project_prom(raw, QUERY_FIELDS))
+        project_prom(raw, QUERY_FIELDS)
     }
 }
 
@@ -289,13 +203,13 @@ impl ToolHandler for ListActiveAlertsTool {
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
         let raw = self.0.prometheus_get("/api/v1/alerts", &[]).await?;
-        Ok(project_prom(
+        project_prom(
             raw,
             &[
                 "alerts.{state,activeAt,keepFiringSince,value}",
                 "alerts.{labels,annotations}.*",
             ],
-        ))
+        )
     }
 }
 
@@ -331,7 +245,7 @@ impl ToolHandler for ListAlertRulesTool {
             params.push(("type".to_string(), rt.to_string()));
         }
         let raw = self.0.prometheus_get("/api/v1/rules", &params).await?;
-        Ok(project_prom(
+        project_prom(
             raw,
             &[
                 "groups.{name,file,interval,limit,evaluationTime,lastEvaluation}",
@@ -341,7 +255,7 @@ impl ToolHandler for ListAlertRulesTool {
                 "groups.rules.alerts.{state,activeAt,keepFiringSince,value}",
                 "groups.rules.alerts.{labels,annotations}.*",
             ],
-        ))
+        )
     }
 }
 
@@ -375,7 +289,7 @@ impl ToolHandler for ListTargetsTool {
             params.push(("state".to_string(), st.to_string()));
         }
         let raw = self.0.prometheus_get("/api/v1/targets", &params).await?;
-        Ok(project_prom(
+        project_prom(
             raw,
             &[
                 "{activeTargets,droppedTargets}.{scrapePool,scrapeUrl,globalUrl,health,lastError}",
@@ -385,7 +299,7 @@ impl ToolHandler for ListTargetsTool {
                 "{activeTargets,droppedTargets}.discoveredLabels.{__address__,__metrics_path__,job}",
                 "droppedTargetCounts.*",
             ],
-        ))
+        )
     }
 }
 

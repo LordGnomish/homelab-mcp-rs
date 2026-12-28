@@ -226,7 +226,7 @@ impl ToolHandler for GetQueryLogTool {
             .0
             .request(Method::GET, "/control/querylog", &query, None)
             .await?;
-        Ok(project_named_list(
+        project_named_list(
             raw,
             "data",
             &[
@@ -250,7 +250,7 @@ impl ToolHandler for GetQueryLogTool {
                 "ecs",
             ],
             &["oldest"],
-        ))
+        )
     }
 }
 

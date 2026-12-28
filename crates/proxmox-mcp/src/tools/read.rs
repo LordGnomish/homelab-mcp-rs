@@ -276,7 +276,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
         |c, _args| {
             Box::pin(async move {
                 let raw = c.get("/nodes", None).await?;
-                Ok(project_page(raw, NODE_FIELDS))
+                project_page(raw, NODE_FIELDS)
             })
         },
     );
@@ -320,7 +320,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
             Box::pin(async move {
                 let n = validate_node_name(req_str(&args, "node")?)?;
                 let raw = c.get(&format!("/nodes/{}/qemu", encode(&n)), None).await?;
-                Ok(project_page(raw, GUEST_FIELDS))
+                project_page(raw, GUEST_FIELDS)
             })
         },
     );
@@ -398,7 +398,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
             Box::pin(async move {
                 let n = validate_node_name(req_str(&args, "node")?)?;
                 let raw = c.get(&format!("/nodes/{}/lxc", encode(&n)), None).await?;
-                Ok(project_page(raw, GUEST_FIELDS))
+                project_page(raw, GUEST_FIELDS)
             })
         },
     );
@@ -490,7 +490,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                     Some(params.as_slice())
                 };
                 let raw = c.get(&format!("/nodes/{}/storage", encode(&n)), q).await?;
-                Ok(project_page(raw, STORAGE_FIELDS))
+                project_page(raw, STORAGE_FIELDS)
             })
         },
     );
@@ -513,7 +513,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                 let raw = c
                     .get(&format!("/nodes/{}/disks/zfs", encode(&n)), None)
                     .await?;
-                Ok(project_page(raw, ZFS_LIST_FIELDS))
+                project_page(raw, ZFS_LIST_FIELDS)
             })
         },
     );
@@ -574,7 +574,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                 let raw = c
                     .get(&format!("/nodes/{}/disks/list", encode(&n)), Some(&params))
                     .await?;
-                Ok(project_page(raw, DISK_FIELDS))
+                project_page(raw, DISK_FIELDS)
             })
         },
     );
@@ -639,7 +639,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                 let raw = c
                     .get(&format!("/nodes/{}/{gt}/{v}/snapshot", encode(&n)), None)
                     .await?;
-                Ok(project_page(raw, SNAPSHOT_FIELDS))
+                project_page(raw, SNAPSHOT_FIELDS)
             })
         },
     );
@@ -682,7 +682,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                 let raw = c
                     .get(&format!("/nodes/{}/tasks", encode(&n)), Some(&params))
                     .await?;
-                Ok(project_page(raw, TASK_FIELDS))
+                project_page(raw, TASK_FIELDS)
             })
         },
     );
@@ -760,7 +760,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProxmoxClient>) {
                         Some(&params),
                     )
                     .await?;
-                Ok(project_page(raw, TASK_LOG_FIELDS))
+                project_page(raw, TASK_LOG_FIELDS)
             })
         },
     );

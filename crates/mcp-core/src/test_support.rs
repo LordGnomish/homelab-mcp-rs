@@ -1003,7 +1003,10 @@ pub async fn assert_broken_answers(
         whole(WEB_PAGE),
         whole(r#"{"data": [{"id": "exam"#),
     ];
-    let empty = ["", "null", "{}", r#"{"example": 1}"#, "[]"].map(whole);
+    // The last but one has what stands next to the lists of the upstreams, but no list.
+    let numbers = r#"{"offset": 7, "hidden": 7, "homePower": 7, "oldest": "a", "infos": ["a"], "assets": {"total": 7},
+        "meta": {"pagination": {"page": 7}}, "ocs": {"meta": {"status": "ok", "statuscode": 100}}}"#;
+    let empty = ["", "null", "{}", r#"{"example": 1}"#, numbers, "[]"].map(whole);
     for tool in reg.list() {
         let sample = || Value::Object(minimal_required_args(&tool.input_schema));
         let given = args.iter().find(|(name, _)| *name == tool.name);
@@ -1031,9 +1034,17 @@ pub async fn assert_broken_answers(
             let methods = upstream.methods();
             assert!(!methods.is_empty(), "{case}: nothing was sent");
             let is_read = tool.annotations.read_only_hint;
+            let only_get = methods.iter().all(|m| m == "GET" || m == "PROPFIND");
+            let may_post = ["search_assets", "check_config", "render_template"];
+            assert!(
+                !is_read || only_get || may_post.contains(&&*tool.name),
+                "{case}: a read tool sent {methods:?}"
+            );
             let wrote = !is_read && methods.iter().any(|m| m != "GET" && m != "PROPFIND");
             if is_read || number < unreadable.len() {
                 assert_eq!(result["isError"], true, "{case}");
+            }
+            if result["isError"] == true {
                 assert_eq!(says_open, wrote, "{case}");
             }
             let needs_a_list = LIST_WRITE_BACK.contains(&tool.name.as_str());

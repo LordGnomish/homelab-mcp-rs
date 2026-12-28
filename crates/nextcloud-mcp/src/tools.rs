@@ -13,7 +13,7 @@ use urlencoding::encode;
 
 use crate::client::{normalize_webdav_path, NextcloudClient};
 
-fn project_ocs(raw: Value, data_fields: &[&str]) -> Value {
+fn project_ocs(raw: Value, data_fields: &[&str]) -> Result<Value, McpError> {
     let meta = ["ocs.meta.{status,statuscode,message,totalitems,itemsperpage}"];
     project_named_list(raw, "ocs.data", data_fields, &meta)
 }
@@ -105,7 +105,7 @@ impl ToolHandler for ServerInfoTool {
                 None,
             )
             .await?;
-        Ok(project_ocs(
+        project_ocs(
             raw,
             &[
                 "nextcloud.{system,storage,shares}.*",
@@ -115,7 +115,7 @@ impl ToolHandler for ServerInfoTool {
                 "server.{php,database}.*",
                 "activeUsers.*",
             ],
-        ))
+        )
     }
 }
 
@@ -193,7 +193,7 @@ impl ToolHandler for SearchFilesTool {
                 None,
             )
             .await?;
-        Ok(project_ocs(
+        project_ocs(
             raw,
             &[
                 "name",
@@ -202,7 +202,7 @@ impl ToolHandler for SearchFilesTool {
                 "entries.{title,subline,resourceUrl,icon,rounded}",
                 "entries.attributes.{fileId,path}",
             ],
-        ))
+        )
     }
 }
 
@@ -277,7 +277,7 @@ impl ToolHandler for ListSharesTool {
                 None,
             )
             .await?;
-        Ok(project_ocs(
+        project_ocs(
             describe_links(raw),
             &[
                 "id",
@@ -302,7 +302,7 @@ impl ToolHandler for ListSharesTool {
                 "mail_send",
                 "hide_download",
             ],
-        ))
+        )
     }
 }
 
@@ -339,7 +339,7 @@ impl ToolHandler for ListAppsTool {
             .0
             .ocs_request(Method::GET, "/ocs/v1.php/cloud/apps", &query, None)
             .await?;
-        Ok(project_ocs(raw, &["apps"]))
+        project_ocs(raw, &["apps"])
     }
 }
 
@@ -392,7 +392,7 @@ impl ToolHandler for ListUsersTool {
             .0
             .ocs_request(Method::GET, "/ocs/v1.php/cloud/users", &query, None)
             .await?;
-        Ok(project_ocs(raw, &["users"]))
+        project_ocs(raw, &["users"])
     }
 }
 
@@ -428,7 +428,7 @@ impl ToolHandler for GetQuotaTool {
         }
         let path = format!("/ocs/v1.php/cloud/users/{}", encode(&user));
         let raw = self.0.ocs_request(Method::GET, &path, &[], None).await?;
-        Ok(project_ocs(
+        project_ocs(
             raw,
             &[
                 "id",
@@ -442,7 +442,7 @@ impl ToolHandler for GetQuotaTool {
                 "backend",
                 "lastLogin",
             ],
-        ))
+        )
     }
 }
 
@@ -599,7 +599,7 @@ impl ToolHandler for CreateShareTool {
             })
         });
         ticket.done(&res, json!({ "made": made })).await;
-        Ok(project_ocs(
+        project_ocs(
             res?,
             &[
                 "id",
@@ -611,7 +611,8 @@ impl ToolHandler for CreateShareTool {
                 "protected",
                 "note",
             ],
-        ))
+        )
+        .map_err(McpError::after_write)
     }
 }
 

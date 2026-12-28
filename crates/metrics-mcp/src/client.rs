@@ -123,7 +123,9 @@ pub fn parse_uptime_kuma_exposition(text: &str) -> Value {
         cert_is_valid: Option<bool>,
     }
 
-    let mut monitors: BTreeMap<String, MonitorRec> = BTreeMap::new();
+    // By name and then by all labels: they are the same in each line of a monitor, and two monitors
+    // can have one name. Only Uptime Kuma 2 and later has a `monitor_id`.
+    let mut monitors: BTreeMap<(String, &str), MonitorRec> = BTreeMap::new();
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -158,22 +160,14 @@ pub fn parse_uptime_kuma_exposition(text: &str) -> Value {
             continue;
         };
 
-        let Some(labels) = parse_prom_labels(labels_str) else {
-            continue;
-        };
-        let id = labels.get("monitor_id").cloned();
-        if id.as_deref() == Some("") {
-            continue;
-        }
-        let Some(name) = labels.get("monitor_name").cloned() else {
-            continue;
-        };
-        let key = match &id {
-            Some(id) => format!("id:{id}"),
-            None => format!("name:{name}"),
-        };
+        let labels = parse_prom_labels(labels_str);
+        let name = labels
+            .get("monitor_name")
+            .cloned()
+            .unwrap_or_else(|| "unknown".to_string());
+        let key = (name.clone(), labels_str);
         let entry = monitors.entry(key).or_insert_with(|| MonitorRec {
-            id,
+            id: labels.get("monitor_id").cloned(),
             name,
             ..Default::default()
         });
@@ -246,75 +240,24 @@ pub fn parse_uptime_kuma_exposition(text: &str) -> Value {
     })
 }
 
-fn parse_prom_labels(raw: &str) -> Option<BTreeMap<String, String>> {
-    let mut map = BTreeMap::new();
-    let mut chars = raw.chars().peekable();
-    while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
-        chars.next();
-    }
-    if chars.peek().is_none() {
-        return Some(map);
-    }
-    loop {
-        let mut key = String::new();
-        while chars.peek().is_some_and(|ch| *ch != '=') {
-            let ch = chars.next()?;
-            if ch == ',' || ch == '"' || ch.is_control() {
-                return None;
-            }
-            key.push(ch);
-        }
-        if chars.next() != Some('=') {
-            return None;
-        }
-        while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
-            chars.next();
-        }
-        if chars.next() != Some('"') {
-            return None;
-        }
+/// The labels of a line, `name="value",...`. In a value `\\`, `\"` and `\n` stand for one letter each.
+fn parse_prom_labels(raw: &str) -> BTreeMap<String, String> {
+    let mut labels = BTreeMap::new();
+    let mut rest = raw;
+    while let Some((name, after)) = rest.split_once("=\"") {
         let mut value = String::new();
-        loop {
-            match chars.next()? {
+        let mut letters = after.chars();
+        while let Some(letter) = letters.next() {
+            match letter {
                 '"' => break,
-                '\\' => match chars.next()? {
-                    'n' => value.push('\n'),
-                    '\\' => value.push('\\'),
-                    '"' => value.push('"'),
-                    _ => return None,
-                },
-                ch if ch.is_control() => return None,
-                ch => value.push(ch),
+                '\\' => value.extend(letters.next().map(|l| if l == 'n' { '\n' } else { l })),
+                _ => value.push(letter),
             }
         }
-        let key = key.trim();
-        if !key
-            .chars()
-            .next()
-            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
-            || !key
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-        {
-            return None;
-        }
-        if map.insert(key.to_string(), value).is_some() {
-            return None;
-        }
-        while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
-            chars.next();
-        }
-        match chars.next() {
-            None => return Some(map),
-            Some(',') => {
-                while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
-                    chars.next();
-                }
-                chars.peek()?;
-            }
-            _ => return None,
-        }
+        rest = letters.as_str();
+        labels.insert(name.trim_matches([',', ' ']).to_string(), value);
     }
+    labels
 }
 
 #[async_trait]
