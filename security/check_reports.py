@@ -172,9 +172,11 @@ def zap_expected_warning(report_path, log_path, headers_path):
             and isinstance(instances, list) and int(count) == len(instances),
             "Incomplete ZAP instance evidence")
     for item in instances:
-        require(isinstance(item, dict)
+        if not (isinstance(item, dict)
                 and item.get("uri") == "http://127.0.0.1:8766/healthz"
-                and item.get("method") == "GET", "Unexpected ZAP alert instance")
+                and item.get("method") == "GET"):
+            # Diagnose the rejection only. Never use derived categories to admit.
+            raise ValueError(zap_instance_failure(item))
 
     # The pinned 2.17.1 baseline emits a warning/failure summary. Keep its
     # raw log private; an unknown or duplicate summary must hold the gate.
@@ -205,6 +207,31 @@ def zap_expected_warning(report_path, log_path, headers_path):
     print("ZAP expected informational 10049-1 verified; no other findings, no-store present")
 
 
+def zap_instance_failure(item):
+    if not isinstance(item, dict):
+        return "INSTANCE_TYPE"
+    if "uri" not in item:
+        return "INSTANCE_URI_MISSING"
+    if not isinstance(item["uri"], str):
+        return "INSTANCE_URI_TYPE"
+    uri = item["uri"]
+    uri_code = ("HEALTHZ" if uri == "http://127.0.0.1:8766/healthz"
+                else "ROOT" if uri in ("http://127.0.0.1:8766", "http://127.0.0.1:8766/")
+                else "OTHER")
+    method = item.get("method")
+    method_code = ("MISSING" if "method" not in item else "TYPE" if not isinstance(method, str)
+                   else "GET" if method == "GET" else "HEAD" if method == "HEAD" else "OTHER")
+    return "INSTANCE_URI_" + uri_code + "_METHOD_" + method_code
+
+
+ZAP_INSTANCE_FAILURE_CODES = frozenset(
+    {"INSTANCE_TYPE", "INSTANCE_URI_MISSING", "INSTANCE_URI_TYPE"} |
+    {"INSTANCE_URI_" + u + "_METHOD_" + m
+     for u in ("HEALTHZ", "ROOT", "OTHER")
+     for m in ("MISSING", "TYPE", "GET", "HEAD", "OTHER")}
+)
+
+
 ZAP_EXPECTED_FAILURE_CODES = {
     "Unexpected ZAP sites": "SITE_COUNT",
     "Unexpected ZAP site": "SITE_IDENTITY",
@@ -231,6 +258,8 @@ ZAP_EXPECTED_FAILURE_CODES = {
 def zap_expected_failure_code(error):
     """Emit only fixed clause codes, never scanner-derived evidence."""
     if type(error) is ValueError and len(error.args) == 1 and isinstance(error.args[0], str):
+        if error.args[0] in ZAP_INSTANCE_FAILURE_CODES:
+            return error.args[0]
         return ZAP_EXPECTED_FAILURE_CODES.get(error.args[0], "VALIDATOR_ERROR")
     return "VALIDATOR_ERROR"
 

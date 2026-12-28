@@ -4,14 +4,15 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mcp_core::error::McpError;
 use mcp_core::protocol::ToolRegistry;
-use serde_json::{json, Value};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use serde_json::{Value, json};
 use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use teslamate_mcp::client::TeslaMateClient;
 use teslamate_mcp::tools;
 
@@ -140,6 +141,55 @@ struct Fixture {
     runtime_url: String,
     role: String,
     database: String,
+    owned: Arc<Mutex<FixtureOwned>>,
+}
+
+#[derive(Default)]
+struct FixtureOwned {
+    role: bool,
+    database: bool,
+    probes: Vec<String>,
+}
+
+static FIXTURE_SEQUENCE: AtomicU32 = AtomicU32::new(0);
+
+fn fixture_suffix(now: u64, pid: u32, sequence: &AtomicU32) -> Option<String> {
+    let mut n = sequence.load(Ordering::Relaxed);
+    loop {
+        let next = n.checked_add(1)?;
+        match sequence.compare_exchange_weak(n, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(format!("{now:016x}_{pid:08x}_{n:08x}")),
+            Err(actual) => n = actual,
+        }
+    }
+}
+
+#[test]
+fn fixture_names_are_bounded_and_unique_at_a_frozen_clock() {
+    let sequence = Arc::new(AtomicU32::new(0));
+    let threads: Vec<_> = (0..16)
+        .map(|_| {
+            let sequence = Arc::clone(&sequence);
+            std::thread::spawn(move || {
+                (0..1000)
+                    .map(|_| fixture_suffix(u64::MAX, u32::MAX, &sequence).unwrap())
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let names: Vec<_> = threads
+        .into_iter()
+        .flat_map(|t| t.join().unwrap())
+        .collect();
+    assert_eq!(names.len(), 16_000);
+    assert_eq!(names.iter().collect::<HashSet<_>>().len(), names.len());
+    for suffix in names {
+        assert!(format!("teslamate_mcp_test_{suffix}").len() <= 63);
+        for probe in ["dml", "schema", "database", "owner"] {
+            assert!(format!("teslamate_mcp_ro_{suffix}_{probe}").len() <= 63);
+        }
+    }
+    assert!(fixture_suffix(0, 0, &AtomicU32::new(u32::MAX)).is_none());
 }
 
 impl Fixture {
@@ -148,6 +198,7 @@ impl Fixture {
         admin_url: String,
         database: String,
         role: String,
+        owned: Arc<Mutex<FixtureOwned>>,
     ) -> Self {
         let admin_options = admin_options
             .clone()
@@ -199,6 +250,7 @@ impl Fixture {
             runtime_url,
             role,
             database,
+            owned,
         }
     }
 }
@@ -218,7 +270,9 @@ fn restricted_url(admin_url: &str, role: &str, database: &str) -> String {
         .split('/')
         .next()
         .unwrap();
-    format!("postgres://{role}:{TEST_PASSWORD}@{authority}/{database}?options[search_path]={SCHEMA}&sslmode=disable")
+    format!(
+        "postgres://{role}:{TEST_PASSWORD}@{authority}/{database}?options[search_path]={SCHEMA}&sslmode=disable"
+    )
 }
 
 fn registry(url: &str) -> ToolRegistry {
@@ -273,7 +327,9 @@ where
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let suffix = format!("{now}_{}", std::process::id());
+    let now = u64::try_from(now).expect("fixture clock exceeds naming bound");
+    let suffix = fixture_suffix(now, std::process::id(), &FIXTURE_SEQUENCE)
+        .expect("fixture sequence exhausted");
     let database = format!("teslamate_mcp_test_{suffix}");
     let role = format!("teslamate_mcp_ro_{suffix}");
     let task_admin = admin.clone();
@@ -281,6 +337,8 @@ where
     let task_url = admin_url.clone();
     let task_database = database.clone();
     let task_role = role.clone();
+    let owned = Arc::new(Mutex::new(FixtureOwned::default()));
+    let task_owned = Arc::clone(&owned);
     let done = tokio::spawn(async move {
         sqlx::query(&format!(
             "CREATE ROLE {task_role} LOGIN PASSWORD '{TEST_SCRAM_VERIFIER}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT"
@@ -288,33 +346,40 @@ where
         .execute(&task_admin)
         .await
         .unwrap();
+        task_owned.lock().unwrap().role = true;
         sqlx::query(&format!("CREATE DATABASE {task_database}"))
             .execute(&task_admin)
             .await
             .unwrap();
-        let fixture = Fixture::setup(task_options, task_url, task_database, task_role).await;
+        task_owned.lock().unwrap().database = true;
+        let fixture =
+            Fixture::setup(task_options, task_url, task_database, task_role, task_owned).await;
         test(fixture).await;
     });
 
     let test_result = done.await;
+    // Only resources whose CREATE succeeded in this fixture may be removed.
+    // In particular, never sweep roles using SQL LIKE (underscores are wildcards).
+    let (own_database, own_role, probes) = {
+        let ownership = owned.lock().unwrap();
+        (ownership.database, ownership.role, ownership.probes.clone())
+    };
     let cleanup_result = async {
-        sqlx::query(&format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)"))
-            .execute(&admin)
-            .await?;
-        let extra_roles = sqlx::query_as::<_, (String,)>(
-            "SELECT rolname FROM pg_roles WHERE rolname LIKE $1 ORDER BY rolname",
-        )
-        .bind(format!("{role}_%"))
-        .fetch_all(&admin)
-        .await?;
-        for (extra_role,) in extra_roles {
-            sqlx::query(&format!("DROP ROLE IF EXISTS {extra_role}"))
+        if own_database {
+            sqlx::query(&format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)"))
                 .execute(&admin)
                 .await?;
         }
-        sqlx::query(&format!("DROP ROLE IF EXISTS {role}"))
-            .execute(&admin)
-            .await?;
+        for probe in probes {
+            sqlx::query(&format!("DROP ROLE IF EXISTS {probe}"))
+                .execute(&admin)
+                .await?;
+        }
+        if own_role {
+            sqlx::query(&format!("DROP ROLE IF EXISTS {role}"))
+                .execute(&admin)
+                .await?;
+        }
         Ok::<(), sqlx::Error>(())
     }
     .await;
@@ -834,6 +899,7 @@ async fn drain_accepts_exact_freshness_limit_and_breaks_ties_by_id() {
 }
 
 async fn create_probe_role(fixture: &Fixture, suffix: &str) -> String {
+    assert!(matches!(suffix, "dml" | "schema" | "database" | "owner"));
     let role = format!("{}_{}", fixture.role, suffix);
     sqlx::query(&format!(
         "CREATE ROLE {role} LOGIN PASSWORD '{TEST_SCRAM_VERIFIER}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT"
@@ -841,6 +907,7 @@ async fn create_probe_role(fixture: &Fixture, suffix: &str) -> String {
     .execute(&fixture.admin)
     .await
     .unwrap();
+    fixture.owned.lock().unwrap().probes.push(role.clone());
     sqlx::raw_sql(&format!(
         "GRANT CONNECT ON DATABASE {} TO {role};
          GRANT USAGE ON SCHEMA {SCHEMA} TO {role};

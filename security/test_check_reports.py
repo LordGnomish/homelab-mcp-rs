@@ -243,9 +243,21 @@ class Reports(unittest.TestCase):
             for key, value, reason in [
                 ("pluginid","synthetic-secret-evidence","ALERT_IDENTITY"),
                 ("count","2","INSTANCE_COUNT"),
-                ("instances",[{"method":"GET","uri":"http://synthetic-secret-evidence.invalid"}],"INSTANCE_SCOPE")]:
+                ("instances",[{"method":"GET","uri":"http://synthetic-secret-evidence.invalid"}],"INSTANCE_URI_OTHER_METHOD_GET")]:
                 data = deepcopy(base)
                 data["site"][0]["alerts"][0][key] = value
+                check(data, summary, headers, reason)
+            for instance, reason in [
+                (None, "INSTANCE_TYPE"),
+                ({}, "INSTANCE_URI_MISSING"),
+                ({"uri": 1, "method":"GET"}, "INSTANCE_URI_TYPE"),
+                ({"uri":"http://127.0.0.1:8766/", "method":"GET"}, "INSTANCE_URI_ROOT_METHOD_GET"),
+                ({"uri":"http://127.0.0.1:8766/healthz", "method":"HEAD"}, "INSTANCE_URI_HEALTHZ_METHOD_HEAD"),
+                ({"uri":"http://127.0.0.1:8766/healthz"}, "INSTANCE_URI_HEALTHZ_METHOD_MISSING"),
+                ({"uri":"http://127.0.0.1:8766/healthz", "method":None}, "INSTANCE_URI_HEALTHZ_METHOD_TYPE"),
+                ({"uri":"http://127.0.0.1:8766/healthz", "method":"synthetic-secret-evidence"}, "INSTANCE_URI_HEALTHZ_METHOD_OTHER")]:
+                data = deepcopy(base)
+                data["site"][0]["alerts"][0]["instances"] = [instance]
                 check(data, summary, headers, reason)
             check(base,"synthetic-secret-evidence",headers,"SUMMARY_MISSING_OR_AMBIGUOUS")
             check(base,summary+summary,headers,"SUMMARY_MISSING_OR_AMBIGUOUS")
