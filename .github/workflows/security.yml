@@ -107,7 +107,10 @@ jobs:
             sleep 0.5
           done
           curl -fsS -D "$zap_dir/health-headers.txt" -o /dev/null http://127.0.0.1:8766/healthz
-          # ZAP includes the origin root when spidering the health endpoint.\n          # Read its actual 404 and no-store header without following redirects.\n          curl --noproxy "*" --max-time 10 -sS -D "$zap_dir/root-headers.txt" -o /dev/null http://127.0.0.1:8766/\n          echo "Loopback health check passed"
+          # ZAP includes the origin root when spidering the health endpoint.
+          # Read its actual 404 and no-store header without following redirects.
+          curl --noproxy "*" --max-time 10 -sS -D "$zap_dir/root-headers.txt" -o /dev/null http://127.0.0.1:8766/
+          echo "Loopback health check passed"
 
           # Scanner output is private to the disposable runner; publish aggregate evidence only.
           chmod 777 "$zap_dir"
