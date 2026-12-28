@@ -94,11 +94,12 @@ jobs:
           echo "Image user: ${IMG_USER}"
           test "${IMG_USER}" = "65532:65532"
           docker images ${{ matrix.bin }}:ci --format "table {{.Repository}}:{{.Tag}}\t{{.Size}}"
+      # For a newer version change the version and the digest (linux/amd64) together.
       - name: Generate CycloneDX SBOM with Syft
         run: |
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
-            anchore/syft:latest \
+            anchore/syft:v1.58.0@sha256:e96d72ce7bc45d33395174ad37c1569433ec07e8aa162c2f36f94f51a8b2f42f \
             "docker:${{ matrix.bin }}:ci" -o cyclonedx-json > "${{ matrix.bin }}-sbom.cdx.json"
           ls -lh "${{ matrix.bin }}-sbom.cdx.json"
       - name: Upload CycloneDX SBOM artifact
@@ -110,7 +111,7 @@ jobs:
         run: |
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
-            aquasec/trivy:latest image \
+            aquasec/trivy:0.77.0@sha256:2549d88efbca87517ad102cbd43e741624b5ecd04cb86fa17798774f5a80844c image \
             --exit-code 1 \
             --ignore-unfixed \
             --vuln-type os,library \
