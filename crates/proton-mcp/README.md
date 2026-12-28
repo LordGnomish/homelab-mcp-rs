@@ -62,7 +62,7 @@ The page is only as safe as the login in front of it. An AI client that is signe
    - Every login in person: turn on independent MFA in the Access settings. Then add your own security key or the fingerprint of your phone at once, in the App Launcher under Account, MFA devices. As long as you have none there, somebody who can read a code in your mail could add their own.
    - In this application choose Authentication, MFA, Custom MFA settings, allow only security key and biometrics, and set the authentication duration to "Require every login". Without this step a login to any other application of your team opens the page without a question. A code by mail is not enough, because the assistant can read your mail.
 3. In Bridge, the connection mode of SMTP has to be STARTTLS, also if IMAP uses SSL.
-4. Set all five settings, and `MCP_READ_ONLY` to `false`. With only some of the five the server does not start. With the compose example write `MCP_READ_ONLY: "false"` into the block of proton-mcp, because in `.env` it lets all twelve servers change things.
+4. Set all five settings, and `MCP_READ_ONLY` to `false`. With only some of the five the server does not start. With the compose example write `MCP_READ_ONLY: "false"` into the block of proton-mcp, because in `.env` it lets all servers change things.
 
 | Setting | Value |
 | --- | --- |

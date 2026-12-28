@@ -11,7 +11,6 @@ description = "R3 and R4 table tests: one write switch and one audit rule for ev
 mcp-core = { version = "0.1.0", path = "../mcp-core" }
 
 [dev-dependencies]
-adguard-mcp = { path = "../adguard-mcp" }
 async-trait.workspace = true
 axum.workspace = true
 evcc-mcp = { path = "../evcc-mcp" }

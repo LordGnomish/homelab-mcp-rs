@@ -27,18 +27,6 @@ const HIDDEN: &str = "example-hidden";
 /// Server, tool, arguments, the value from before, and what the log has to say about the new one.
 /// "args" means the arguments themselves.
 const TABLE: &str = r#"[
-["adguard-mcp", "add_rewrite", {"domain": "NAS.example.com", "answer": "192.0.2.7"},
-    [{"domain": "nas.example.com", "answer": "192.0.2.6", "enabled": true},
-     {"domain": "nas.example.com", "answer": "192.0.2.5", "enabled": true}], "args"],
-["adguard-mcp", "add_rewrite", {"domain": "new.example.com", "answer": "192.0.2.7"}, null, "args"],
-["adguard-mcp", "delete_rewrite", {"domain": "nas.example.com", "answer": "192.0.2.5"},
-    {"domain": "nas.example.com", "answer": "192.0.2.5", "enabled": true}, null],
-["adguard-mcp", "toggle_protection", {"enabled": false}, {"enabled": true, "duration": 0}, "args"],
-["adguard-mcp", "toggle_filtering", {"enabled": false, "interval_hours": 24},
-    {"enabled": true, "interval": 72}, {"enabled": false, "interval": 24}],
-["adguard-mcp", "add_custom_rule", {"rule": "||ads.example.com^"},
-    {"already_present": false, "total_rules": 2}, {"rule": "||ads.example.com^", "total_rules": 3}],
-
 ["evcc-mcp", "set_loadpoint_mode", {"loadpoint_id": 2, "mode": "pv"}, "now", "args"],
 ["evcc-mcp", "set_loadpoint_limit_soc", {"loadpoint_id": 2, "soc": 80}, 100, "args"],
 ["evcc-mcp", "set_loadpoint_limit_energy", {"loadpoint_id": 2, "energy_kwh": 10.5}, 7, "args"],
@@ -220,11 +208,6 @@ const MORE: &str = r##"{
 
 /// What the upstreams have stored, by path.
 const STORED: &str = r#"{
-"/control/status": {"protection_enabled": true, "protection_disabled_duration": 0},
-"/control/filtering/status": {"enabled": true, "interval": 72, "user_rules": ["||a.example.com^", "||example-hidden^"]},
-"/control/rewrite/list": [
-    {"domain": "nas.example.com", "answer": "192.0.2.6", "enabled": true},
-    {"domain": "nas.example.com", "answer": "192.0.2.5", "enabled": true}],
 "/api/state": {
     "prioritySoc": 20, "bufferSoc": 30, "batteryDischargeControl": false,
     "loadpoints": [{"mode": "off"}, {"mode": "now", "limitSoc": 100, "limitEnergy": 7, "minCurrent": 6,
@@ -304,7 +287,7 @@ fn table() -> Vec<Row> {
 impl Row {
     /// These tools need an answer before they know what to write. Without one they send nothing.
     fn reads_first(&self) -> bool {
-        let tools = "disable_server_protection change_server_type delete_server add_custom_rule";
+        let tools = "disable_server_protection change_server_type delete_server";
         let adds_tags = self.tool == "assign_document_tags" && self.args.get("mode").is_none();
         self.server == "unifi-mcp" || adds_tags || tools.split(' ').any(|tool| tool == self.tool)
     }
@@ -317,8 +300,7 @@ impl Row {
     /// What the server takes as a good answer to a write, next to data: no body, or a plain text.
     fn accepts(&self) -> (bool, bool) {
         let webdav = ["create_folder", "move_path"].contains(&self.tool.as_str());
-        let text =
-            ["adguard-mcp", "evcc-mcp", "home-assistant-mcp"].contains(&self.server.as_str());
+        let text = ["evcc-mcp", "home-assistant-mcp"].contains(&self.server.as_str());
         let data = ["nextcloud-mcp", "proxmox-mcp"].contains(&self.server.as_str());
         // Only the entries of this one say what was added.
         let entries = self.tool == "add_assets_to_album";
@@ -526,9 +508,6 @@ fn registry(server: &str, base: &str, audit_file: &Path) -> ToolRegistry {
     let _turn = ENV.lock().unwrap_or_else(|e| e.into_inner());
     for (name, value) in [
         ("MCP_READ_ONLY", "false"),
-        ("ADGUARD_BASE_URL", base),
-        ("ADGUARD_USERNAME", "example-user"),
-        ("ADGUARD_PASSWORD", "example-password"),
         ("EVCC_BASE_URL", base),
         ("HETZNER_API_BASE", base),
         ("HETZNER_API_TOKEN", "example-token"),
@@ -561,10 +540,6 @@ fn registry(server: &str, base: &str, audit_file: &Path) -> ToolRegistry {
 
     let mut reg = ToolRegistry::new();
     match server {
-        "adguard-mcp" => {
-            let client = adguard_mcp::client::AdGuardClient::from_env().unwrap();
-            adguard_mcp::tools::register_all(&mut reg, Arc::new(client));
-        }
         "evcc-mcp" => {
             let config = evcc_mcp::config::EvccConfig::from_env().unwrap();
             let client = evcc_mcp::client::EvccClient::new(config).unwrap();
@@ -792,7 +767,6 @@ async fn the_result_line_has_what_the_answer_says() {
         { "entity_id": "number.code", "state": "[REDACTED]", "attributes": {} },
         { "entity_id": "sensor.shows_the_code", "state": "[REDACTED]", "attributes": {} }
     ]);
-    let rewrite = json!({ "domain": "nas.example.com", "answer": "192.0.2.5" });
     let link = json!({ "share_id": "8", "permissions": 17, "expiration": "2030-01-01 23:59:59", "protected": true });
     for (tool, field, said) in [
         ("add_assets_to_album", "already_there", json!(["example"])),
@@ -805,7 +779,6 @@ async fn the_result_line_has_what_the_answer_says() {
         ("create_folder", "status", json!(200)),
         ("create_share", "made", link),
         ("move_path", "status", json!(200)),
-        ("delete_rewrite", "args", rewrite),
         ("update_firewall_policy", "policy_name", json!("Printer")),
     ] {
         let row = table().into_iter().find(|row| row.tool == tool).unwrap();
@@ -865,7 +838,7 @@ async fn an_old_value_that_cannot_be_read_is_unknown() {
 /// replaces a whole list waits, and then the second call reads what the first one has written.
 #[tokio::test]
 async fn only_a_write_that_replaces_a_list_waits_for_the_one_before() {
-    let lists = ["add_custom_rule", "assign_document_tags"];
+    let lists = ["assign_document_tags"];
     for row in table().iter().filter(|row| !row.runs_to_the_end()) {
         let (tool, file) = (&row.tool, new_audit_file());
         let waits = lists.contains(&tool.as_str());

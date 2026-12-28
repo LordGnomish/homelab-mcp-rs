@@ -110,14 +110,6 @@ fn build_nextcloud() -> Result<ToolRegistry, String> {
     apply_core_switch("nextcloud-mcp", registry)
 }
 
-fn build_adguard() -> Result<ToolRegistry, String> {
-    let client =
-        Arc::new(adguard_mcp::client::AdGuardClient::from_env().map_err(|e| e.to_string())?);
-    let mut registry = ToolRegistry::new();
-    adguard_mcp::tools::register_all(&mut registry, client);
-    apply_core_switch("adguard-mcp", registry)
-}
-
 fn build_paperless() -> Result<ToolRegistry, String> {
     let client =
         Arc::new(paperless_mcp::client::PaperlessClient::from_env().map_err(|e| e.to_string())?);
@@ -209,16 +201,6 @@ const SERVERS: &[ServerCase] = &[
             ("NEXTCLOUD_APP_PASSWORD", "example-app-password"),
         ],
         build: build_nextcloud,
-    },
-    ServerCase {
-        name: "adguard-mcp",
-        write_tool: Some("add_rewrite"),
-        extra_env: &[
-            ("ADGUARD_BASE_URL", "http://192.0.2.53:3000"),
-            ("ADGUARD_USERNAME", "example-user"),
-            ("ADGUARD_PASSWORD", "example-password"),
-        ],
-        build: build_adguard,
     },
     ServerCase {
         name: "paperless-mcp",
