@@ -279,7 +279,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             Box::pin(async move {
                 if c.has_cloud() {
                     let payload = c.cloud_get("/hosts", None).await?;
-                    return Ok(project_page(payload, HOST_FIELDS));
+                    return project_page(payload, HOST_FIELDS);
                 }
                 let info = c.integration_get("/info", None).await?;
                 Ok(json!({ "mode": "local", "info": known(project(info, INFO_FIELDS))? }))
@@ -326,7 +326,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let raw = c
                     .integration_get(&format!("/sites/{}/devices", encode(&sid)), Some(&params))
                     .await?;
-                Ok(project_page(raw, DEVICE_FIELDS))
+                project_page(raw, DEVICE_FIELDS)
             })
         },
     );
@@ -341,7 +341,6 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             "type": "object",
             "properties": {
                 "device_id": { "type": "string" },
-                "console_id": { "type": "string" },
                 "site_id": { "type": "string" }
             },
             "required": ["device_id"]
@@ -357,7 +356,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         None,
                     )
                     .await?;
-                Ok(project_page(raw, DEVICE_FIELDS))
+                project_page(raw, DEVICE_FIELDS)
             })
         },
     );
@@ -372,7 +371,6 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             "type": "object",
             "properties": {
                 "device_id": { "type": "string" },
-                "console_id": { "type": "string" },
                 "site_id": { "type": "string" }
             },
             "required": ["device_id"]
@@ -392,7 +390,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         None,
                     )
                     .await?;
-                Ok(project_page(raw, DEVICE_STATS_FIELDS))
+                project_page(raw, DEVICE_STATS_FIELDS)
             })
         },
     );
@@ -412,7 +410,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let raw = c
                     .integration_get(&format!("/sites/{}/clients", encode(&sid)), Some(&params))
                     .await?;
-                Ok(project_page(raw, CLIENT_FIELDS))
+                project_page(raw, CLIENT_FIELDS)
             })
         },
     );
@@ -427,7 +425,6 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             "type": "object",
             "properties": {
                 "client_id": { "type": "string" },
-                "console_id": { "type": "string" },
                 "site_id": { "type": "string" }
             },
             "required": ["client_id"]
@@ -443,7 +440,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         None,
                     )
                     .await?;
-                Ok(project_page(raw, CLIENT_FIELDS))
+                project_page(raw, CLIENT_FIELDS)
             })
         },
     );
@@ -463,7 +460,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let raw = c
                     .integration_get(&format!("/sites/{}/networks", encode(&sid)), Some(&params))
                     .await?;
-                Ok(project_page(raw, NETWORK_FIELDS))
+                project_page(raw, NETWORK_FIELDS)
             })
         },
     );
@@ -486,7 +483,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         Some(&params),
                     )
                     .await?;
-                Ok(project_page(raw, WIFI_FIELDS))
+                project_page(raw, WIFI_FIELDS)
             })
         },
     );
@@ -509,7 +506,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         Some(&params),
                     )
                     .await?;
-                Ok(project_page(raw, ZONE_FIELDS))
+                project_page(raw, ZONE_FIELDS)
             })
         },
     );
@@ -523,7 +520,6 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
         json!({
             "type": "object",
             "properties": {
-                "console_id": { "type": "string" },
                 "site_id": { "type": "string" },
                 "limit": { "type": "integer", "default": 100, "minimum": 1, "maximum": 200 },
                 "offset": { "type": "integer", "default": 0, "minimum": 0 },
@@ -542,7 +538,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                             Some(&params),
                         )
                         .await?;
-                    return Ok(project_page(raw, POLICY_FIELDS));
+                    return project_page(raw, POLICY_FIELDS);
                 }
                 // Filter first, then cut the page. Otherwise a policy on a later page looks missing.
                 let own = |p: &Value| p["metadata"]["origin"] == "USER_DEFINED";
@@ -578,7 +574,6 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
             "type": "object",
             "properties": {
                 "policy_id": { "type": "string" },
-                "console_id": { "type": "string" },
                 "site_id": { "type": "string" }
             },
             "required": ["policy_id"]
@@ -594,7 +589,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         None,
                     )
                     .await?;
-                Ok(project_page(raw, POLICY_FIELDS))
+                project_page(raw, POLICY_FIELDS)
             })
         },
     );
@@ -614,7 +609,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 let raw = c
                     .integration_get(&format!("/sites/{}/acl-rules", encode(&sid)), Some(&params))
                     .await?;
-                Ok(project_page(raw, ACL_FIELDS))
+                project_page(raw, ACL_FIELDS)
             })
         },
     );
@@ -637,7 +632,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         Some(&params),
                     )
                     .await?;
-                Ok(project_page(raw, DNS_FIELDS))
+                project_page(raw, DNS_FIELDS)
             })
         },
     );
@@ -660,7 +655,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                         Some(&params),
                     )
                     .await?;
-                Ok(project_page(raw, TRAFFIC_LIST_FIELDS))
+                project_page(raw, TRAFFIC_LIST_FIELDS)
             })
         },
     );
@@ -674,7 +669,6 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
         json!({
             "type": "object",
             "properties": {
-                "console_id": { "type": "string" },
                 "site_id": { "type": "string" }
             }
         }),
@@ -691,7 +685,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     c.integration_get(&p_srv, None),
                     c.integration_get(&p_tun, None)
                 )?;
-                let part = |answer| known(project_page(answer, WAN_AND_VPN_FIELDS));
+                let part = |answer| known(project_page(answer, WAN_AND_VPN_FIELDS)?);
                 Ok(Value::from_iter([
                     ("wans", part(wans)?),
                     ("vpnServers", part(servers)?),
@@ -750,7 +744,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                     Some(params.as_slice())
                 };
                 let raw = c.cloud_get(&format!("/isp-metrics/{mt}"), q).await?;
-                Ok(project_page(raw, ISP_FIELDS))
+                project_page(raw, ISP_FIELDS)
             })
         },
     );

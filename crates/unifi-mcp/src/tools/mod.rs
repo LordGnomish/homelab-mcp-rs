@@ -120,7 +120,6 @@ pub(super) fn paged_site_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "console_id": { "type": "string" },
             "site_id": { "type": "string" },
             "limit": { "type": "integer", "default": 100, "minimum": 1, "maximum": 200 },
             "offset": { "type": "integer", "default": 0, "minimum": 0 }

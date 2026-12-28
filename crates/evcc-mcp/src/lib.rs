@@ -40,7 +40,6 @@ mod tests {
         calls: Arc<Mutex<Vec<String>>>,
         repeating_plans_bodies: Arc<Mutex<Vec<(String, Value)>>>,
         expected_bearer: Option<String>,
-        evcc_state: Value,
     }
 
     fn sample_evcc_state() -> Value {
@@ -52,8 +51,8 @@ mod tests {
             "pvPower": 4200,
             "gridPower": -1500,
             "homePower": 800,
-            "greenShareHome": 100.0,
-            "greenShareLoadpoints": 85.0,
+            "greenShareHome": 1,
+            "greenShareLoadpoints": 0.85,
             "battery": {
                 "soc": 78,
                 "power": -1900,
@@ -91,6 +90,7 @@ mod tests {
                     "vehicleRange": 250,
                     "limitSoc": 80,
                     "effectiveLimitSoc": 80,
+                    "effectivePlanSoc": 90,
                     "limitEnergy": 0,
                     "chargedEnergy": 12400,
                     "minCurrent": 6,
@@ -120,18 +120,10 @@ mod tests {
     }
 
     async fn spawn_mock_evcc(expected_bearer: Option<String>) -> (String, MockState) {
-        spawn_mock_evcc_with_state(expected_bearer, sample_evcc_state()).await
-    }
-
-    async fn spawn_mock_evcc_with_state(
-        expected_bearer: Option<String>,
-        evcc_state: Value,
-    ) -> (String, MockState) {
         let state = MockState {
             calls: Arc::new(Mutex::new(Vec::new())),
             repeating_plans_bodies: Arc::new(Mutex::new(Vec::new())),
             expected_bearer,
-            evcc_state,
         };
 
         let app = Router::new()
@@ -151,7 +143,7 @@ mod tests {
                         return (code, Json(json!({ "error": "unauthorized" })));
                     }
                     st.calls.lock().unwrap().push("GET /api/state".to_string());
-                    (StatusCode::OK, Json(st.evcc_state.clone()))
+                    (StatusCode::OK, Json(sample_evcc_state()))
                 }),
             )
             .route(
@@ -615,6 +607,9 @@ mod tests {
         assert_eq!(summary["grid_power_w"], -1500.0);
         assert_eq!(summary["battery"]["soc_pct"], 78);
         assert_eq!(summary["loadpoints"][0]["id"], 1);
+        assert_eq!(summary["loadpoints"][0]["effective_plan_soc_pct"], 90);
+        assert_eq!(summary["green_share_home_pct"], 100.0);
+        assert_eq!(summary["green_share_loadpoints_pct"], 85.0);
 
         let lps = reg
             .get("list_loadpoints")
@@ -666,195 +661,6 @@ mod tests {
             .unwrap();
         assert_eq!(bat["configured"], true);
         assert_eq!(bat["residual_power_w"], 100);
-    }
-
-    async fn read_only_summary(state: Value) -> Value {
-        let (base_url, mock) = spawn_mock_evcc_with_state(None, state).await;
-        let (reg, _) = build_test_registry_with_read_only(
-            base_url,
-            None,
-            AuditLogger::new(SERVICE_NAME),
-            true,
-        );
-        let summary = reg
-            .get("get_energy_summary")
-            .unwrap()
-            .call(json!({}))
-            .await
-            .unwrap();
-        assert_eq!(mock.calls.lock().unwrap().as_slice(), ["GET /api/state"]);
-        summary
-    }
-
-    #[tokio::test]
-    async fn energy_summary_projects_autarky_ratios_and_effective_plan_soc() {
-        let mut state = sample_evcc_state();
-        state["version"] = json!("0.321.1");
-        state.as_object_mut().unwrap().remove("greenShareHome");
-        state
-            .as_object_mut()
-            .unwrap()
-            .remove("greenShareLoadpoints");
-        state["autarkyHome"] = json!(0.75);
-        state["autarkyLoadpoints"] = json!(0.25);
-        state["loadpoints"][0]["effectiveLimitSoc"] = json!(80);
-        state["loadpoints"][0]["effectivePlanSoc"] = json!(90);
-        state["loadpoints"][0]["planSoc"] = json!(70);
-
-        let summary = read_only_summary(state).await;
-
-        assert_eq!(summary["autarky_home_ratio"], 0.75);
-        assert_eq!(summary["autarky_loadpoints_ratio"], 0.25);
-        assert_eq!(summary["loadpoints"][0]["effective_plan_soc_pct"], 90);
-        assert_eq!(summary["loadpoints"][0]["effective_limit_soc_pct"], 80);
-        assert_eq!(summary["loadpoints"][0]["plan_soc_pct"], 70);
-        assert_eq!(summary["green_share_home_pct"], Value::Null);
-        assert_eq!(summary["green_share_loadpoints_pct"], Value::Null);
-    }
-
-    #[tokio::test]
-    async fn energy_summary_does_not_substitute_legacy_green_share_for_autarky() {
-        let mut state = sample_evcc_state();
-        state["version"] = json!("0.320.0");
-        state["greenShareHome"] = json!(0.4);
-        state["greenShareLoadpoints"] = json!(0.3);
-        state["loadpoints"][0]["effectiveLimitSoc"] = json!(80);
-        state["loadpoints"][0]["effectivePlanSoc"] = json!(85);
-        state["loadpoints"][0]["planSoc"] = json!(70);
-
-        let summary = read_only_summary(state).await;
-
-        assert_eq!(summary["autarky_home_ratio"], Value::Null);
-        assert_eq!(summary["autarky_loadpoints_ratio"], Value::Null);
-        assert_eq!(summary["green_share_home_pct"], 0.4);
-        assert_eq!(summary["green_share_loadpoints_pct"], 0.3);
-        assert_eq!(summary["loadpoints"][0]["effective_plan_soc_pct"], 85);
-        assert_eq!(summary["loadpoints"][0]["effective_limit_soc_pct"], 80);
-        assert_eq!(summary["loadpoints"][0]["plan_soc_pct"], 70);
-    }
-
-    async fn assert_new_summary_metrics(
-        home: Option<Value>,
-        loadpoints: Option<Value>,
-        plan_soc: Option<Value>,
-        expected: [Value; 3],
-    ) {
-        let mut state = sample_evcc_state();
-        state["version"] = json!("0.321.1");
-        state["loadpoints"][0]["planSoc"] = json!(70);
-        if let Some(value) = home {
-            state["autarkyHome"] = value;
-        }
-        if let Some(value) = loadpoints {
-            state["autarkyLoadpoints"] = value;
-        }
-        if let Some(value) = plan_soc {
-            state["loadpoints"][0]["effectivePlanSoc"] = value;
-        }
-
-        let summary = read_only_summary(state).await;
-        let [expected_home, expected_loadpoints, expected_plan_soc] = expected;
-
-        assert_eq!(summary["autarky_home_ratio"], expected_home);
-        assert_eq!(summary["autarky_loadpoints_ratio"], expected_loadpoints);
-        assert_eq!(
-            summary["loadpoints"][0]["effective_plan_soc_pct"],
-            expected_plan_soc
-        );
-        assert_eq!(summary["green_share_home_pct"], 100.0);
-        assert_eq!(summary["green_share_loadpoints_pct"], 85.0);
-        assert_eq!(summary["loadpoints"][0]["effective_limit_soc_pct"], 80);
-        assert_eq!(summary["loadpoints"][0]["plan_soc_pct"], 70);
-    }
-
-    #[tokio::test]
-    async fn energy_summary_rejects_invalid_new_metric_types() {
-        let cases = [
-            (
-                Some(json!("0.5")),
-                Some(json!(true)),
-                Some(json!("90")),
-                [Value::Null, Value::Null, Value::Null],
-            ),
-            (
-                Some(json!([0.5])),
-                Some(json!({ "value": 0.5 })),
-                Some(json!([90])),
-                [Value::Null, Value::Null, Value::Null],
-            ),
-        ];
-
-        for (home, loadpoints, plan_soc, expected) in cases {
-            assert_new_summary_metrics(home, loadpoints, plan_soc, expected).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn energy_summary_validates_new_metric_boundaries_and_unavailable() {
-        let cases = [
-            (None, None, None, [Value::Null, Value::Null, Value::Null]),
-            (
-                Some(Value::Null),
-                Some(Value::Null),
-                Some(Value::Null),
-                [Value::Null, Value::Null, Value::Null],
-            ),
-            (
-                Some(json!(0)),
-                Some(json!(0)),
-                Some(json!(0)),
-                [json!(0), json!(0), json!(0)],
-            ),
-            (
-                Some(json!(1.0)),
-                Some(json!(1)),
-                Some(json!(100)),
-                [json!(1.0), json!(1), json!(100)],
-            ),
-            (
-                Some(Value::Null),
-                Some(json!(0.5)),
-                Some(json!(90.5)),
-                [Value::Null, json!(0.5), json!(90.5)],
-            ),
-            (
-                Some(json!(-0.01)),
-                Some(json!(-0.01)),
-                Some(json!(-0.01)),
-                [Value::Null, Value::Null, Value::Null],
-            ),
-            (
-                Some(json!(1.01)),
-                Some(json!(1.5)),
-                Some(json!(100.01)),
-                [Value::Null, Value::Null, Value::Null],
-            ),
-        ];
-
-        for (home, loadpoints, plan_soc, expected) in cases {
-            assert_new_summary_metrics(home, loadpoints, plan_soc, expected).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn energy_summary_zero_goal_with_no_active_plan_is_not_readiness() {
-        let mut state = sample_evcc_state();
-        state["version"] = json!("0.321.1");
-        state["loadpoints"][0]["effectivePlanId"] = json!(0);
-        state["loadpoints"][0]["effectivePlanSoc"] = json!(0);
-        state["loadpoints"][0]["vehicleSoc"] = json!(64);
-        state["loadpoints"][0]["planActive"] = json!(false);
-        state["loadpoints"][0]["effectiveLimitSoc"] = json!(80);
-        state["loadpoints"][0]["planSoc"] = json!(70);
-
-        let summary = read_only_summary(state).await;
-        let loadpoint = &summary["loadpoints"][0];
-
-        assert_eq!(loadpoint["effective_plan_soc_pct"], 0);
-        assert_eq!(loadpoint["vehicle_soc_pct"], 64);
-        assert_eq!(loadpoint["effective_limit_soc_pct"], 80);
-        assert_eq!(loadpoint["plan_soc_pct"], 70);
-        assert_eq!(loadpoint["plan_active"], false);
     }
 
     #[tokio::test]

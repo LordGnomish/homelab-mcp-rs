@@ -1256,7 +1256,7 @@ mod tests {
             ("11.1.65", |path| marked_answer("11.1.65", path)),
         ] {
             let more = json!({
-                "console_id": "c", "site_id": "s", "site_ref": "default", "duration": "24h",
+                "site_id": "s", "site_ref": "default", "duration": "24h",
                 "begin_timestamp": "2026-12-23T00:00:00Z", "end_timestamp": "2026-12-24T00:00:00Z"
             });
             let extract = published(version);

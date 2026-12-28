@@ -246,15 +246,24 @@ pub fn project(value: Value, fields: &[&str]) -> Value {
 }
 
 /// Shows `{ "<list>": [...] }`: `items` of each entry, and `extra` next to the list. A bare list
-/// is shown as it is.
-pub fn project_named_list(value: Value, list: &str, items: &[&str], extra: &[&str]) -> Value {
+/// is shown as it is. Without the list the upstream sent something else, whatever stands next to it.
+pub fn project_named_list(
+    value: Value,
+    list: &str,
+    items: &[&str],
+    extra: &[&str],
+) -> Result<Value, McpError> {
     if value.is_array() {
-        return project(value, items);
+        return Ok(project(value, items));
+    }
+    let place = format!("/{}", list.replace('.', "/"));
+    if value.pointer(&place).is_none_or(Value::is_null) {
+        return Err(not_there(&format!("'{list}'")));
     }
     let items = items.iter().map(|field| format!("{list}.{field}"));
     let fields: Vec<String> = items.chain(extra.iter().map(|f| f.to_string())).collect();
     let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
-    project(value, &fields)
+    Ok(project(value, &fields))
 }
 
 const PAGE_FIELDS: &[&str] = &[
@@ -271,27 +280,16 @@ const PAGE_FIELDS: &[&str] = &[
 ];
 
 /// Shows a `{ "data": [...] }` page, a bare list, or a single object.
-pub fn project_page(value: Value, items: &[&str]) -> Value {
+pub fn project_page(value: Value, items: &[&str]) -> Result<Value, McpError> {
     if value.get("data").is_none() {
-        return project(value, items);
+        return Ok(project(value, items));
     }
     project_named_list(value, "data", items, PAGE_FIELDS)
 }
 
 /// Shows the `{ count, next, previous, results }` pages of Paperless-ngx, or a bare list.
-/// Missing or differently shaped results, and non-object entries, are errors, not empty pages.
 pub fn project_results_page(value: Value, items: &[&str]) -> Result<Value, McpError> {
-    let entries = match &value {
-        Value::Array(entries) => entries,
-        _ => match value.get("results") {
-            Some(Value::Array(entries)) => entries,
-            _ => return Err(not_there("list of results")),
-        },
-    };
-    if entries.iter().any(|entry| !entry.is_object()) {
-        return Err(not_there("list of result objects"));
-    }
-    Ok(project_named_list(value, "results", items, PAGE_FIELDS))
+    project_named_list(value, "results", items, PAGE_FIELDS)
 }
 
 /// The names of the missing fields, by the place where they are missing.
@@ -627,22 +625,30 @@ mod tests {
     #[test]
     fn pages_keep_their_numbers() {
         let page = json!({ "offset": 0, "totalCount": 9, "traceId": "t", "data": [{ "id": "a", "noise": 1 }] });
-        let (answer, note) = shown(project_page(page, &["id"]));
+        let (answer, note) = shown(project_page(page, &["id"]).unwrap());
         assert_eq!(
             answer,
             json!({ "offset": 0, "totalCount": 9, "data": [{ "id": "a" }] })
         );
         assert_eq!(note, "traceId, data[].noise");
         assert_eq!(
-            project_page(json!([{ "id": "a" }]), &["id"]),
+            project_page(json!([{ "id": "a" }]), &["id"]).unwrap(),
             json!([{ "id": "a" }])
         );
         assert_eq!(
-            project_page(json!({ "id": "a" }), &["id"]),
+            project_page(json!({ "id": "a" }), &["id"]).unwrap(),
             json!({ "id": "a" })
         );
         let page = json!({ "count": 1, "next": null, "results": [{ "id": 4 }] });
         assert_eq!(project_results_page(page.clone(), &["id"]).unwrap(), page);
+        // An empty list is an answer, a missing one is not.
+        let nothing = json!({ "count": 0, "results": [] });
+        assert_eq!(
+            project_results_page(nothing.clone(), &["id"]).unwrap(),
+            nothing
+        );
+        assert!(project_results_page(json!({ "count": 0 }), &["id"]).is_err());
+        assert!(project_results_page(json!({ "results": null }), &["id"]).is_err());
     }
 
     #[test]

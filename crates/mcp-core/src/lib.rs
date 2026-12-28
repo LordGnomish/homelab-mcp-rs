@@ -263,7 +263,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-        // /mcp initialize + tools/list + tools/call succeed with valid Bearer token
+        // /mcp initialize + tools/list + tools/call succeed with valid Bearer token, notifications get 202
         let auth = "Bearer example-secret-token-value-123456";
         for (method, params) in [
             ("initialize", json!({})),
@@ -272,7 +272,18 @@ mod tests {
                 "tools/call",
                 json!({"name": "echo_test", "arguments": {"msg": "hello"}}),
             ),
+            ("notifications/initialized", json!({})),
+            (
+                "notifications/cancelled",
+                json!({"requestId": 1, "reason": "example", "_meta": {"example": 1}}),
+            ),
+            ("notifications/roots/list_changed", json!({})),
         ] {
+            let mut message = json!({"jsonrpc":"2.0","method":method,"params":params});
+            let asks = !method.starts_with("notifications/");
+            if asks {
+                message["id"] = json!(1);
+            }
             let resp = app
                 .clone()
                 .oneshot(
@@ -282,18 +293,19 @@ mod tests {
                         .header(header::HOST, "127.0.0.1:8765")
                         .header(header::AUTHORIZATION, auth)
                         .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(
-                            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
-                                .to_string(),
-                        ))
+                        .body(Body::from(message.to_string()))
                         .unwrap(),
                 )
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), StatusCode::OK);
-            let body: Value =
-                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
-                    .unwrap();
+            let status = resp.status();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            if !asks {
+                assert_eq!((status, &body[..]), (StatusCode::ACCEPTED, &b""[..]));
+                continue;
+            }
+            assert_eq!(status, StatusCode::OK);
+            let body: Value = serde_json::from_slice(&body).unwrap();
             assert!(body.get("error").is_none(), "unexpected error: {body}");
             if method == "tools/call" {
                 assert_eq!(body["result"]["isError"], false);

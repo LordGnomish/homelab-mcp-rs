@@ -188,24 +188,14 @@ impl ToolHandler for GetStateTool {
 
     async fn call(&self, _args: Value) -> Result<Value, McpError> {
         let state = self.client.state().await?;
-        Ok(project_named_list(
-            state,
-            "loadpoints",
-            LOADPOINT_FIELDS,
-            STATE_FIELDS,
-        ))
+        project_named_list(state, "loadpoints", LOADPOINT_FIELDS, STATE_FIELDS)
     }
 }
 
-fn finite_metric_in_range(value: Option<&Value>, minimum: f64, maximum: f64) -> Value {
-    let Some(number) = value.and_then(Value::as_f64) else {
-        return Value::Null;
-    };
-    if number.is_finite() && (minimum..=maximum).contains(&number) {
-        value.cloned().unwrap_or(Value::Null)
-    } else {
-        Value::Null
-    }
+/// A share from 0 to 1 in percent. evcc calls it `greenShare...`, and `autarky...` since 0.321.
+fn share_pct(state: &Value, names: [&str; 2]) -> Value {
+    let share = names.iter().find_map(|name| state[*name].as_f64());
+    share.map_or(Value::Null, |share| json!((share * 1000.0).round() / 10.0))
 }
 
 pub(super) struct GetEnergySummaryTool {
@@ -217,7 +207,7 @@ impl ToolHandler for GetEnergySummaryTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "get_energy_summary".to_string(),
-            description: "Get a compact energy and EV charging overview (PV W, grid W, home W, battery SoC/W, loadpoints, smart cost). Autarky ratios are finite numbers in [0,1], and effective plan SoC is a finite percentage in [0,100]; absent, null, or invalid values are unavailable as null. Effective plan SoC is a goal, not measured SoC or charging readiness. Upstream effectivePlanId zero means no active plan; no active/ready state is inferred."
+            description: "Get a compact energy and EV charging overview (PV W, grid W, home W, battery SoC/W, loadpoints, smart cost). effective_plan_soc_pct is the goal of the plan in use, 0 without one."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -255,7 +245,7 @@ impl ToolHandler for GetEnergySummaryTool {
                             "vehicle_range_km": lp.get("vehicleRange").cloned().unwrap_or(Value::Null),
                             "limit_soc_pct": lp.get("limitSoc").cloned().unwrap_or(Value::Null),
                             "effective_limit_soc_pct": lp.get("effectiveLimitSoc").cloned().unwrap_or(Value::Null),
-                            "effective_plan_soc_pct": finite_metric_in_range(lp.get("effectivePlanSoc"), 0.0, 100.0),
+                            "effective_plan_soc_pct": lp.get("effectivePlanSoc").cloned().unwrap_or(Value::Null),
                             "limit_energy_kwh": lp.get("limitEnergy").cloned().unwrap_or(Value::Null),
                             "charged_energy_wh": lp.get("chargedEnergy").cloned().unwrap_or(Value::Null),
                             "min_current_a": lp.get("minCurrent").cloned().unwrap_or(Value::Null),
@@ -279,10 +269,8 @@ impl ToolHandler for GetEnergySummaryTool {
             "pv_power_w": extract_pv_power(&state),
             "grid_power_w": extract_grid_power(&state),
             "home_power_w": state.get("homePower").cloned().unwrap_or_else(|| json!(0)),
-            "autarky_home_ratio": finite_metric_in_range(state.get("autarkyHome"), 0.0, 1.0),
-            "autarky_loadpoints_ratio": finite_metric_in_range(state.get("autarkyLoadpoints"), 0.0, 1.0),
-            "green_share_home_pct": state.get("greenShareHome").cloned().unwrap_or(Value::Null),
-            "green_share_loadpoints_pct": state.get("greenShareLoadpoints").cloned().unwrap_or(Value::Null),
+            "green_share_home_pct": share_pct(&state, ["greenShareHome", "autarkyHome"]),
+            "green_share_loadpoints_pct": share_pct(&state, ["greenShareLoadpoints", "autarkyLoadpoints"]),
             "battery": Value::Object(extract_battery_overview(&state)),
             "smart_cost_type": state.get("smartCostType").cloned().unwrap_or(Value::Null),
             "smart_cost_available": state.get("smartCostAvailable").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -597,5 +585,22 @@ impl ToolHandler for GetBatterySettingsTool {
                 .unwrap_or(Value::Null),
         );
         Ok(Value::Object(settings))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_share_is_shown_in_percent_under_both_names() {
+        for (state, percent) in [
+            (json!({ "greenShareHome": 0.4 }), json!(40.0)),
+            (json!({ "autarkyHome": 0.855 }), json!(85.5)),
+            (json!({ "homePower": 1 }), Value::Null),
+        ] {
+            let shown = share_pct(&state, ["greenShareHome", "autarkyHome"]);
+            assert_eq!(shown, percent, "{state}");
+        }
     }
 }

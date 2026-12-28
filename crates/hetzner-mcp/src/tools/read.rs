@@ -173,12 +173,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 );
                 push_opt(&mut params, "status", opt_filter(&args, "status", 64)?);
                 let raw = c.get("/servers", Some(&params)).await?;
-                Ok(project_named_list(
-                    raw,
-                    "servers",
-                    SERVER_FIELDS,
-                    META_FIELDS,
-                ))
+                project_named_list(raw, "servers", SERVER_FIELDS, META_FIELDS)
             })
         },
     );
@@ -272,12 +267,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     opt_filter(&args, "label_selector", 256)?,
                 );
                 let raw = c.get("/firewalls", Some(&params)).await?;
-                Ok(project_named_list(
-                    raw,
-                    "firewalls",
-                    FIREWALL_FIELDS,
-                    META_FIELDS,
-                ))
+                project_named_list(raw, "firewalls", FIREWALL_FIELDS, META_FIELDS)
             })
         },
     );
@@ -328,12 +318,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     opt_filter(&args, "label_selector", 256)?,
                 );
                 let raw = c.get("/networks", Some(&params)).await?;
-                Ok(project_named_list(
-                    raw,
-                    "networks",
-                    NETWORK_FIELDS,
-                    META_FIELDS,
-                ))
+                project_named_list(raw, "networks", NETWORK_FIELDS, META_FIELDS)
             })
         },
     );
@@ -365,12 +350,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 );
                 push_opt(&mut params, "status", opt_filter(&args, "status", 64)?);
                 let raw = c.get("/volumes", Some(&params)).await?;
-                Ok(project_named_list(
-                    raw,
-                    "volumes",
-                    VOLUME_FIELDS,
-                    META_FIELDS,
-                ))
+                project_named_list(raw, "volumes", VOLUME_FIELDS, META_FIELDS)
             })
         },
     );
@@ -400,12 +380,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     opt_filter(&args, "label_selector", 256)?,
                 );
                 let raw = c.get("/floating_ips", Some(&params)).await?;
-                Ok(project_named_list(
-                    raw,
-                    "floating_ips",
-                    IP_FIELDS,
-                    META_FIELDS,
-                ))
+                project_named_list(raw, "floating_ips", IP_FIELDS, META_FIELDS)
             })
         },
     );
@@ -437,12 +412,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 );
                 push_opt(&mut params, "ip", opt_filter(&args, "ip", 64)?);
                 let raw = c.get("/primary_ips", Some(&params)).await?;
-                Ok(project_named_list(
-                    raw,
-                    "primary_ips",
-                    IP_FIELDS,
-                    META_FIELDS,
-                ))
+                project_named_list(raw, "primary_ips", IP_FIELDS, META_FIELDS)
             })
         },
     );
@@ -483,7 +453,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 );
                 push_opt(&mut params, "status", opt_filter(&args, "status", 64)?);
                 let raw = c.get("/images", Some(&params)).await?;
-                Ok(project_named_list(raw, "images", IMAGE_FIELDS, META_FIELDS))
+                project_named_list(raw, "images", IMAGE_FIELDS, META_FIELDS)
             })
         },
     );
@@ -519,7 +489,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                     opt_filter(&args, "label_selector", 256)?,
                 );
                 let raw = c.get("/ssh_keys", Some(&params)).await?;
-                Ok(project_named_list(raw, "ssh_keys", SSH_FIELDS, META_FIELDS))
+                project_named_list(raw, "ssh_keys", SSH_FIELDS, META_FIELDS)
             })
         },
     );
@@ -559,12 +529,12 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 }
                 params.push(("sort".to_string(), sort));
                 let raw = c.get("/servers/actions", Some(&params)).await?;
-                Ok(project_named_list(
+                project_named_list(
                     raw,
                     "actions",
                     ACTION_FIELDS,
                     META_FIELDS,
-                ))
+                )
             })
         },
     );
@@ -588,12 +558,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<HetznerClient>) {
                 let mut params = pagination_params(&args)?;
                 push_opt(&mut params, "name", opt_filter(&args, "name", 128)?);
                 let raw = c.get("/locations", Some(&params)).await?;
-                Ok(project_named_list(
-                    raw,
-                    "locations",
-                    LOCATION_FIELDS,
-                    META_FIELDS,
-                ))
+                project_named_list(raw, "locations", LOCATION_FIELDS, META_FIELDS)
             })
         },
     );
