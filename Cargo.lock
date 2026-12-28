@@ -3,23 +3,6 @@
 version = 4
 
 [[package]]
-name = "adguard-mcp"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "base64 0.22.1",
- "mcp-core",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1267,7 +1250,6 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 name = "r3-read-only-table"
 version = "0.1.0"
 dependencies = [
- "adguard-mcp",
  "async-trait",
  "axum",
  "evcc-mcp",
