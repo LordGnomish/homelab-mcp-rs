@@ -641,6 +641,14 @@ mod tests {
         );
         let page = json!({ "count": 1, "next": null, "results": [{ "id": 4 }] });
         assert_eq!(project_results_page(page.clone(), &["id"]).unwrap(), page);
+        // An empty list is an answer, a missing one is not.
+        let nothing = json!({ "count": 0, "results": [] });
+        assert_eq!(
+            project_results_page(nothing.clone(), &["id"]).unwrap(),
+            nothing
+        );
+        assert!(project_results_page(json!({ "count": 0 }), &["id"]).is_err());
+        assert!(project_results_page(json!({ "results": null }), &["id"]).is_err());
     }
 
     #[test]

@@ -983,17 +983,27 @@ mod tests {
         assert_eq!(read_calls.load(Ordering::SeqCst), 1);
     }
 
-    /// Somebody waits for the answer to a message with an id, whatever its name is.
+    /// Somebody waits for the answer to a message with an id, whatever its name is. MCP does not
+    /// allow `null` as an id, so that counts as none.
     #[tokio::test]
     async fn a_message_with_an_id_gets_an_answer() {
-        for id in [json!(1), json!("a")] {
-            let method = "notifications/cancelled";
-            let message = json!({ "jsonrpc": "2.0", "id": id, "method": method });
-            let req = serde_json::from_value(message).unwrap();
+        let mut message = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" });
+        for (id, expected) in [
+            (None, None),
+            (Some(Value::Null), None),
+            (Some(json!(1)), Some(-32601)),
+            (Some(json!("a")), Some(-32601)),
+        ] {
+            if let Some(id) = &id {
+                message["id"] = id.clone();
+            }
+            let req = serde_json::from_value(message.clone()).unwrap();
             let answer = ToolRegistry::new().dispatch("test", "0.1.0", req).await;
-            let answer = answer.expect("an answer");
-            assert_eq!(answer.id, Some(id));
-            assert_eq!(answer.error.unwrap().code, -32601);
+            let code = answer.map(|answer| {
+                assert_eq!(answer.id, id);
+                answer.error.unwrap().code
+            });
+            assert_eq!(code, expected, "{message}");
         }
     }
 
