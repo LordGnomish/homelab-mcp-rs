@@ -267,7 +267,9 @@ class Reports(unittest.TestCase):
                 agg = json.loads(r.stdout[len(prefix):])
                 self.assertEqual(set(agg), {"report_shape", "declared_instances", "listed_instances",
                     "root_get", "health_get", "other", "summary_records", "summary_exact",
-                    "health_readback", "root_readback"})
+                    "health_readback", "root_readback", "instance_classes", "summary_counters",
+                    "health_status", "root_status", "health_cache_count", "root_cache_count",
+                    "health_exact_no_store", "root_exact_no_store"})
                 self.assertNotIn("synthetic-secret-evidence", r.stdout)
                 self.assertEqual(r.stderr.strip(), "ZAP expected-warning gate rejected: " + reason)
                 self.assertNotIn("synthetic-secret-evidence",r.stderr)
@@ -315,7 +317,18 @@ class Reports(unittest.TestCase):
             result = zap_rejection_aggregate(p,log,h,rh)
             self.assertEqual(result, {"report_shape":True,"declared_instances":3,"listed_instances":3,
                 "root_get":1,"health_get":1,"other":1,"summary_records":1,"summary_exact":True,
-                "health_readback":True,"root_readback":True})
+                "health_readback":True,"root_readback":True,
+                "instance_classes":{"ROOT_GET":1,"HEALTH_GET":1,"OTHER_OTHER":1},
+                "summary_counters":[0,0,1,0,0,0,42],"health_status":200,"root_status":404,
+                "health_cache_count":1,"root_cache_count":1,
+                "health_exact_no_store":True,"root_exact_no_store":True})
+            self.assertNotIn("synthetic-secret-evidence",json.dumps(result))
+            rh.write_text("HTTP/1.1 404 Not Found\r\nCache-Control: synthetic-secret-evidence\r\n\r\n")
+            result=zap_rejection_aggregate(p,log,h,rh)
+            self.assertEqual(result["root_status"],404)
+            self.assertFalse(result["root_exact_no_store"])
+            self.assertFalse(result["root_readback"])
+            self.assertEqual(result["root_cache_count"],1)
             self.assertNotIn("synthetic-secret-evidence",json.dumps(result))
 
     def test_expected_warning_unknown_error_stays_generic(self):

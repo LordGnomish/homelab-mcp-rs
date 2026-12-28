@@ -282,7 +282,10 @@ def zap_rejection_aggregate(report_path, log_path, health_path, root_path):
     result = {"report_shape": False, "declared_instances": None, "listed_instances": None,
               "root_get": None, "health_get": None, "other": None,
               "summary_records": None, "summary_exact": False, "health_readback": False,
-              "root_readback": False}
+              "root_readback": False, "instance_classes": None,
+              "summary_counters": None, "health_status": None, "root_status": None,
+              "health_cache_count": None, "root_cache_count": None,
+              "health_exact_no_store": False, "root_exact_no_store": False}
     try:
         data = read_report(report_path)
         sites = data.get("site")
@@ -300,7 +303,23 @@ def zap_rejection_aggregate(report_path, log_path, health_path, root_path):
                 if type(instances) is list and len(instances) <= 999:
                     result["listed_instances"] = len(instances)
                     root = health = other = 0
+                    classes = {}
+                    exact_paths = {
+                        "http://127.0.0.1:8766": "ROOT",
+                        "http://127.0.0.1:8766/": "ROOT",
+                        "http://127.0.0.1:8766/healthz": "HEALTH",
+                        "http://127.0.0.1:8766/robots.txt": "ROBOTS",
+                        "http://127.0.0.1:8766/sitemap.xml": "SITEMAP",
+                        "http://127.0.0.1:8766/favicon.ico": "FAVICON",
+                        "http://127.0.0.1:8766/mcp": "MCP",
+                    }
                     for item in instances:
+                        uri = item.get("uri") if type(item) is dict else None
+                        method = item.get("method") if type(item) is dict else None
+                        uri_class = exact_paths.get(uri, "OTHER") if type(uri) is str else "OTHER"
+                        method_class = method if type(method) is str and method in ("GET", "HEAD", "POST", "OPTIONS") else "OTHER"
+                        kind = uri_class + "_" + method_class
+                        classes[kind] = classes.get(kind, 0) + 1
                         if type(item) is dict and item.get("method") == "GET":
                             if item.get("uri") in ("http://127.0.0.1:8766", "http://127.0.0.1:8766/"):
                                 root += 1
@@ -309,7 +328,7 @@ def zap_rejection_aggregate(report_path, log_path, health_path, root_path):
                                 health += 1
                                 continue
                         other += 1
-                    result.update(root_get=root, health_get=health, other=other)
+                    result.update(root_get=root, health_get=health, other=other, instance_classes=classes)
     except (ValueError, KeyError, TypeError, OSError, UnicodeError, RecursionError):
         pass
     try:
@@ -320,6 +339,8 @@ def zap_rejection_aggregate(report_path, log_path, health_path, root_path):
                 r"WARN-NEW: ([0-9]+)[ \t]+WARN-INPROG: ([0-9]+)[ \t]+"
                 r"INFO: ([0-9]+)[ \t]+IGNORE: ([0-9]+)[ \t]+PASS: ([0-9]+)[ \t]*$", log)
             result["summary_records"] = min(len(records), 999)
+            if len(records) == 1 and all(len(n) <= 6 for n in records[0]):
+                result["summary_counters"] = [int(n) for n in records[0]]
             result["summary_exact"] = (len(records) == 1
                 and all(len(n) <= 6 for n in records[0])
                 and tuple(int(n) for n in records[0][:6]) == (0, 0, 1, 0, 0, 0)
@@ -327,14 +348,20 @@ def zap_rejection_aggregate(report_path, log_path, health_path, root_path):
                 and re.search(r"(?m)^(?:ERROR|FATAL|Traceback|Automation plan failures|Automation plan warnings)\b", log) is None)
     except (ValueError, OSError, UnicodeError):
         pass
-    for name, file, status in (("health_readback", health_path, 200), ("root_readback", root_path, 404)):
+    for name, file, status in (("health", health_path, 200), ("root", root_path, 404)):
         try:
             if file.is_file() and 0 < file.stat().st_size <= 65536:
                 lines = file.read_text(encoding="utf-8").splitlines()
                 cache = [line.split(":", 1)[1].strip().lower() for line in lines[1:]
                          if ":" in line and line.split(":", 1)[0].lower() == "cache-control"]
-                result[name] = bool(lines and re.fullmatch(rf"HTTP/1\.[01] {status}(?: .*)?", lines[0])
-                    and not any(line.startswith("HTTP/") for line in lines[1:]) and cache == ["no-store"])
+                if lines:
+                    match = re.fullmatch(r"HTTP/1\.[01] ([1-5][0-9][0-9])(?: .*)?", lines[0])
+                    if match and not any(line.startswith("HTTP/") for line in lines[1:]):
+                        result[name + "_status"] = int(match.group(1))
+                result[name + "_cache_count"] = min(len(cache), 999)
+                result[name + "_exact_no_store"] = cache == ["no-store"]
+                result[name + "_readback"] = (result[name + "_status"] == status
+                    and result[name + "_exact_no_store"])
         except (ValueError, OSError, UnicodeError):
             pass
     return result
