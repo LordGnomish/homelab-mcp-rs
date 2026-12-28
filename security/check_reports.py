@@ -1,6 +1,7 @@
 """Validate required scanner result structure and report aggregate counts only."""
 import json
 import pathlib
+import re
 import sys
 
 
@@ -107,6 +108,7 @@ def zap(path):
     data = read_report(path)
     require(isinstance(data.get("site"), list) and data["site"], "Missing ZAP target report")
     counts = {risk: 0 for risk in ("0", "1", "2", "3")}
+    plugin_counts = {}
     # This gate is scoped to the existing isolated health endpoint origin only.
     expected = {"http://127.0.0.1:8766", "http://127.0.0.1:8766/"}
     for site in data["site"]:
@@ -117,7 +119,17 @@ def zap(path):
             require(isinstance(alert, dict), "Malformed ZAP alert")
             risk = alert.get("riskcode")
             require(isinstance(risk, str) and risk in counts, "Invalid ZAP risk code")
+            plugin = alert.get("pluginid")
+            require(isinstance(plugin, str) and re.fullmatch(r"[0-9]{1,6}", plugin),
+                    "Invalid ZAP plugin id")
             counts[risk] += 1
+            key = (plugin, risk)
+            plugin_counts[key] = plugin_counts.get(key, 0) + 1
+    plugin_summary = [
+        {"pluginid": p, "riskcode": r, "count": n}
+        for (p, r), n in sorted(plugin_counts.items(), key=lambda item: (int(item[0][0]), item[0]))
+    ]
+    print(f"ZAP plugin/risk aggregate: {json.dumps(plugin_summary, separators=(',', ':'))}")
     print(f"ZAP passive baseline on isolated loopback: risk-code alert counts {counts}; "
           "not authenticated or active DAST")
     require(not any(counts[risk] for risk in ("1", "2", "3")),

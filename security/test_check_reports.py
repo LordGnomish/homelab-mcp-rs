@@ -93,11 +93,11 @@ class Reports(unittest.TestCase):
         site = {"@name": "http://127.0.0.1:8766", "alerts": []}
         data = {"site": [site]}
         self.checked(zap, data, True)
-        site["alerts"] = [{"riskcode": "0"}]
+        site["alerts"] = [{"pluginid": "10020", "riskcode": "0"}]
         self.checked(zap, data, True)
         for risk in ("1", "2", "3", "unknown", 2, None):
             with self.subTest(risk=risk):
-                site["alerts"] = [{"riskcode": risk}]
+                site["alerts"] = [{"pluginid": "10020", "riskcode": risk}]
                 self.checked(zap, data, False)
         site["alerts"] = [None]
         self.checked(zap, data, False)
@@ -115,13 +115,28 @@ class Reports(unittest.TestCase):
             p = pathlib.Path(d) / "report.json"
             p.write_text(json.dumps({"site": [{
                 "@name": "http://127.0.0.1:8766",
-                "alerts": [{"riskcode": "3", "evidence": "synthetic-marker-never-output"}]
+                "alerts": [{"pluginid": "10020", "riskcode": "3", "evidence": "synthetic-marker-never-output"},
+                           {"pluginid": "10020", "riskcode": "3", "uri": "synthetic-target-never-output"}]
             }]}))
             out = io.StringIO()
             with contextlib.redirect_stdout(out), self.assertRaises(ValueError):
                 zap(p)
-            self.assertIn("'3': 1", out.getvalue())
+            self.assertIn("'3': 2", out.getvalue())
+            self.assertIn('"pluginid":"10020","riskcode":"3","count":2', out.getvalue())
             self.assertNotIn("synthetic-marker-never-output", out.getvalue())
+            self.assertNotIn("synthetic-target-never-output", out.getvalue())
+
+    def test_zap_plugin_id_fails_closed(self):
+        for plugin in (None, 10020, True, "", "x", " 12", "１２", "1234567"):
+            with self.subTest(plugin=plugin):
+                self.checked(zap, {"site": [{
+                    "@name": "http://127.0.0.1:8766",
+                    "alerts": [{"pluginid": plugin, "riskcode": "0"}]
+                }]}, False)
+        self.checked(zap, {"site": [{
+            "@name": "http://127.0.0.1:8766",
+            "alerts": [{"riskcode": "0"}]
+        }]}, False)
 
     def test_duplicate_and_nonfinite_reports_fail_closed(self):
         cases = [
