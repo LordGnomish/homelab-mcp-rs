@@ -628,7 +628,11 @@ impl ToolHandler for DeleteShareTool {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "share_id": { "type": "integer", "minimum": 1 }
+                    "share_id": {
+                        "type": ["string", "integer"],
+                        "minimum": 1,
+                        "description": "The id as create_share and list_shares show it"
+                    }
                 },
                 "required": ["share_id"]
             }),
@@ -637,9 +641,12 @@ impl ToolHandler for DeleteShareTool {
     }
 
     async fn call(&self, args: Value) -> Result<Value, McpError> {
-        let share_id = opt_i64(&args, "share_id")?
-            .ok_or_else(|| McpError::Validation("share_id is required".to_string()))?;
-        let share_id = validate_positive_i64(share_id, "share_id")?;
+        // Nextcloud shows the id as a text. A number works too.
+        let share_id = match &args["share_id"] {
+            Value::String(id) => id.parse().ok(),
+            id => id.as_i64(),
+        };
+        let share_id = validate_positive_i64(share_id.unwrap_or_default(), "share_id")?;
         let path = format!("/ocs/v2.php/apps/files_sharing/api/v1/shares/{share_id}");
         let target = share_id.to_string();
         let old = old_value(async {
@@ -677,6 +684,21 @@ impl ToolHandler for DeleteShareTool {
     }
 }
 
+/// The folders around this place that have a public link, as this user sees them. Nextcloud shows a stranger with such a
+/// link everything that is inside. The move is done, so a slow or strange answer is no error, but `unknown`.
+async fn public_folders(client: &NextcloudClient, path: &str) -> Value {
+    old_value(async {
+        let shares = "/ocs/v2.php/apps/files_sharing/api/v1/shares/inherited";
+        let query = [("path".to_string(), path.to_string())];
+        let answer = client.ocs_request(Method::GET, shares, &query, None).await;
+        let answer = answer.ok()?;
+        let shares = answer["ocs"]["data"].as_array()?.iter();
+        let links = shares.filter(|share| share["share_type"] == 3);
+        Some(links.map(|share| share["via_path"].clone()).collect())
+    })
+    .await
+}
+
 // 13. move_path (write, destructive)
 struct MovePathTool(Arc<NextcloudClient>);
 
@@ -685,7 +707,7 @@ impl ToolHandler for MovePathTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "move_path".to_string(),
-            description: "Move or rename a file/folder via WebDAV MOVE (traversal-guarded, overwrite defaults to false)."
+            description: "Move or rename a file/folder via WebDAV MOVE (traversal-guarded, overwrite defaults to false). public_folders in the answer names the folders around the new place that have a public link: everybody with that link can see what was moved."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -717,15 +739,15 @@ impl ToolHandler for MovePathTool {
         ticket
             .done(&res, json!({ "status": res.as_ref().ok() }))
             .await;
-        res.map(|status| {
-            json!({
-                "moved": true,
-                "source_path": src,
-                "destination_path": dst,
-                "overwrite": overwrite,
-                "status": status
-            })
-        })
+        let status = res?;
+        Ok(json!({
+            "moved": true,
+            "source_path": src,
+            "destination_path": dst,
+            "overwrite": overwrite,
+            "status": status,
+            "public_folders": public_folders(&self.0, &dst).await
+        }))
     }
 }
 

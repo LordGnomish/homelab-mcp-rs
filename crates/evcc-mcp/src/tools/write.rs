@@ -7,12 +7,12 @@ use reqwest::Method;
 use serde_json::{json, Value};
 use urlencoding::encode;
 
-use super::{audited_control, audited_control_with_body, optional_f64, require_f64};
+use super::{audited_control, audited_control_with_body, clears, require_f64};
 use crate::client::EvccClient;
 use crate::validate::{
     format_num, validate_cost, validate_current, validate_energy_kwh, validate_iso_timestamp,
     validate_loadpoint_id, validate_mode, validate_phases, validate_repeating_plans, validate_soc,
-    validate_vehicle_name,
+    validate_vehicle_name, ALLOWED_MODES,
 };
 
 pub(super) fn register(registry: &mut ToolRegistry, client: &EvccClient, audit: &AuditLogger) {
@@ -88,13 +88,13 @@ impl ToolHandler for SetLoadpointModeTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "set_loadpoint_mode".to_string(),
-            description: "Set charging mode for a loadpoint ('off', 'now', 'minpv', or 'pv')."
+            description: "Set charging mode for a loadpoint. evcc 0.316 and later show 'pv' (only solar power) and 'minpv' (at least the minimum power, also from the grid) both as 'smart', with alwaysCharge 'off' or 'on'. 'smart' leaves alwaysCharge as it is."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "loadpoint_id": { "type": "integer", "minimum": 1, "maximum": 32 },
-                    "mode": { "type": "string", "enum": ["off", "now", "minpv", "pv"] }
+                    "mode": { "type": "string", "enum": ALLOWED_MODES }
                 },
                 "required": ["loadpoint_id", "mode"],
                 "additionalProperties": false
@@ -347,13 +347,15 @@ impl ToolHandler for SetLoadpointVehicleTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "set_loadpoint_vehicle".to_string(),
-            description: "Assign a vehicle to a loadpoint, or pass null/empty string to clear (guest vehicle)."
-                .to_string(),
+            description:
+                "Assign a vehicle to a loadpoint, or pass clear=true for none (guest vehicle)."
+                    .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "loadpoint_id": { "type": "integer", "minimum": 1, "maximum": 32 },
-                    "vehicle_name": { "type": ["string", "null"] }
+                    "vehicle_name": { "type": "string" },
+                    "clear": { "type": "boolean", "default": false }
                 },
                 "required": ["loadpoint_id"],
                 "additionalProperties": false
@@ -364,19 +366,8 @@ impl ToolHandler for SetLoadpointVehicleTool {
 
     async fn call(&self, args: Value) -> Result<Value, McpError> {
         let lp_id = validate_loadpoint_id(req_i64(&args, "loadpoint_id")?)?;
-        let raw_name = match args.get("vehicle_name") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) if s.is_empty() => None,
-            Some(Value::String(s)) => Some(validate_vehicle_name(s)?),
-            Some(_) => {
-                return Err(McpError::Validation(
-                    "vehicle_name must be a string or null".to_string(),
-                ))
-            }
-        };
-
-        match raw_name {
-            None => {
+        match clears(&args, "vehicle_name")? {
+            true => {
                 let path = format!("/api/loadpoints/{lp_id}/vehicle");
                 audited_control(
                     &self.client,
@@ -390,7 +381,8 @@ impl ToolHandler for SetLoadpointVehicleTool {
                 )
                 .await
             }
-            Some(name) => {
+            false => {
+                let name = validate_vehicle_name(req_str(&args, "vehicle_name")?)?;
                 let path = format!("/api/loadpoints/{lp_id}/vehicle/{}", encode(&name));
                 audited_control(
                     &self.client,
@@ -678,12 +670,13 @@ impl ToolHandler for SetBatteryGridChargeLimitTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "set_battery_grid_charge_limit".to_string(),
-            description: "Set dynamic tariff price limit for grid-charging the home battery, or null to disable."
+            description: "Set dynamic tariff price limit for grid-charging the home battery, or pass clear=true to disable."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "cost": { "type": ["number", "null"], "minimum": -10.0, "maximum": 10.0 }
+                    "cost": { "type": "number", "minimum": -10.0, "maximum": 10.0 },
+                    "clear": { "type": "boolean", "default": false }
                 },
                 "additionalProperties": false
             }),
@@ -692,8 +685,8 @@ impl ToolHandler for SetBatteryGridChargeLimitTool {
     }
 
     async fn call(&self, args: Value) -> Result<Value, McpError> {
-        match optional_f64(&args, "cost")? {
-            None => {
+        match clears(&args, "cost")? {
+            true => {
                 audited_control(
                     &self.client,
                     &self.audit,
@@ -706,8 +699,8 @@ impl ToolHandler for SetBatteryGridChargeLimitTool {
                 )
                 .await
             }
-            Some(raw_cost) => {
-                let cost = validate_cost(raw_cost)?;
+            false => {
+                let cost = validate_cost(require_f64(&args, "cost")?)?;
                 let path = format!("/api/batterygridchargelimit/{}", format_num(cost));
                 audited_control(
                     &self.client,
