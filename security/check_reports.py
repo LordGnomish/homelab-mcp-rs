@@ -151,8 +151,8 @@ def zap(path):
             "ZAP reported non-informational alerts requiring independent review")
 
 
-def zap_expected_warning(report_path, log_path, headers_path):
-    """Admit only the verified non-storable health response; never suppress ZAP."""
+def zap_expected_warning(report_path, log_path, headers_path, root_headers_path):
+    """Admit only one verified informational no-store GET on the exact synthetic root."""
     data = read_report(report_path)
     sites = data.get("site")
     require(isinstance(sites, list) and len(sites) == 1, "Unexpected ZAP sites")
@@ -168,12 +168,11 @@ def zap_expected_warning(report_path, log_path, headers_path):
             "Unexpected ZAP alert reference or risk")
     instances = alert.get("instances")
     count = alert.get("count")
-    require(isinstance(count, str) and re.fullmatch(r"[1-9][0-9]?", count)
-            and isinstance(instances, list) and int(count) == len(instances),
+    require(count == "1" and isinstance(instances, list) and len(instances) == 1,
             "Incomplete ZAP instance evidence")
     for item in instances:
         if not (isinstance(item, dict)
-                and item.get("uri") == "http://127.0.0.1:8766/healthz"
+                and item.get("uri") in ("http://127.0.0.1:8766/", "http://127.0.0.1:8766")
                 and item.get("method") == "GET"):
             # Diagnose the rejection only. Never use derived categories to admit.
             raise ValueError(zap_instance_failure(item))
@@ -191,7 +190,7 @@ def zap_expected_warning(report_path, log_path, headers_path):
     require(len(records) == 1, "Missing or ambiguous scanner summary")
     require(tuple(int(n) for n in records[0][:6]) == (0, 0, 1, 0, 0, 0)
             and int(records[0][6]) > 0, "Unexpected scanner warning summary")
-    require(re.search(r"(?m)^(?:ERROR|FATAL|Traceback)\b", log) is None,
+    require(re.search(r"(?m)^(?:ERROR|FATAL|Traceback|Automation plan failures|Automation plan warnings)\b", log) is None,
             "Scanner error diagnostic")
 
     require(headers_path.is_file() and 0 < headers_path.stat().st_size <= 65536,
@@ -204,7 +203,17 @@ def zap_expected_warning(report_path, log_path, headers_path):
     cache = [line.split(":", 1)[1].strip().lower() for line in lines[1:]
              if ":" in line and line.split(":", 1)[0].lower() == "cache-control"]
     require(cache == ["no-store"], "Missing or ambiguous no-store readback")
-    print("ZAP expected informational 10049-1 verified; no other findings, no-store present")
+    require(root_headers_path.is_file() and 0 < root_headers_path.stat().st_size <= 65536,
+            "Missing or oversized root header readback")
+    root_lines = root_headers_path.read_text(encoding="utf-8").splitlines()
+    require(bool(root_lines) and re.fullmatch(r"HTTP/1\.[01] 404(?: .*)?", root_lines[0]),
+            "Unexpected root response status")
+    require(not any(line.startswith("HTTP/") for line in root_lines[1:]),
+            "Ambiguous root response")
+    root_cache = [line.split(":", 1)[1].strip().lower() for line in root_lines[1:]
+                  if ":" in line and line.split(":", 1)[0].lower() == "cache-control"]
+    require(root_cache == ["no-store"], "Missing or ambiguous root no-store readback")
+    print("ZAP expected informational 10049-1 verified; one exact GET, both no-store readbacks verified")
 
 
 def zap_instance_failure(item):
@@ -247,6 +256,10 @@ ZAP_EXPECTED_FAILURE_CODES = {
     "Unexpected health response status": "HEALTH_STATUS",
     "Ambiguous health response": "HEALTH_AMBIGUOUS",
     "Missing or ambiguous no-store readback": "NO_STORE_READBACK",
+    "Missing or oversized root header readback": "ROOT_HEADER_BOUNDS",
+    "Unexpected root response status": "ROOT_STATUS",
+    "Ambiguous root response": "ROOT_AMBIGUOUS",
+    "Missing or ambiguous root no-store readback": "ROOT_NO_STORE_READBACK",
     "Invalid expected-warning arguments": "ARGUMENTS",
     "Missing, empty or oversized scanner report": "REPORT_BOUNDS",
     "Duplicate scanner report JSON member": "REPORT_DUPLICATE",
@@ -268,7 +281,7 @@ if __name__ == "__main__":
     try:
         validators = {"codeql": codeql, "sbom": sbom, "trivy": trivy, "zap": zap}
         if sys.argv[1] == "zap-expected-warning":
-            require(len(sys.argv) == 5, "Invalid expected-warning arguments")
+            require(len(sys.argv) == 6, "Invalid expected-warning arguments")
             zap_expected_warning(*(pathlib.Path(p) for p in sys.argv[2:]))
         else:
             validators[sys.argv[1]](pathlib.Path(sys.argv[2]))

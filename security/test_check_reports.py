@@ -173,7 +173,7 @@ class Reports(unittest.TestCase):
 
     def test_expected_no_store_warning(self):
         alert = {"pluginid": "10049", "alertRef": "10049-1", "riskcode": "0",
-                 "count": "1", "instances": [{"uri": "http://127.0.0.1:8766/healthz",
+                 "count": "1", "instances": [{"uri": "http://127.0.0.1:8766/",
                                              "method": "GET"}]}
         report = {"site": [{"@name": "http://127.0.0.1:8766", "alerts": [alert]}]}
         summary = "FAIL-NEW: 0\tFAIL-INPROG: 0\tWARN-NEW: 1\tWARN-INPROG: 0\tINFO: 0\tIGNORE: 0\tPASS: 42\n"
@@ -181,12 +181,15 @@ class Reports(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = pathlib.Path(d)
             p, log, h = root / "report.json", root / "scanner.log", root / "headers"
-            def check(data=report, output=summary, response=headers):
+            rh = root / "root-headers"
+            root_headers = "HTTP/1.1 404 Not Found\r\nCache-Control: no-store\r\n\r\n"
+            def check(data=report, output=summary, response=headers, root_response=root_headers):
                 p.write_text(json.dumps(data))
                 log.write_text(output)
                 h.write_text(response)
+                rh.write_text(root_response)
                 with contextlib.redirect_stdout(io.StringIO()):
-                    zap_expected_warning(p, log, h)
+                    zap_expected_warning(p, log, h, rh)
             check()
             from copy import deepcopy
             for key, value in (("pluginid", "10050"), ("alertRef", "10049-3"),
@@ -196,6 +199,25 @@ class Reports(unittest.TestCase):
                 data["site"][0]["alerts"][0][key] = value
                 with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                     check(data)
+            health_warning = deepcopy(report)
+            health_warning["site"][0]["alerts"][0]["instances"][0]["uri"] = "http://127.0.0.1:8766/healthz"
+            with self.assertRaises(ValueError):
+                check(health_warning)
+            for root_uri in ("http://127.0.0.1:8766/", "http://127.0.0.1:8766"):
+                root_report = deepcopy(report)
+                root_report["site"][0]["alerts"][0]["instances"][0]["uri"] = root_uri
+                check(root_report)
+                for root_response in ("", root_headers.replace("404","200"),
+                                      root_headers.replace("no-store","public"),
+                                      root_headers + "Cache-Control: no-store\r\n",
+                                      root_headers + "HTTP/1.1 404 Not Found\r\n"):
+                    with self.subTest(root_response=root_response), self.assertRaises(ValueError):
+                        check(root_report, root_response=root_response)
+                mixed = deepcopy(root_report)
+                mixed["site"][0]["alerts"][0]["instances"].append(deepcopy(alert["instances"][0]))
+                mixed["site"][0]["alerts"][0]["count"] = "2"
+                with self.assertRaises(ValueError):
+                    check(mixed)
             data = deepcopy(report)
             data["site"][0]["alerts"].append(deepcopy(alert))
             with self.assertRaises(ValueError):
@@ -224,18 +246,21 @@ class Reports(unittest.TestCase):
         from copy import deepcopy
         base = {"site":[{"@name":"http://127.0.0.1:8766","alerts":[{
             "pluginid":"10049","alertRef":"10049-1","riskcode":"0","count":"1",
-            "instances":[{"uri":"http://127.0.0.1:8766/healthz","method":"GET"}]}]}]}
+            "instances":[{"uri":"http://127.0.0.1:8766/","method":"GET"}]}]}]}
         summary = "FAIL-NEW: 0\tFAIL-INPROG: 0\tWARN-NEW: 1\tWARN-INPROG: 0\tINFO: 0\tIGNORE: 0\tPASS: 42\n"
         headers = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n\r\n"
         with tempfile.TemporaryDirectory() as d:
             root = pathlib.Path(d)
             p, log, h = root / "report.json", root / "scanner.log", root / "headers"
-            def check(data, output, response, reason):
+            rh = root / "root-headers"
+            root_headers = "HTTP/1.1 404 Not Found\r\nCache-Control: no-store\r\n\r\n"
+            def check(data, output, response, reason, root_response=root_headers):
                 p.write_text(json.dumps(data))
                 log.write_text(output)
                 h.write_text(response)
+                rh.write_text(root_response)
                 r = subprocess.run([sys.executable, str(pathlib.Path(__file__).with_name("check_reports.py")),
-                    "zap-expected-warning",str(p),str(log),str(h)], capture_output=True,text=True)
+                    "zap-expected-warning",str(p),str(log),str(h),str(rh)], capture_output=True,text=True)
                 self.assertEqual(r.returncode, 1)
                 self.assertEqual(r.stdout, "")
                 self.assertEqual(r.stderr.strip(), "ZAP expected-warning gate rejected: " + reason)
@@ -251,7 +276,7 @@ class Reports(unittest.TestCase):
                 (None, "INSTANCE_TYPE"),
                 ({}, "INSTANCE_URI_MISSING"),
                 ({"uri": 1, "method":"GET"}, "INSTANCE_URI_TYPE"),
-                ({"uri":"http://127.0.0.1:8766/", "method":"GET"}, "INSTANCE_URI_ROOT_METHOD_GET"),
+                ({"uri":"http://127.0.0.1:8766/", "method":"HEAD"}, "INSTANCE_URI_ROOT_METHOD_HEAD"),
                 ({"uri":"http://127.0.0.1:8766/healthz", "method":"HEAD"}, "INSTANCE_URI_HEALTHZ_METHOD_HEAD"),
                 ({"uri":"http://127.0.0.1:8766/healthz"}, "INSTANCE_URI_HEALTHZ_METHOD_MISSING"),
                 ({"uri":"http://127.0.0.1:8766/healthz", "method":None}, "INSTANCE_URI_HEALTHZ_METHOD_TYPE"),
@@ -261,6 +286,9 @@ class Reports(unittest.TestCase):
                 check(data, summary, headers, reason)
             check(base,"synthetic-secret-evidence",headers,"SUMMARY_MISSING_OR_AMBIGUOUS")
             check(base,summary+summary,headers,"SUMMARY_MISSING_OR_AMBIGUOUS")
+            check(base,summary+"Automation plan failures: synthetic-secret-evidence\n",headers,"SCANNER_ERROR")
+            check(base,summary,headers,"ROOT_STATUS",root_headers.replace("404","200"))
+            check(base,summary,headers,"ROOT_NO_STORE_READBACK",root_headers.replace("no-store","public"))
             check(base,summary.replace("WARN-NEW: 1","WARN-NEW: 2"),headers,"SUMMARY_COUNTERS")
             check(base,summary+"ERROR synthetic-secret-evidence\n",headers,"SCANNER_ERROR")
             check(base,summary,headers.replace("no-store","synthetic-secret-evidence"),"NO_STORE_READBACK")
