@@ -10,9 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mcp_core::error::McpError;
 use mcp_core::protocol::ToolRegistry;
-use serde_json::{Value, json};
-use sqlx::PgPool;
+use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::PgPool;
 use teslamate_mcp::client::TeslaMateClient;
 use teslamate_mcp::tools;
 
