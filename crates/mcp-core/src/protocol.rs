@@ -983,6 +983,20 @@ mod tests {
         assert_eq!(read_calls.load(Ordering::SeqCst), 1);
     }
 
+    /// Somebody waits for the answer to a message with an id, whatever its name is.
+    #[tokio::test]
+    async fn a_message_with_an_id_gets_an_answer() {
+        for id in [json!(1), json!("a")] {
+            let method = "notifications/cancelled";
+            let message = json!({ "jsonrpc": "2.0", "id": id, "method": method });
+            let req = serde_json::from_value(message).unwrap();
+            let answer = ToolRegistry::new().dispatch("test", "0.1.0", req).await;
+            let answer = answer.expect("an answer");
+            assert_eq!(answer.id, Some(id));
+            assert_eq!(answer.error.unwrap().code, -32601);
+        }
+    }
+
     struct SecretEchoTool(ToolAnnotations);
 
     #[async_trait]
