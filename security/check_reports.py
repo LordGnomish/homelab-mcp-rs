@@ -151,10 +151,68 @@ def zap(path):
             "ZAP reported non-informational alerts requiring independent review")
 
 
+def zap_expected_warning(report_path, log_path, headers_path):
+    """Admit only the verified non-storable health response; never suppress ZAP."""
+    data = read_report(report_path)
+    sites = data.get("site")
+    require(isinstance(sites, list) and len(sites) == 1, "Unexpected ZAP sites")
+    site = sites[0]
+    require(isinstance(site, dict)
+            and site.get("@name") in ("http://127.0.0.1:8766", "http://127.0.0.1:8766/"),
+            "Unexpected ZAP site")
+    alerts = site.get("alerts")
+    require(isinstance(alerts, list) and len(alerts) == 1, "Unexpected ZAP findings")
+    alert = alerts[0]
+    require(isinstance(alert, dict) and alert.get("pluginid") == "10049"
+            and alert.get("alertRef") == "10049-1" and alert.get("riskcode") == "0",
+            "Unexpected ZAP alert reference or risk")
+    instances = alert.get("instances")
+    count = alert.get("count")
+    require(isinstance(count, str) and re.fullmatch(r"[1-9][0-9]?", count)
+            and isinstance(instances, list) and int(count) == len(instances),
+            "Incomplete ZAP instance evidence")
+    for item in instances:
+        require(isinstance(item, dict)
+                and item.get("uri") == "http://127.0.0.1:8766/healthz"
+                and item.get("method") == "GET", "Unexpected ZAP alert instance")
+
+    # The pinned 2.17.1 baseline emits a warning/failure summary. Keep its
+    # raw log private; an unknown or duplicate summary must hold the gate.
+    require(log_path.is_file() and 0 < log_path.stat().st_size <= 4 * 1024 * 1024,
+            "Missing or oversized scanner log")
+    log = log_path.read_text(encoding="utf-8")
+    records = re.findall(
+        r"(?m)^FAIL-NEW: ([0-9]+)[ \t]+FAIL-INPROG: ([0-9]+)[ \t]+"
+        r"WARN-NEW: ([0-9]+)[ \t]+WARN-INPROG: ([0-9]+)[ \t]+"
+        r"INFO: ([0-9]+)[ \t]+IGNORE: ([0-9]+)[ \t]+PASS: ([0-9]+)[ \t]*$",
+        log)
+    require(len(records) == 1, "Missing or ambiguous scanner summary")
+    require(tuple(int(n) for n in records[0][:6]) == (0, 0, 1, 0, 0, 0)
+            and int(records[0][6]) > 0, "Unexpected scanner warning summary")
+    require(re.search(r"(?m)^(?:ERROR|FATAL|Traceback)\b", log) is None,
+            "Scanner error diagnostic")
+
+    require(headers_path.is_file() and 0 < headers_path.stat().st_size <= 65536,
+            "Missing or oversized HTTP header readback")
+    lines = headers_path.read_text(encoding="utf-8").splitlines()
+    require(bool(lines) and re.fullmatch(r"HTTP/1\.[01] 200(?: .*)?", lines[0]),
+            "Unexpected health response status")
+    require(not any(line.startswith("HTTP/") for line in lines[1:]),
+            "Ambiguous health response")
+    cache = [line.split(":", 1)[1].strip().lower() for line in lines[1:]
+             if ":" in line and line.split(":", 1)[0].lower() == "cache-control"]
+    require(cache == ["no-store"], "Missing or ambiguous no-store readback")
+    print("ZAP expected informational 10049-1 verified; no other findings, no-store present")
+
+
 if __name__ == "__main__":
     try:
         validators = {"codeql": codeql, "sbom": sbom, "trivy": trivy, "zap": zap}
-        validators[sys.argv[1]](pathlib.Path(sys.argv[2]))
+        if sys.argv[1] == "zap-expected-warning":
+            require(len(sys.argv) == 5, "Invalid expected-warning arguments")
+            zap_expected_warning(*(pathlib.Path(p) for p in sys.argv[2:]))
+        else:
+            validators[sys.argv[1]](pathlib.Path(sys.argv[2]))
     except (ValueError, KeyError, TypeError, AttributeError, OSError, IndexError, RecursionError):
         # Do not expose scanner report content (including possible secret matches).
         raise SystemExit("Required scanner report/result failed validation or contains gated findings")

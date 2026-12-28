@@ -106,7 +106,7 @@ jobs:
             fi
             sleep 0.5
           done
-          curl -fsS http://127.0.0.1:8766/healthz >/dev/null
+          curl -fsS -D "$zap_dir/health-headers.txt" -o /dev/null http://127.0.0.1:8766/healthz
           echo "Loopback health check passed"
 
           # Scanner output is private to the disposable runner; publish aggregate evidence only.
@@ -125,6 +125,11 @@ jobs:
           test -s "$zap_dir/zap-healthz.html" || html_rc=$?
           python3 security/check_reports.py zap "$zap_dir/zap-healthz.json" > zap-baseline-summary.txt || checker_rc=$?
           printf 'Scanner exit: %s; report gate exit: %s; HTML presence exit: %s\n' "$zap_rc" "$checker_rc" "$html_rc" >> zap-baseline-summary.txt
+          disposition_rc=$zap_rc
+          if [ "$zap_rc" = 2 ] && [ "$checker_rc" = 0 ] && [ "$html_rc" = 0 ]; then
+            disposition_rc=0
+            python3 security/check_reports.py zap-expected-warning "$zap_dir/zap-healthz.json" "$zap_dir/scanner.log" "$zap_dir/health-headers.txt" >> zap-baseline-summary.txt || disposition_rc=$?
+          fi
           cat zap-baseline-summary.txt
 
           # Verify /mcp rejects unauthenticated requests with 401
@@ -132,7 +137,7 @@ jobs:
           echo "Unauthenticated /mcp status: ${HTTP_CODE}"
           # Check this independently even if the scanner reported findings.
           test "${HTTP_CODE}" = "401"
-          test "$zap_rc" = 0 && test "$checker_rc" = 0 && test "$html_rc" = 0
+          test "$disposition_rc" = 0 && test "$checker_rc" = 0 && test "$html_rc" = 0
       - name: Upload aggregate ZAP Baseline report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

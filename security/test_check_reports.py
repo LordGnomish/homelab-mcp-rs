@@ -4,7 +4,7 @@ import json
 import pathlib
 import tempfile
 import unittest
-from check_reports import codeql, sbom, trivy, zap
+from check_reports import codeql, sbom, trivy, zap, zap_expected_warning
 
 
 class Reports(unittest.TestCase):
@@ -170,6 +170,53 @@ class Reports(unittest.TestCase):
                     "@name": "http://127.0.0.1:8766",
                     "alerts": [{"pluginid": "10020", "alertRef": ref, "riskcode": "0"}]
                 }]}, False)
+
+    def test_expected_no_store_warning(self):
+        alert = {"pluginid": "10049", "alertRef": "10049-1", "riskcode": "0",
+                 "count": "1", "instances": [{"uri": "http://127.0.0.1:8766/healthz",
+                                             "method": "GET"}]}
+        report = {"site": [{"@name": "http://127.0.0.1:8766", "alerts": [alert]}]}
+        summary = "FAIL-NEW: 0\tFAIL-INPROG: 0\tWARN-NEW: 1\tWARN-INPROG: 0\tINFO: 0\tIGNORE: 0\tPASS: 42\n"
+        headers = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n\r\n"
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            p, log, h = root / "report.json", root / "scanner.log", root / "headers"
+            def check(data=report, output=summary, response=headers):
+                p.write_text(json.dumps(data))
+                log.write_text(output)
+                h.write_text(response)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    zap_expected_warning(p, log, h)
+            check()
+            from copy import deepcopy
+            for key, value in (("pluginid", "10050"), ("alertRef", "10049-3"),
+                               ("alertRef", None), ("riskcode", "1"), ("count", "2"),
+                               ("count", 1), ("instances", [])):
+                data = deepcopy(report)
+                data["site"][0]["alerts"][0][key] = value
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    check(data)
+            data = deepcopy(report)
+            data["site"][0]["alerts"].append(deepcopy(alert))
+            with self.assertRaises(ValueError):
+                check(data)
+            data = deepcopy(report)
+            data["site"][0]["alerts"][0]["instances"][0]["uri"] = "http://127.0.0.1:8766/other"
+            with self.assertRaises(ValueError):
+                check(data)
+            for output in ("", summary + summary,
+                           summary.replace("WARN-NEW: 1", "WARN-NEW: 2"),
+                           summary.replace("FAIL-NEW: 0", "FAIL-NEW: 1"),
+                           summary.replace("IGNORE: 0", "IGNORE: 1"),
+                           summary.replace("PASS: 42", "PASS: 0"),
+                           summary + "ERROR synthetic\n"):
+                with self.subTest(output=output), self.assertRaises(ValueError):
+                    check(output=output)
+            for response in ("", headers.replace("no-store", "public"),
+                             headers.replace("200", "404"),
+                             headers + "Cache-Control: no-store\r\n"):
+                with self.subTest(response=response), self.assertRaises(ValueError):
+                    check(response=response)
 
     def test_duplicate_and_nonfinite_reports_fail_closed(self):
         cases = [
