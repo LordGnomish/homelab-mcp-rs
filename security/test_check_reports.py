@@ -262,7 +262,13 @@ class Reports(unittest.TestCase):
                 r = subprocess.run([sys.executable, str(pathlib.Path(__file__).with_name("check_reports.py")),
                     "zap-expected-warning",str(p),str(log),str(h),str(rh)], capture_output=True,text=True)
                 self.assertEqual(r.returncode, 1)
-                self.assertEqual(r.stdout, "")
+                prefix = "ZAP bounded rejection aggregate: "
+                self.assertTrue(r.stdout.startswith(prefix))
+                agg = json.loads(r.stdout[len(prefix):])
+                self.assertEqual(set(agg), {"report_shape", "declared_instances", "listed_instances",
+                    "root_get", "health_get", "other", "summary_records", "summary_exact",
+                    "health_readback", "root_readback"})
+                self.assertNotIn("synthetic-secret-evidence", r.stdout)
                 self.assertEqual(r.stderr.strip(), "ZAP expected-warning gate rejected: " + reason)
                 self.assertNotIn("synthetic-secret-evidence",r.stderr)
             for key, value, reason in [
@@ -292,6 +298,25 @@ class Reports(unittest.TestCase):
             check(base,summary.replace("WARN-NEW: 1","WARN-NEW: 2"),headers,"SUMMARY_COUNTERS")
             check(base,summary+"ERROR synthetic-secret-evidence\n",headers,"SCANNER_ERROR")
             check(base,summary,headers.replace("no-store","synthetic-secret-evidence"),"NO_STORE_READBACK")
+
+    def test_zap_rejection_aggregate_multiple_instances(self):
+        from check_reports import zap_rejection_aggregate
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            p, log, h, rh = (root / n for n in ("report", "log", "health", "root"))
+            p.write_text(json.dumps({"site":[{"alerts":[{"count":"3","instances":[
+                {"method":"GET","uri":"http://127.0.0.1:8766/"},
+                {"method":"GET","uri":"http://127.0.0.1:8766/healthz"},
+                {"method":"synthetic-secret-evidence","uri":"synthetic-secret-evidence"}
+            ]}]}]}))
+            log.write_text("FAIL-NEW: 0\tFAIL-INPROG: 0\tWARN-NEW: 1\tWARN-INPROG: 0\tINFO: 0\tIGNORE: 0\tPASS: 42\n")
+            h.write_text("HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n\r\n")
+            rh.write_text("HTTP/1.1 404 Not Found\r\nCache-Control: no-store\r\n\r\n")
+            result = zap_rejection_aggregate(p,log,h,rh)
+            self.assertEqual(result, {"report_shape":True,"declared_instances":3,"listed_instances":3,
+                "root_get":1,"health_get":1,"other":1,"summary_records":1,"summary_exact":True,
+                "health_readback":True,"root_readback":True})
+            self.assertNotIn("synthetic-secret-evidence",json.dumps(result))
 
     def test_expected_warning_unknown_error_stays_generic(self):
         from check_reports import zap_expected_failure_code

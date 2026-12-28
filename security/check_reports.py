@@ -277,6 +277,69 @@ def zap_expected_failure_code(error):
     return "VALIDATOR_ERROR"
 
 
+def zap_rejection_aggregate(report_path, log_path, health_path, root_path):
+    """Fixed bounded metadata only; independent of the admission predicate."""
+    result = {"report_shape": False, "declared_instances": None, "listed_instances": None,
+              "root_get": None, "health_get": None, "other": None,
+              "summary_records": None, "summary_exact": False, "health_readback": False,
+              "root_readback": False}
+    try:
+        data = read_report(report_path)
+        sites = data.get("site")
+        if type(sites) is list and len(sites) == 1 and type(sites[0]) is dict:
+            alerts = sites[0].get("alerts")
+            if type(alerts) is list and len(alerts) == 1 and type(alerts[0]) is dict:
+                alert = alerts[0]
+                result["report_shape"] = True
+                c = alert.get("count")
+                if type(c) is str and re.fullmatch(r"[0-9]{1,3}", c):
+                    result["declared_instances"] = int(c)
+                elif type(c) is int and 0 <= c <= 999:
+                    result["declared_instances"] = c
+                instances = alert.get("instances")
+                if type(instances) is list and len(instances) <= 999:
+                    result["listed_instances"] = len(instances)
+                    root = health = other = 0
+                    for item in instances:
+                        if type(item) is dict and item.get("method") == "GET":
+                            if item.get("uri") in ("http://127.0.0.1:8766", "http://127.0.0.1:8766/"):
+                                root += 1
+                                continue
+                            if item.get("uri") == "http://127.0.0.1:8766/healthz":
+                                health += 1
+                                continue
+                        other += 1
+                    result.update(root_get=root, health_get=health, other=other)
+    except (ValueError, KeyError, TypeError, OSError, UnicodeError, RecursionError):
+        pass
+    try:
+        if log_path.is_file() and 0 < log_path.stat().st_size <= 4 * 1024 * 1024:
+            log = log_path.read_text(encoding="utf-8")
+            records = re.findall(
+                r"(?m)^FAIL-NEW: ([0-9]+)[ \t]+FAIL-INPROG: ([0-9]+)[ \t]+"
+                r"WARN-NEW: ([0-9]+)[ \t]+WARN-INPROG: ([0-9]+)[ \t]+"
+                r"INFO: ([0-9]+)[ \t]+IGNORE: ([0-9]+)[ \t]+PASS: ([0-9]+)[ \t]*$", log)
+            result["summary_records"] = min(len(records), 999)
+            result["summary_exact"] = (len(records) == 1
+                and all(len(n) <= 6 for n in records[0])
+                and tuple(int(n) for n in records[0][:6]) == (0, 0, 1, 0, 0, 0)
+                and int(records[0][6]) > 0
+                and re.search(r"(?m)^(?:ERROR|FATAL|Traceback|Automation plan failures|Automation plan warnings)\b", log) is None)
+    except (ValueError, OSError, UnicodeError):
+        pass
+    for name, file, status in (("health_readback", health_path, 200), ("root_readback", root_path, 404)):
+        try:
+            if file.is_file() and 0 < file.stat().st_size <= 65536:
+                lines = file.read_text(encoding="utf-8").splitlines()
+                cache = [line.split(":", 1)[1].strip().lower() for line in lines[1:]
+                         if ":" in line and line.split(":", 1)[0].lower() == "cache-control"]
+                result[name] = bool(lines and re.fullmatch(rf"HTTP/1\.[01] {status}(?: .*)?", lines[0])
+                    and not any(line.startswith("HTTP/") for line in lines[1:]) and cache == ["no-store"])
+        except (ValueError, OSError, UnicodeError):
+            pass
+    return result
+
+
 if __name__ == "__main__":
     try:
         validators = {"codeql": codeql, "sbom": sbom, "trivy": trivy, "zap": zap}
@@ -287,6 +350,10 @@ if __name__ == "__main__":
             validators[sys.argv[1]](pathlib.Path(sys.argv[2]))
     except (ValueError, KeyError, TypeError, AttributeError, OSError, IndexError, RecursionError) as error:
         if len(sys.argv) > 1 and sys.argv[1] == "zap-expected-warning":
+            if len(sys.argv) == 6:
+                print("ZAP bounded rejection aggregate: " + json.dumps(
+                    zap_rejection_aggregate(*(pathlib.Path(p) for p in sys.argv[2:])),
+                    sort_keys=True, separators=(",", ":")))
             raise SystemExit("ZAP expected-warning gate rejected: " + zap_expected_failure_code(error))
         # Do not expose scanner report content (including possible secret matches).
         raise SystemExit("Required scanner report/result failed validation or contains gated findings")
