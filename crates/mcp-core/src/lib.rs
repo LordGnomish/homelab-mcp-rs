@@ -225,7 +225,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(resp.headers()["cross-origin-resource-policy"], "same-origin");
+        assert_eq!(
+            resp.headers()["cross-origin-resource-policy"],
+            "same-origin"
+        );
         let body: Value =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body["status"], "ok");
@@ -245,7 +248,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        assert_eq!(resp.headers()["cross-origin-resource-policy"], "same-origin");
+        assert_eq!(
+            resp.headers()["cross-origin-resource-policy"],
+            "same-origin"
+        );
 
         // /mcp rejects missing Bearer token
         let resp = app
@@ -264,7 +270,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(resp.headers()["cross-origin-resource-policy"], "same-origin");
+        assert_eq!(
+            resp.headers()["cross-origin-resource-policy"],
+            "same-origin"
+        );
 
         // /mcp initialize + tools/list + tools/call succeed with valid Bearer token
         let auth = "Bearer example-secret-token-value-123456";
@@ -294,7 +303,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
-            assert_eq!(resp.headers()["cross-origin-resource-policy"], "same-origin");
+            assert_eq!(
+                resp.headers()["cross-origin-resource-policy"],
+                "same-origin"
+            );
             let body: Value =
                 serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
                     .unwrap();
