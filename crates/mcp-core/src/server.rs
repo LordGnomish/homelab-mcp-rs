@@ -271,6 +271,10 @@ async fn security_headers(req: Request, next: Next) -> Response {
             "default-src 'none'; frame-ancestors 'none'",
         ),
         (header::REFERRER_POLICY, "no-referrer"),
+        (
+            HeaderName::from_static("cross-origin-resource-policy"),
+            "same-origin",
+        ),
         // A site that opens the approval page cannot close it or lead it somewhere else.
         (
             HeaderName::from_static("cross-origin-opener-policy"),
