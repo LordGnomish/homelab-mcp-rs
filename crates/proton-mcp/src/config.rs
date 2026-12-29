@@ -8,7 +8,7 @@ use mcp_core::error::McpError;
 use mcp_core::tls::{normalize_sha256_fingerprint, PinnedCertVerifier};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::ClientConfig;
 use sha2::{Digest, Sha256};
 
 pub const DEFAULT_BRIDGE_HOST: &str = "127.0.0.1";
@@ -210,31 +210,23 @@ pub fn build_tls_client_config(
         }
     }
 
-    if let Some(digest) = cert_sha256 {
-        let cfg = ClientConfig::builder_with_provider(ring_provider())
-            .with_safe_default_protocol_versions()
-            .map_err(|e| McpError::Config(format!("Failed to configure TLS versions: {e}")))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier::new(digest)))
-            .with_no_client_auth();
-        return Ok(Arc::new(cfg));
-    }
-
-    let path = cert_path.expect("checked non-none above");
-    let certs = read_pem_certs(path)?;
-    let mut roots = RootCertStore::empty();
-    let (added, _ignored) = roots.add_parsable_certificates(certs);
-    if added == 0 {
-        return Err(McpError::Config(format!(
-            "No usable X.509 certificates could be added from '{}'",
-            path.display()
-        )));
-    }
+    // Bridge writes a certificate for 127.0.0.1. A container reaches Bridge under another name, so the leaf is
+    // pinned by its digest, as with PROTON_BRIDGE_CERT_SHA256. The name of the connection does not have to match.
+    let digests = if let Some(digest) = cert_sha256 {
+        vec![digest]
+    } else {
+        let path = cert_path.expect("checked non-none above");
+        read_pem_certs(path)?
+            .iter()
+            .map(|cert| Sha256::digest(cert.as_ref()).into())
+            .collect()
+    };
 
     let cfg = ClientConfig::builder_with_provider(ring_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| McpError::Config(format!("Failed to configure TLS versions: {e}")))?
-        .with_root_certificates(roots)
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier::any(digests)))
         .with_no_client_auth();
     Ok(Arc::new(cfg))
 }

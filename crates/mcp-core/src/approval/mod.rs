@@ -96,6 +96,22 @@ impl ApprovalHub {
         }))
     }
 
+    /// What became of the mail. The answer has the id and one of four words, without the text.
+    pub async fn became(self: &Arc<Self>, id: String) -> Result<Value, McpError> {
+        let Some(entry) = self.entry(id.clone()).await else {
+            return Err(McpError::NotFound(
+                "there is no mail with this id".to_string(),
+            ));
+        };
+        let status = match entry.state {
+            queue::State::Waiting | queue::State::Confirm => "waiting",
+            queue::State::Sent => "sent",
+            queue::State::Rejected | queue::State::Expired => "not sent",
+            queue::State::Sending | queue::State::NotCertain => "not certain",
+        };
+        Ok(json!({ "id": id, "status": status }))
+    }
+
     /// On a thread of its own, because a slow disk must not stop the other calls. It runs to its end, also if the
     /// browser has left.
     async fn queue<T: Send + 'static>(

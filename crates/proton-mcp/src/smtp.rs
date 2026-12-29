@@ -24,7 +24,7 @@ const LIMIT: Duration = Duration::from_secs(120);
 const GREETING: Duration = Duration::from_secs(5);
 
 /// Until the final dot it is certain that nothing went out. After it only Bridge knows, and for Bridge a lost answer of
-/// Proton is an error too. So an error is certain only if it says that no mail was sent.
+/// Proton is an error too. A mapped refusal of Bridge is certain. An answer of its own send path is not.
 pub(crate) async fn send(
     config: &ProtonConfig,
     tls: Arc<ClientConfig>,
@@ -35,15 +35,29 @@ pub(crate) async fn send(
     let mut bridge = ready.unwrap_or_else(slow).map_err(McpError::NotSent)?;
     match timeout(LIMIT, say(&mut bridge, ".\r\n")).await {
         Ok(Ok(answer)) if answer.starts_with("250") => Ok(()),
-        Ok(Ok(answer)) if answer.contains("No email was sent") => {
-            Err(McpError::NotSent(said(&answer)))
-        }
+        Ok(Ok(answer)) if refused(&answer) => Err(McpError::NotSent(said(&answer))),
         Ok(Ok(answer)) => Err(McpError::Internal(said(&answer))),
         Ok(Err(e)) => Err(McpError::Internal(broken(e))),
         Err(_) => Err(McpError::Internal(
             "Bridge did not answer at the end".to_string(),
         )),
     }
+}
+
+/// Mapped refusals of Bridge 3.27.3, from `internal/services/smtp/errormapper.go` on 29 December 2026. The line of a
+/// missing receiver was also recorded from that Bridge on 24 December 2026. A lost answer of Proton is not on this list.
+fn refused(answer: &str) -> bool {
+    const CERTAIN: &[&str] = &[
+        "No email was sent",
+        "The sender address is not valid for this account",
+        "You cannot send from this address",
+        "The sender or recipient address is not valid",
+        "This message couldn't be sent because the email client sent a malformed message",
+        "This message uses an unsupported message format",
+        "Too many failed send attempts",
+        "The account is not available in Bridge",
+    ];
+    CERTAIN.iter().any(|text| answer.contains(text))
 }
 
 /// Connects and waits for the greeting. An error is the reason in words.

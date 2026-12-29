@@ -14,7 +14,7 @@ use mcp_core::server::Parts;
 
 use client::ProtonClient;
 
-/// All that the program brings. With the settings of the approval page there is one more tool, and the page.
+/// All that the program brings. With the settings of the approval page there are two more tools, and the page.
 pub fn parts(client: ProtonClient, page: Option<ApprovalSettings>) -> Result<Parts, McpError> {
     let client = Arc::new(client);
     let mut registry = ToolRegistry::new();
@@ -28,6 +28,8 @@ pub fn parts(client: ProtonClient, page: Option<ApprovalSettings>) -> Result<Par
         hub: Arc::clone(&hub),
         default_from,
     };
-    tools::register_request_send(&mut registry, &Arc::new(desk));
+    let desk = Arc::new(desk);
+    tools::register_mail_status(&mut registry, &desk);
+    tools::register_request_send(&mut registry, &desk);
     Ok((registry, client, Box::new(|routes| with_page(routes, hub))))
 }

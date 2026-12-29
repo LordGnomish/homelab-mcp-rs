@@ -335,6 +335,25 @@ impl House {
         Ok(path)
     }
 
+    /// What became of the mail, by the id in the path of its page.
+    async fn became(&self, page: &str) -> Value {
+        let id = page.rsplit('/').next().unwrap();
+        let call = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "proton_mail_status", "arguments": { "id": id } }
+        });
+        let token = format!("Bearer {MCP_TOKEN}");
+        let head = [
+            ("host", MCP),
+            ("authorization", &token),
+            ("content-type", "application/json"),
+        ];
+        let (_, _, answer) = self.http("POST", "/mcp", &head, &call.to_string()).await;
+        let answer: Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+        serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
     async fn http(
         &self,
         method: &str,
@@ -1048,6 +1067,54 @@ async fn a_no_counts_in_both_steps_and_after_a_restart() {
 }
 
 #[tokio::test]
+async fn a_tool_says_what_became_of_a_mail_without_the_text() {
+    let house = House::new("became").await;
+    let waiting = house.request(short_mail()).await.unwrap();
+    let sent = house.request(short_mail()).await.unwrap();
+    let refused = house.request(short_mail()).await.unwrap();
+    let unsure = house.request(short_mail()).await.unwrap();
+
+    let answer = house.became(&waiting).await;
+    assert_eq!(
+        answer,
+        json!({ "id": waiting.rsplit('/').next().unwrap(), "status": "waiting" })
+    );
+    let text = answer.to_string();
+    assert!(
+        !text.contains("The text.") && !text.contains("ada@example.com") && !text.contains("Hello")
+    );
+
+    house.send(&sent).await;
+    assert_eq!(house.became(&sent).await["status"], "sent");
+
+    let html = house.see(&refused).await;
+    house.press(&refused, "reject", &one_time(&html)).await;
+    assert_eq!(house.became(&refused).await["status"], "not sent");
+
+    house.says(".", LOST);
+    house.send(&unsure).await;
+    assert_eq!(house.became(&unsure).await["status"], "not certain");
+    assert_eq!(house.mails(), 1);
+
+    let call = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "proton_mail_status", "arguments": { "id": "0".repeat(32) } }
+    });
+    let token = format!("Bearer {MCP_TOKEN}");
+    let head = [
+        ("host", MCP),
+        ("authorization", &token),
+        ("content-type", "application/json"),
+    ];
+    let (_, _, answer) = house.http("POST", "/mcp", &head, &call.to_string()).await;
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(answer["result"]["isError"], true);
+    let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("no mail with this id"));
+    assert!(!text.contains("The text."));
+}
+
+#[tokio::test]
 async fn compatible_queue_files_survive_restarts_without_sending() {
     let mut house = House::new("compatible").await;
     let created = SystemTime::now()
@@ -1146,6 +1213,48 @@ async fn without_a_mail_out_the_owner_decides_again_and_otherwise_it_is_not_cert
         ("DATA", "554 5.0.0 no", "Bridge said: 554"),
         ("DATA", endless, "the connection to Bridge broke off"),
         (".", GONE, "does not exist"),
+        // Mapped refusals of Bridge 3.27.3, from internal/services/smtp/errormapper.go on 29 December 2026.
+        // go-smtp of that Bridge writes `554 5.0.0 Error: ` in front of the mapped text.
+        (
+            ".",
+            "554 5.0.0 Error: The sender address is not valid for this account. Check your email client and Proton settings, or choose a different sender address",
+            "sender address",
+        ),
+        (
+            ".",
+            "554 5.0.0 Error: You cannot send from this address: bob@example.com. Check your email client and Bridge settings",
+            "cannot send from this address",
+        ),
+        (
+            ".",
+            "554 5.0.0 Error: The sender or recipient address is not valid. Review the addresses and resend the message",
+            "sender or recipient",
+        ),
+        (
+            ".",
+            "554 5.0.0 Error: This message couldn't be sent because the email client sent a malformed message",
+            "malformed message",
+        ),
+        (
+            ".",
+            "554 5.0.0 Error: This message uses an unsupported message format. Try plain text or HTML",
+            "unsupported message format",
+        ),
+        (
+            ".",
+            "554 5.0.0 Error: Too many failed send attempts. Try again later",
+            "Too many failed send attempts",
+        ),
+        (
+            ".",
+            "554 5.0.0 Error: The account is not available in Bridge. Verify the outgoing server settings in your mail client and try again",
+            "account is not available",
+        ),
+        (
+            ".",
+            "554 5.0.0 Error: No email was sent. One or more addresses do not exist. Correct the recipients and resend the message",
+            "do not exist",
+        ),
     ] {
         let page = house.request(short_mail()).await.unwrap();
         house.says(command, answer);
@@ -1462,13 +1571,13 @@ async fn the_page_has_the_limits_of_the_server_and_an_answer_for_a_wrong_address
 }
 
 #[tokio::test]
-async fn all_nine_tools_take_only_what_they_know() {
+async fn all_ten_tools_take_only_what_they_know() {
     let mut house = House::new("tools").await;
     let (_, port, calls) = spawn_counting_tcp_upstream().await;
     (house.config.bridge_imap_port, house.config.bridge_smtp_port) = (port, port);
     house.start();
     let (tools, ..) = house.parts();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 10);
     assert_all_tools_enforce_schema("proton-mcp", &tools, &calls).await;
     house.request(short_mail()).await.unwrap(); // it only stores the mail
     let mut mail = short_mail();
@@ -1529,7 +1638,7 @@ async fn the_program_has_the_page_only_with_all_its_settings() {
     let (answers, ..) = run_program(program, &env, tool, short_mail()).await;
     let (tools, answer) = answers.expect("it starts");
     let tools = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9, "the same tools as in these tests");
+    assert_eq!(tools.len(), 10, "the same tools as in these tests");
     let link = "https://approve.example.com/approve/";
     assert!(answer.to_string().contains(link));
     // The owner is refused, and the log of the program says why.

@@ -26,7 +26,7 @@ mod tests {
     use std::time::Duration;
 
     use mcp_core::audit::AuditLogger;
-    use mcp_core::protocol::ToolRegistry;
+    use mcp_core::protocol::{JsonRpcRequest, ToolRegistry};
     use mcp_core::server::HealthProbe;
     use mcp_core::test_support::test_certificate;
     use serde_json::{json, Value};
@@ -2167,12 +2167,6 @@ mod tests {
                     "uid_validity": 1,
                 })
             });
-            let draft = json!({
-                "to": ["bob@example.com"],
-                "subject": "s",
-                "body": "b",
-                "drafts_mailbox": name,
-            });
             for (tool, args, field, want) in [
                 ("proton_list_messages", unread.clone(), "count", json!(1)),
                 ("proton_search_messages", unread, "count", json!(1)),
@@ -2180,13 +2174,86 @@ mod tests {
                 ("proton_set_flags", flags, "seen", json!(true)),
                 ("proton_move_message", out, "moved", json!(true)),
                 ("proton_move_message", back, "moved", json!(true)),
-                ("proton_create_draft", draft, "appended", json!(true)),
             ] {
                 let answer = call(&reg, tool, args).await;
                 assert!(answer[field] == want, "{name:?}: {tool}");
             }
-            assert!(state.lock().await.mailboxes[name].len() == 2, "{name:?}");
+            assert!(state.lock().await.mailboxes[name].len() == 1, "{name:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn create_draft_writes_only_into_the_drafts_folder_from_the_settings() {
+        let state = Arc::new(Mutex::new(MockBridgeState::sample()));
+        let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
+        let mut cfg = make_test_config(bridge.port, Some(bridge.cert_sha256), None, false);
+        cfg.drafts_mailbox = "Drafts".to_string();
+        let client =
+            Arc::new(ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap());
+        let mut reg = ToolRegistry::new();
+        tools::register_all(&mut reg, client);
+
+        let schema = reg
+            .get("proton_create_draft")
+            .unwrap()
+            .definition()
+            .input_schema;
+        assert!(schema["properties"].get("drafts_mailbox").is_none());
+        let refused = reg
+            .dispatch(
+                SERVICE_NAME,
+                "0.1.0",
+                JsonRpcRequest {
+                    jsonrpc: "2.0".to_string(),
+                    id: Some(json!(1)),
+                    method: "tools/call".to_string(),
+                    params: Some(json!({
+                        "name": "proton_create_draft",
+                        "arguments": {
+                            "to": ["alice@example.com"],
+                            "subject": "Nope",
+                            "body": "Should not append.",
+                            "drafts_mailbox": "INBOX"
+                        }
+                    })),
+                },
+            )
+            .await
+            .unwrap();
+        let refused = refused.error.expect("drafts_mailbox is refused").message;
+        assert!(refused.contains("drafts_mailbox"), "{refused}");
+        assert!(state.lock().await.mailboxes["INBOX"].len() == 2);
+        assert!(state.lock().await.mailboxes["Drafts"].is_empty());
+
+        let draft = call(
+            &reg,
+            "proton_create_draft",
+            json!({
+                "to": ["alice@example.com"],
+                "subject": "Draft only",
+                "body": "The owner sends this."
+            }),
+        )
+        .await;
+        assert_eq!(draft["appended"], true);
+        assert_eq!(draft["mailbox"], "Drafts");
+        assert_eq!(state.lock().await.mailboxes["Drafts"].len(), 1);
+        assert!(state.lock().await.mailboxes["INBOX"].len() == 2);
+    }
+
+    #[tokio::test]
+    async fn cert_path_works_with_the_certificate_bridge_writes() {
+        let state = Arc::new(Mutex::new(MockBridgeState::sample()));
+        let bridge = spawn_mock_starttls_bridge(Arc::clone(&state)).await;
+        let pem_path =
+            test_artifact_dir().join(format!("proton-bridge-written-{}.pem", std::process::id()));
+        std::fs::write(&pem_path, &bridge.cert_pem).unwrap();
+        // The container reaches Bridge under another name than 127.0.0.1, which is the only name on the certificate.
+        let mut cfg = make_test_config(bridge.port, None, Some(pem_path.clone()), false);
+        cfg.tls_server_name = "localhost".to_string();
+        let client = ProtonClient::from_config(cfg, AuditLogger::new(SERVICE_NAME)).unwrap();
+        assert_eq!(client.check().await, (true, true));
+        let _ = std::fs::remove_file(&pem_path);
     }
 
     #[tokio::test]

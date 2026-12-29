@@ -4,9 +4,9 @@ Production-grade Streamable HTTP MCP server for **Proton Mail Bridge** over pinn
 
 ## Security Model
 
-- **Pinned TLS only**: Requires either `PROTON_BRIDGE_CERT_PATH` (PEM CA/cert exported from Proton Mail Bridge) or `PROTON_BRIDGE_CERT_SHA256` (64-hex leaf SHA-256 fingerprint). Plaintext mode and arbitrary TLS certificate bypass are strictly refused.
-- **Strict loopback enforcement**: Rejects non-loopback `PROTON_BRIDGE_HOST` values unless `PROTON_BRIDGE_ALLOW_NON_LOOPBACK=true` is explicitly set for an isolated container bridge network.
-- **Drafts stay drafts**: `proton_create_draft` validates all RFC 5322 headers (zero CR/LF header injection) and `APPEND`s to `Drafts`. It sends nothing.
+- **Pinned TLS only**: Requires either `PROTON_BRIDGE_CERT_PATH` (the PEM certificate that Proton Mail Bridge writes) or `PROTON_BRIDGE_CERT_SHA256` (64-hex leaf SHA-256 fingerprint). The certificate is pinned by its digest, so it works also when the container reaches Bridge under another name than `127.0.0.1`. Plaintext mode and arbitrary TLS certificate bypass are strictly refused.
+- **Strict loopback enforcement**: Rejects non-loopback `PROTON_BRIDGE_HOST` values unless `PROTON_BRIDGE_ALLOW_NON_LOOPBACK=true` is explicitly set for an isolated container bridge network. `docker-compose.example.yml` reaches Bridge on the host as `host.docker.internal`.
+- **Drafts stay drafts**: `proton_create_draft` validates all RFC 5322 headers (zero CR/LF header injection) and `APPEND`s to the drafts folder from `PROTON_DRAFTS_MAILBOX`. It sends nothing.
 - **Nothing goes out without the owner's yes**: `proton_request_send` only stores a mail. It goes out after two presses on [the approval page](#the-approval-page). Nothing else in this program can send.
 - **UIDVALIDITY checks**: list, search and get return `uid_validity`. Move and flag tools require that value and refuse the write if `SELECT` reports a different one.
 - **Non-destructive organization**: `proton_move_message` verifies destination mailbox existence and uses RFC 6851 `UID MOVE` — never permanent `EXPUNGE`. `proton_move_messages` does the same for up to 500 UIDs and is marked destructive because a large Trash move can lose mail after automatic clean-up.
@@ -14,7 +14,7 @@ Production-grade Streamable HTTP MCP server for **Proton Mail Bridge** over pinn
 - **Read-only by default**: `MCP_READ_ONLY` is on unless it is set to a clear no. In that mode only the 4 read-only tools are listed or callable. `PROTON_READ_ONLY` keeps working for one release.
 - **Untrusted mail text**: Message text is written by strangers. Treat it as untrusted content. Do not share this server's client profile with tools that make changes.
 
-## Tools (8 total, 9 with the approval page)
+## Tools (8 total, 10 with the approval page)
 
 Folder names are written as you see them in Proton Mail, for example `Folders/Übersicht`, in calls and in answers. The server translates them for Bridge. Every folder that `proton_list_mailboxes` shows as `selectable` works in all other tools, also with `%` or `*` in its name or a space at its end.
 
@@ -27,13 +27,14 @@ Sender, receivers, subject and date of a mail are the same in list, search and g
 4. `proton_get_message` — Fetch headers, bounded plain-text body (or stripped HTML fallback), and attachment metadata. In HTML, letters such as `&uuml;` and `&euro;` are decoded. Loads at most the first MiB of the text, attachments stay on the server. The message stays unread. The size of an attachment is calculated and can be a few bytes off. For an attached mail it can be `null`. Returns `uid_validity`.
 
 ### Audited Safe Writes (`readOnlyHint: false`)
-5. `proton_create_draft` — Create validated RFC 5322 draft and `APPEND` to `Drafts`.
+5. `proton_create_draft` — Create validated RFC 5322 draft and `APPEND` to the drafts folder from the settings.
 6. `proton_move_message` — Move message by UID to an existing mailbox (e.g. `Archive`, `Trash`, or a folder). Requires `uid_validity`. `moved` is true only if the message is no longer in the source. A target under `Labels/` only adds the label, the message stays where it is.
 7. `proton_move_messages` — Move 1..500 messages by UID in one call (`UID MOVE` with a compressed UID set). Requires `uid_validity`. `destructiveHint: true`. The answer and the audit line name `moved_uids`, `unmoved_uids` and `unknown_uids`. Unknown means that the server reported an error or did not answer: Bridge may have moved these messages at Proton and shows it only after its next sync. It also means that somebody else moved some of them at the same moment.
 8. `proton_set_flags` — Update `\Seen` (read/unread) and/or `\Flagged` (starred/unstarred) flags. Requires `uid_validity`.
 
-### With the approval page (`readOnlyHint: false`)
-9. `proton_request_send` — Store a mail for the owner and return `id` and `approval_url`. Sends nothing. Each entry in `to`, `cc` and `bcc` has one `address` and an optional `name`. Optional are `from`, `from_name` and up to 5 `attachments` in base64. The whole call may have 256 KB, so the files together about 180 KB.
+### With the approval page
+9. `proton_mail_status` — Say what became of a mail by the `id` that `proton_request_send` returned: `waiting`, `sent`, `not sent` or `not certain`. The answer has no text, no receivers and no subject. (`readOnlyHint: true`)
+10. `proton_request_send` — Store a mail for the owner and return `id` and `approval_url`. Sends nothing. Each entry in `to`, `cc` and `bcc` has one `address` and an optional `name`. Optional are `from`, `from_name` and up to 5 `attachments` in base64. The whole call may have 256 KB, so the files together about 180 KB. (`readOnlyHint: false`)
 
 ## The approval page
 
@@ -96,7 +97,7 @@ The server checks signature, audience, issuer, time and address of every login i
 | `PROTON_BRIDGE_ALLOW_NON_LOOPBACK` | No | `false` | Allow non-loopback Bridge host on isolated container networks |
 | `PROTON_BRIDGE_TLS_MODE` | No | `starttls` | `starttls` (default) or `tls` (implicit IMAPS) |
 | `PROTON_BRIDGE_TLS_SERVER_NAME` | No | `PROTON_BRIDGE_HOST` | TLS SNI server name |
-| `PROTON_BRIDGE_CERT_PATH` | One of cert/sha256 | — | Path to Proton Mail Bridge PEM certificate |
+| `PROTON_BRIDGE_CERT_PATH` | One of cert/sha256 | — | Path to the PEM certificate that Proton Mail Bridge writes |
 | `PROTON_BRIDGE_CERT_SHA256` | One of cert/sha256 | — | 64-hex SHA-256 leaf certificate fingerprint |
 | `PROTON_BRIDGE_USERNAME` | Yes | — | Proton Mail Bridge IMAP username |
 | `PROTON_BRIDGE_PASSWORD` | Yes | — | Proton Mail Bridge generated IMAP password |
