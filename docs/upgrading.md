@@ -23,13 +23,14 @@ Put them next to the other settings of each server, with Docker in `docker-compo
 - **proxmox, hetzner, proton, evcc:** the older names `PROXMOX_READ_ONLY`, `HETZNER_READ_ONLY`, `PROTON_READ_ONLY` and `EVCC_READ_ONLY` work for one more release. If one is set, give it the same value as `MCP_READ_ONLY`, or the server does not start. The old example file sets the first three to `false`.
 - **hetzner:** `HETZNER_PROTECTED_SERVERS` takes ids or names with commas between them. Anything else in it stops the start. These servers can no longer be shut down, rebooted or powered off here.
 - **immich:** needs Immich 3 or later. Update Immich first, with an older one the server does not start.
+- **proton:** `PROTON_BRIDGE_CERT_PATH` needs the certificate of Bridge itself. The one of an authority that has signed it is not enough any more.
 - **`MCP_AUDIT_LOG_FILE`:** if you use it and the server cannot write that file, it refuses every change.
 
 ## 2. Try one server next to the old one
 
 Write down what `git rev-parse --short HEAD` says, you need it to go back. Then run `git pull`.
 
-The old version keeps running on its port. Both talk to your real devices, and the calls here only read. For another server than unifi change the name, the two ports and the call. With the approval page both versions of proton-mcp show the same waiting mails. That is fine, each of them goes out only once.
+The old version keeps running on its port. Both talk to your real devices, and the calls here only read. For another server than unifi change the name, the two ports and the call. If proton-mcp has `network_mode: host`, as in the example, write `-e MCP_PORT=18776` instead of `-p` and the ports. With the approval page both versions of proton-mcp show the same waiting mails. That is fine, each of them goes out only once.
 
 ```bash
 docker compose build unifi-mcp

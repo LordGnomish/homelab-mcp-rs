@@ -271,7 +271,7 @@ pub(crate) fn register_mail_status(reg: &mut ToolRegistry, desk: &Arc<Desk>) {
         reg,
         desk,
         "proton_mail_status",
-        "Say what became of a mail by the id that proton_request_send returned: waiting, sent, not sent or not certain. The answer has no text, no receivers and no subject.",
+        "Say what became of a mail by the id that proton_request_send returned: waiting, sent, not sent or not certain. It is also not certain while it is being sent, for at most five minutes. The answer has no text, no receivers and no subject.",
         json!({
             "type": "object",
             "properties": {

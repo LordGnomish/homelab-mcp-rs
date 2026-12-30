@@ -290,23 +290,23 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    ports:
-      - "127.0.0.1:8776:8776"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+    # Bridge listens only on 127.0.0.1 of its computer, so the container uses the network of that computer. The server
+    # listens only on 127.0.0.1 too. A tunnel in a container needs this line as well, and in Docker Desktop "Enable host
+    # networking" has to be on.
+    network_mode: host
     environment:
-      MCP_BIND_HOST: "0.0.0.0"
+      MCP_BIND_HOST: "127.0.0.1"
       MCP_PORT: "8776"
       MCP_BEARER_TOKEN: "${PROTON_MCP_BEARER_TOKEN}"
       MCP_READ_ONLY: "${MCP_READ_ONLY:-true}"
       MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,proton-mcp.example.com"
-      # Bridge on the host. The container reaches it as host.docker.internal.
-      PROTON_BRIDGE_HOST: "host.docker.internal"
-      PROTON_BRIDGE_ALLOW_NON_LOOPBACK: "true"
+      PROTON_BRIDGE_HOST: "127.0.0.1"
       PROTON_BRIDGE_IMAP_PORT: "${PROTON_BRIDGE_IMAP_PORT:-1143}"
       PROTON_BRIDGE_SMTP_PORT: "${PROTON_BRIDGE_SMTP_PORT:-1025}"
       PROTON_BRIDGE_TLS_MODE: "starttls"
-      PROTON_BRIDGE_CERT_PATH: "/certs/cert.pem"
+      # The fingerprint of Bridge's certificate. This shows it, the value starts behind the "=":
+      # openssl s_client -starttls imap -connect 127.0.0.1:1143 < /dev/null | openssl x509 -noout -fingerprint -sha256
+      PROTON_BRIDGE_CERT_SHA256: "${PROTON_BRIDGE_CERT_SHA256}"
       PROTON_BRIDGE_USERNAME: "${PROTON_BRIDGE_USERNAME}"
       PROTON_BRIDGE_PASSWORD: "${PROTON_BRIDGE_PASSWORD}"
       # The approval page, see crates/proton-mcp/README.md. Without these four in .env there is none.
@@ -317,7 +317,6 @@ services:
       PROTON_APPROVAL_DIR: "${PROTON_APPROVAL_BASE_URL:+/home/nonroot}" # the volume below
     volumes:
       - proton-approval:/home/nonroot
-      - ${PROTON_BRIDGE_CERT_FILE:-./cert.pem}:/certs/cert.pem:ro
     mem_limit: 64m
     cpus: 0.5
 

@@ -184,8 +184,8 @@ fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// Build a hardened `rustls::ClientConfig` that enforces either explicit SHA-256 leaf pinning
-/// or a pinned PEM CA/certificate file. Insecure TLS bypass is strictly refused.
+/// Build a hardened `rustls::ClientConfig` that accepts only the leaf with this SHA-256 digest
+/// or the ones in this PEM file. Insecure TLS bypass is strictly refused.
 pub fn build_tls_client_config(
     cert_path: Option<&Path>,
     cert_sha256: Option<[u8; 32]>,
@@ -210,8 +210,8 @@ pub fn build_tls_client_config(
         }
     }
 
-    // Bridge writes a certificate for 127.0.0.1. A container reaches Bridge under another name, so the leaf is
-    // pinned by its digest, as with PROTON_BRIDGE_CERT_SHA256. The name of the connection does not have to match.
+    // The certificate of Bridge is an authority of its own and names only 127.0.0.1. So it is pinned by its digest, as
+    // with PROTON_BRIDGE_CERT_SHA256, and the name of the connection does not have to match.
     let digests = if let Some(digest) = cert_sha256 {
         vec![digest]
     } else {

@@ -24,7 +24,7 @@ const LIMIT: Duration = Duration::from_secs(120);
 const GREETING: Duration = Duration::from_secs(5);
 
 /// Until the final dot it is certain that nothing went out. After it only Bridge knows, and for Bridge a lost answer of
-/// Proton is an error too. A mapped refusal of Bridge is certain. An answer of its own send path is not.
+/// Proton is an error too. So an error is certain only if it comes from before the one step of Bridge that sends.
 pub(crate) async fn send(
     config: &ProtonConfig,
     tls: Arc<ClientConfig>,
@@ -44,8 +44,9 @@ pub(crate) async fn send(
     }
 }
 
-/// Mapped refusals of Bridge 3.27.3, from `internal/services/smtp/errormapper.go` on 29 December 2026. The line of a
-/// missing receiver was also recorded from that Bridge on 24 December 2026. A lost answer of Proton is not on this list.
+/// Whether Bridge 3.27.3 has stopped before `SendDraft`, its one step that sends. The first eight texts are from
+/// `internal/services/smtp/errormapper.go`, the others are its steps before that one in `smtp.go`, read on 30 December
+/// 2026. `failed to check send hash` is not here, because it speaks of an earlier try of the same mail without an end.
 fn refused(answer: &str) -> bool {
     const CERTAIN: &[&str] = &[
         "No email was sent",
@@ -56,8 +57,25 @@ fn refused(answer: &str) -> bool {
         "This message uses an unsupported message format",
         "Too many failed send attempts",
         "The account is not available in Bridge",
+        "failed to read message",
+        "failed to create parser",
+        "failed to get mail settings",
+        "failed to unlock user keys",
+        "failed to unlock address keys",
+        "failed to get first key",
+        "failed to get sending key",
+        "failed to get public key",
+        "failed to parse message",
+        "smtp: send message: smtp: message too large draft",
+        "smtp: send message: smtp: invalid list of recipients draft",
+        "smtp: send message: failed to create draft",
+        "smtp: send message: failed to create attachments",
+        "smtp: send message: smtp: get recipients",
+        "smtp: send message: failed to create packages",
     ];
-    CERTAIN.iter().any(|text| answer.contains(text))
+    // Bridge's own words come first. Behind them Proton can say anything.
+    let why = answer.strip_prefix("554 5.0.0 Error: ").unwrap_or_default();
+    CERTAIN.iter().any(|text| why.starts_with(text))
 }
 
 /// Connects and waits for the greeting. An error is the reason in words.

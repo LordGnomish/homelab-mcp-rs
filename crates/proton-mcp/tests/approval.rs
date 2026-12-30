@@ -120,6 +120,25 @@ impl Access {
 
 const GONE: &str = "554 5.0.0 Error: No email was sent. The address ada@example.com does not exist. Correct the recipient and resend the message";
 const LOST: &str = "554 5.0.0 Error: smtp: send message: failed to send draft: 422 POST /mail/v4/messages/1: Message has already been sent (Code=15034, Status=422)";
+/// More answers of Bridge 3.27.3, from its steps before the one that sends. Recorded on 30 December 2026, only the web
+/// addresses are shorter. The last six are not recorded, only read in its source (`internal/services/smtp/smtp.go`).
+const BEFORE_THE_SEND: &[&str] = &[
+    "554 5.0.0 Error: failed to read message: smtp: too long a line in input stream",
+    "554 5.0.0 Error: failed to create parser: message: malformed MIME header line: no colon here",
+    "554 5.0.0 Error: failed to parse message: failed to parse message header: failed to parse to: [Error offset=24]: expected ':' for group start",
+    "554 5.0.0 Error: failed to get mail settings: received no response from API: Get \"/mail/v4/settings\": EOF",
+    "554 5.0.0 Error: smtp: send message: smtp: invalid list of recipients draft",
+    "554 5.0.0 Error: smtp: send message: smtp: message too large draft",
+    "554 5.0.0 Error: smtp: send message: failed to create draft: 422 POST /mail/v4/messages: Storage quota exceeded (Code=2011, Status=422)",
+    "554 5.0.0 Error: smtp: send message: failed to create attachments: failed to create attachments: failed to upload attachment: 422 POST /mail/v4/attachments: Too large (Code=2024, Status=422)",
+    "554 5.0.0 Error: smtp: send message: smtp: get recipients: smtp: get send preferences: smtp: lookup recipient public key: failed to get public key for ada@example.com: 500 GET /core/v4/keys: Internal error (Code=0, Status=500)",
+    "554 5.0.0 Error: failed to unlock user keys: no",
+    "554 5.0.0 Error: failed to unlock address keys: no",
+    "554 5.0.0 Error: failed to get first key: no",
+    "554 5.0.0 Error: failed to get sending key: no",
+    "554 5.0.0 Error: failed to get public key: no",
+    "554 5.0.0 Error: smtp: send message: failed to create packages: no",
+];
 
 /// A Bridge that knows one login and one order of commands. Its lines, `GONE` and `LOST` were recorded on 24 December
 /// 2026 from Bridge 3.27.3, with the fake Proton of its own tests behind it. Only the web address in `LOST` is shorter.
@@ -335,8 +354,8 @@ impl House {
         Ok(path)
     }
 
-    /// What became of the mail, by the id in the path of its page.
-    async fn became(&self, page: &str) -> Value {
+    /// The word that the tool has for a mail. Next to it stands only the id, in every state.
+    async fn became(&self, page: &str) -> String {
         let id = page.rsplit('/').next().unwrap();
         let call = json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -351,7 +370,11 @@ impl House {
         let (_, _, answer) = self.http("POST", "/mcp", &head, &call.to_string()).await;
         let answer: Value = serde_json::from_slice(&answer).unwrap();
         assert_eq!(answer["result"]["isError"], false, "{answer}");
-        serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        let answer: Value = serde_json::from_str(text).unwrap();
+        let word = answer["status"].as_str().unwrap().to_string();
+        assert_eq!(answer, json!({ "id": id, "status": word }));
+        word
     }
 
     async fn http(
@@ -1074,27 +1097,31 @@ async fn a_tool_says_what_became_of_a_mail_without_the_text() {
     let refused = house.request(short_mail()).await.unwrap();
     let unsure = house.request(short_mail()).await.unwrap();
 
-    let answer = house.became(&waiting).await;
-    assert_eq!(
-        answer,
-        json!({ "id": waiting.rsplit('/').next().unwrap(), "status": "waiting" })
-    );
-    let text = answer.to_string();
-    assert!(
-        !text.contains("The text.") && !text.contains("ada@example.com") && !text.contains("Hello")
-    );
+    assert_eq!(house.became(&waiting).await, "waiting");
+    house.first_yes(&waiting).await;
+    assert_eq!(house.became(&waiting).await, "waiting");
 
     house.send(&sent).await;
-    assert_eq!(house.became(&sent).await["status"], "sent");
+    assert_eq!(house.became(&sent).await, "sent");
 
     let html = house.see(&refused).await;
     house.press(&refused, "reject", &one_time(&html)).await;
-    assert_eq!(house.became(&refused).await["status"], "not sent");
+    assert_eq!(house.became(&refused).await, "not sent");
 
     house.says(".", LOST);
     house.send(&unsure).await;
-    assert_eq!(house.became(&unsure).await["status"], "not certain");
+    assert_eq!(house.became(&unsure).await, "not certain");
     assert_eq!(house.mails(), 1);
+
+    // A certain no: the mail waits again, and the reason, which names a receiver, stays on the page.
+    house.says(".", GONE);
+    house.send(&waiting).await;
+    assert_eq!(house.became(&waiting).await, "waiting");
+    // Bridge is still at work.
+    house.says(".", "...");
+    let value = one_time(&house.first_yes(&waiting).await);
+    house.press(&waiting, "confirm", &value).await;
+    assert_eq!(house.became(&waiting).await, "not certain");
 
     let call = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -1198,6 +1225,8 @@ async fn compatible_queue_files_survive_restarts_without_sending() {
 async fn without_a_mail_out_the_owner_decides_again_and_otherwise_it_is_not_certain() {
     let mut house = House::new("results").await;
     let endless: &str = "354 ".repeat(1_000).leak();
+    let steps = BEFORE_THE_SEND.iter();
+    let steps = steps.map(|answer| (".", *answer, &answer[..40]));
     for (command, answer, reason) in [
         ("EHLO", "421 4.3.0 not now", "not now"),
         ("STARTTLS", "454 4.7.0 no", "no"),
@@ -1255,7 +1284,10 @@ async fn without_a_mail_out_the_owner_decides_again_and_otherwise_it_is_not_cert
             "554 5.0.0 Error: No email was sent. One or more addresses do not exist. Correct the recipients and resend the message",
             "do not exist",
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(steps)
+    {
         let page = house.request(short_mail()).await.unwrap();
         house.says(command, answer);
         let before = one_time(&house.see(&page).await);
@@ -1287,6 +1319,9 @@ async fn without_a_mail_out_the_owner_decides_again_and_otherwise_it_is_not_cert
         "354 go",
         "nonsense",
         "554 5.0.0 The email was sent",
+        "554 5.0.0 Error: failed to check send hash: failed to wait for message to be sent: context deadline exceeded",
+        // Behind the step that sends, Proton may use any words. These are invented.
+        "554 5.0.0 Error: smtp: send message: failed to send draft: 422 POST /mail/v4/messages/1: No email was sent (Code=2001, Status=422)",
     ] {
         let page = house.request(short_mail()).await.unwrap();
         house.says(".", answer);
@@ -1397,6 +1432,7 @@ async fn after_thirty_minutes_nothing_goes_out() {
     older(&house, 30 * 60);
     house.start();
     house.press(&page, "confirm", &second).await;
+    assert_eq!(house.became(&page).await, "not sent");
     let html = house.see(&page).await;
     assert!(title(&html) == "Nothing was sent" && html.contains("The time to decide is over."));
     assert!(house.mails() == 0 && !house.is_on_the_disk());
@@ -1633,6 +1669,11 @@ async fn the_program_has_the_page_only_with_all_its_settings() {
     ];
     let tool = "proton_request_send";
     assert_program_obeys_write_switch(program, &settings, Some(tool)).await;
+    let id = json!({ "id": "0".repeat(32) });
+    let (answers, ..) = run_program(program, &settings, "proton_mail_status", id).await;
+    let (tools, answer) = answers.expect("it starts");
+    let tools = tools["result"]["tools"].as_array().unwrap().len();
+    assert!(tools == 5 && answer.to_string().contains("no mail with this id"));
     let mut env = settings.to_vec();
     env.push(("MCP_READ_ONLY", "false"));
     let (answers, ..) = run_program(program, &env, tool, short_mail()).await;
