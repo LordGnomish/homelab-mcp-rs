@@ -25,14 +25,15 @@ pub async fn update(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
     let reason = reason(&args)?;
     let site = site_ref_param(&client, &args)?;
     let look = async {
-        let asked = asked_settings(&client, &site, &args).await?;
+        let networks = networks(&client, &site, &args).await?;
+        let asked = asked_settings(&client, &site, &args, &networks).await?;
         // The devices come last: what somebody else changes after this read is lost with the write.
         let devices = list_devices(&client, &site).await?;
         let device = pick_device(devices.clone(), req_str(&args, "device_name_or_mac")?)?;
         let before = port_settings(&device)?;
-        Ok((asked, devices, device, before))
+        Ok((networks, asked, devices, device, before))
     };
-    let (asked, devices, device, before) = look.await.map_err(McpError::before_write)?;
+    let (networks, asked, devices, device, before) = look.await.map_err(McpError::before_write)?;
 
     let mut wanted = before.clone();
     let place = before.iter().position(|port| port["port_idx"] == number);
@@ -45,9 +46,7 @@ pub async fn update(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
         wanted[place][field] = value.clone();
     }
     if asked.get("tagged_networkconf_ids").is_some() {
-        finish_custom(&client, &site, &mut wanted[place])
-            .await
-            .map_err(McpError::before_write)?;
+        finish_custom(&networks, &mut wanted[place]).map_err(McpError::before_write)?;
     }
     let new = &wanted[place];
 
@@ -63,7 +62,7 @@ pub async fn update(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
         );
         return Err(no);
     }
-    if *new == unchanged {
+    if differences(&wanted[place..=place], &[unchanged]).is_empty() {
         return Err(McpError::Validation(format!(
             "nothing to change: port {number} is already as asked, or the call names no setting"
         )));
@@ -92,26 +91,32 @@ pub async fn update(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
     }))
 }
 
+/// The networks of the site, if the call names one. One read serves for all of them.
+async fn networks(client: &UniFiClient, site: &str, args: &Value) -> Result<Vec<Value>, McpError> {
+    let named = ["native_vlan_id", "native_network_id", "tagged_network_ids"];
+    if named.iter().all(|name| args[*name].is_null()) {
+        return Ok(Vec::new());
+    }
+    older_list(client, site, "rest/networkconf", "networks").await
+}
+
 /// The settings that the call names, with the names of the gateway.
-async fn asked_settings(client: &UniFiClient, site: &str, args: &Value) -> Result<Value, McpError> {
+async fn asked_settings(
+    client: &UniFiClient,
+    site: &str,
+    args: &Value,
+    networks: &[Value],
+) -> Result<Value, McpError> {
     let mut asked = json!({});
     let vlan = opt_i64(args, "native_vlan_id")?;
     let id = opt_str(args, "native_network_id")?;
     if vlan.is_some() || id.is_some() {
-        let mut lans = lan_networks(client, site).await?;
-        lans.retain(|network| {
-            vlan.is_none_or(|vlan| vlan_of(network) == Some(vlan))
-                // `list_networks` shows the id that stands here as `external_id`.
-                && id.is_none_or(|id| network["_id"] == id || network["external_id"] == id)
+        let named = json!({ "native_vlan_id": vlan, "native_network_id": id });
+        let lan = one_lan(networks, &named.to_string(), |lan| {
+            vlan.is_none_or(|vlan| vlan_of(lan) == Some(vlan))
+                && id.is_none_or(|id| has_id(lan, id))
         });
-        let [lan] = &lans[..] else {
-            let named = json!({ "native_vlan_id": vlan, "native_network_id": id });
-            return Err(McpError::NotFound(format!(
-                "{} LANs fit {named}, it has to be exactly one. list_port_profiles shows them",
-                lans.len()
-            )));
-        };
-        asked["native_networkconf_id"] = lan["_id"].clone();
+        asked["native_networkconf_id"] = json!(lan?);
     }
     let tagged = opt_str_list(args, "tagged_network_ids")?;
     let forward = opt_str(args, "forward")?;
@@ -132,7 +137,7 @@ async fn asked_settings(client: &UniFiClient, site: &str, args: &Value) -> Resul
                 "tagged_network_ids goes with tagged_vlan_mgmt=custom".to_string(),
             ));
         }
-        asked["tagged_networkconf_ids"] = json!(tagged_ids(client, site, ids).await?);
+        asked["tagged_networkconf_ids"] = json!(tagged_ids(networks, ids)?);
     }
     if let Some(id) = opt_str(args, "port_profile_id")? {
         let profiles = older_list(client, site, "rest/portconf", "port profiles").await?;
@@ -159,79 +164,91 @@ fn is_lan(network: &Value) -> bool {
     ["corporate", "guest", "vlan-only"].contains(&network["purpose"].as_str().unwrap_or(""))
 }
 
-async fn lan_networks(client: &UniFiClient, site: &str) -> Result<Vec<Value>, McpError> {
-    let mut lans = older_list(client, site, "rest/networkconf", "networks").await?;
-    lans.retain(is_lan);
-    Ok(lans)
+/// `list_networks` shows the id that stands here as `external_id`.
+fn has_id(network: &Value, id: &str) -> bool {
+    network["_id"] == id || network["external_id"] == id
 }
 
-/// Each id names exactly one LAN. `list_networks` shows the id that stands here as `external_id`.
-async fn tagged_ids(
-    client: &UniFiClient,
-    site: &str,
-    ids: Vec<String>,
-) -> Result<Vec<String>, McpError> {
+fn id_of(network: &Value) -> Result<&str, McpError> {
+    let id = network["_id"].as_str().filter(|id| !id.is_empty());
+    id.ok_or_else(|| upstream("the gateway lists a network without an id".to_string()))
+}
+
+/// The id of the one LAN that fits.
+fn one_lan<'a>(
+    networks: &'a [Value],
+    named: &str,
+    fits: impl Fn(&Value) -> bool,
+) -> Result<&'a str, McpError> {
+    let lans = networks.iter().filter(|network| is_lan(network));
+    let lans: Vec<&Value> = lans.filter(|lan| fits(lan)).collect();
+    let [lan] = lans[..] else {
+        return Err(McpError::NotFound(format!(
+            "{} LANs fit {named}, it has to be exactly one. list_port_profiles shows them",
+            lans.len()
+        )));
+    };
+    id_of(lan)
+}
+
+/// Each id names exactly one LAN.
+fn tagged_ids(networks: &[Value], ids: Vec<String>) -> Result<Vec<&str>, McpError> {
     if ids.len() > 200 {
         return Err(McpError::Validation(
             "tagged_network_ids has at most 200 entries".to_string(),
         ));
     }
-    let lans = lan_networks(client, site).await?;
     let mut tagged = Vec::new();
     for id in ids {
         let id = validate_id(&id, "tagged_network_ids")?;
-        let found: Vec<&Value> = lans
-            .iter()
-            .filter(|network| network["_id"] == id || network["external_id"] == id)
-            .collect();
-        let [lan] = found[..] else {
-            return Err(McpError::NotFound(format!(
-                "{} LANs fit tagged_network_ids {id}, it has to be exactly one. list_networks shows them",
-                found.len()
-            )));
-        };
-        let lan_id = lan["_id"]
-            .as_str()
-            .ok_or_else(|| McpError::Upstream {
-                status: 502,
-                message: "a LAN has no id".to_string(),
-            })?
-            .to_string();
-        if !tagged.contains(&lan_id) {
-            tagged.push(lan_id);
+        let named = format!("tagged_network_ids {id}");
+        let lan = one_lan(networks, &named, |lan| has_id(lan, &id))?;
+        if !tagged.contains(&lan) {
+            tagged.push(lan);
         }
     }
     Ok(tagged)
 }
 
-/// `custom` tags every LAN that is not excluded. The native network stays untagged and cannot be
-/// excluded. The gateway keeps `excluded_networkconf_ids`; `tagged_networkconf_ids` is the list
-/// that go-unifi v1.44.0 of 3 December 2026 names for UniFi Network 10.6.109.
-async fn finish_custom(client: &UniFiClient, site: &str, new: &mut Value) -> Result<(), McpError> {
-    let tagged: Vec<String> = new["tagged_networkconf_ids"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|id| id.as_str().map(str::to_string))
-        .collect();
-    let Some(native) = new["native_networkconf_id"].as_str().map(str::to_string) else {
+/// The ids of all LANs. A network of a kind that is not known here counts as a no: nobody could say
+/// whether the port tags it.
+fn lan_ids(networks: &[Value]) -> Result<Vec<&str>, McpError> {
+    let others = ["remote-user-vpn", "site-vpn", "vpn-client", "wan"];
+    let mut ids = Vec::new();
+    for network in networks {
+        if is_lan(network) {
+            ids.push(id_of(network)?);
+        } else if !others.contains(&network["purpose"].as_str().unwrap_or("")) {
+            return Err(upstream(
+                "the gateway lists a kind of network that is not known here".to_string(),
+            ));
+        }
+    }
+    Ok(ids)
+}
+
+/// `custom` tags every LAN that is not excluded, so all others are named. The native one stays
+/// untagged. go-unifi v1.44.0 of 3 December 2026 has both lists, the excluded one decides.
+fn finish_custom(networks: &[Value], new: &mut Value) -> Result<(), McpError> {
+    let mut excluded = lan_ids(networks)?;
+    let native = new["native_networkconf_id"].clone();
+    let count = excluded.len();
+    excluded.retain(|id| native != *id);
+    if excluded.len() == count {
         return Err(McpError::Validation(format!(
-            "port {} needs a native network before tagged networks can be set",
+            "port {} has no native network that the gateway lists. Name one, it stays untagged",
             new["port_idx"]
         )));
-    };
-    if tagged.iter().any(|id| id == &native) {
+    }
+    let tagged = new["tagged_networkconf_ids"].clone();
+    let tagged: Vec<&Value> = tagged.as_array().into_iter().flatten().collect();
+    if tagged.contains(&&native) {
         return Err(McpError::Validation(
             "the native network stays untagged, leave it out of tagged_network_ids".to_string(),
         ));
     }
-    let mut excluded: Vec<String> = lan_networks(client, site)
-        .await?
-        .into_iter()
-        .filter_map(|lan| lan["_id"].as_str().map(str::to_string))
-        .filter(|id| id != &native && !tagged.contains(id))
-        .collect();
-    excluded.sort();
+    excluded.retain(|id| !tagged.iter().any(|tagged| *tagged == id));
+    excluded.sort_unstable();
     new["forward"] = json!("customize");
     new["tagged_vlan_mgmt"] = json!("custom");
     new["excluded_networkconf_ids"] = json!(excluded);
@@ -275,7 +292,7 @@ fn refusal(device: &Value, devices: &[Value], new: &Value, confirmed: bool) -> O
             "port {number} is the uplink of this switch, that needs confirm_uplink=true"
         ));
     }
-    if let Some(no) = hangs(device, devices, new, confirmed) {
+    if let Some(no) = hangs(device, devices, number, confirmed) {
         return Some(no);
     }
     // The web page of the gateway stores one or the other, never both.
@@ -292,84 +309,73 @@ fn refusal(device: &Value, devices: &[Value], new: &Value, confirmed: bool) -> O
     })
 }
 
-/// A switch or an access point on this port, or on a member of its aggregate. The device record
-/// lists them in `downlink_table`. What is not known counts as a no.
-fn hangs(device: &Value, devices: &[Value], new: &Value, confirmed: bool) -> Option<String> {
-    let Some(number) = new["port_idx"].as_i64() else {
-        return Some("the switch does not say what hangs on this port".to_string());
+/// Whether another UniFi device hangs on this port, or on a member of its aggregate: the switch lists
+/// it in `downlink_table`, or the device names the port as its uplink. What is not known counts as a
+/// no.
+fn hangs(device: &Value, devices: &[Value], number: &Value, confirmed: bool) -> Option<String> {
+    let unknown = Some(format!(
+        "the switch does not say what hangs on port {number}"
+    ));
+    let (Some(ports), Some(downlinks)) = (
+        with_members(device, number),
+        device["downlink_table"].as_array(),
+    ) else {
+        return unknown;
     };
-    let Some(downlinks) = device["downlink_table"].as_array() else {
-        return Some(format!(
-            "the switch does not say what hangs on port {number}"
-        ));
+    if !device["mac"].is_string() || downlinks.iter().any(|entry| !entry["port_idx"].is_i64()) {
+        return unknown;
+    }
+    let here = |port: &Value| ports.contains(&port);
+    let same = |a: &Value, b: &Value| match (a.as_str(), b.as_str()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
     };
-    let ports = ports_of(device, number);
-    for entry in downlinks {
-        let Some(port) = entry["port_idx"].as_i64() else {
-            return Some(format!(
-                "the switch does not say what hangs on port {number}"
-            ));
-        };
-        if !ports.contains(&port) {
+    let mut kinds = Vec::new();
+    for entry in downlinks.iter().filter(|entry| here(&entry["port_idx"])) {
+        let other = devices
+            .iter()
+            .find(|other| same(&other["mac"], &entry["mac"]));
+        kinds.push(other.map_or(&Value::Null, |other| &other["type"]));
+    }
+    for other in devices {
+        let uplink = &other["uplink"];
+        if !same(&uplink["uplink_mac"], &device["mac"]) {
             continue;
         }
-        let Some(mac) = entry["mac"].as_str().filter(|mac| !mac.is_empty()) else {
-            return Some(format!(
-                "the switch does not say what hangs on port {number}"
-            ));
-        };
-        let found: Vec<&Value> = devices
+        let listed = downlinks
             .iter()
-            .filter(|other| {
-                other["mac"]
-                    .as_str()
-                    .is_some_and(|other| other.eq_ignore_ascii_case(mac))
-            })
-            .collect();
-        let [other] = found[..] else {
-            if found.is_empty() {
-                continue;
-            }
-            return Some(format!(
-                "the switch does not say what hangs on port {number}"
-            ));
-        };
-        let kind = match other["type"].as_str() {
-            Some("usw") => "switch",
-            Some("uap") => "access point",
-            Some(_) => continue,
-            None => {
-                return Some(format!(
-                    "the switch does not say what hangs on port {number}"
-                ));
-            }
-        };
-        if !confirmed {
-            return Some(format!(
-                "port {number} has a {kind} on it, that needs confirm_uplink=true"
-            ));
+            .any(|entry| same(&entry["mac"], &other["mac"]));
+        if here(&uplink["uplink_remote_port"]) {
+            kinds.push(&other["type"]);
+        } else if !uplink["uplink_remote_port"].is_i64() && !listed {
+            return unknown;
         }
     }
-    None
+    let kind = match kinds.first()?.as_str() {
+        Some("usw") => "switch",
+        Some("uap") => "access point",
+        _ => "UniFi device",
+    };
+    (!confirmed)
+        .then(|| format!("port {number} has another {kind} on it, that needs confirm_uplink=true"))
 }
 
-/// The port itself, and the members of its aggregate when it is the lead.
-fn ports_of(device: &Value, number: i64) -> Vec<i64> {
+/// The port and the members of its aggregate, as its table and its settings name them. `None` if one
+/// of them is no number.
+fn with_members<'a>(device: &'a Value, number: &'a Value) -> Option<Vec<&'a Value>> {
     let mut ports = vec![number];
-    let overrides = device["port_overrides"].as_array().into_iter().flatten();
-    if let Some(port) = overrides
-        .into_iter()
-        .find(|port| port["port_idx"] == number)
-    {
-        for member in port["aggregate_members"].as_array().into_iter().flatten() {
-            if let Some(member) = member.as_i64() {
-                if !ports.contains(&member) {
-                    ports.push(member);
-                }
-            }
+    for port in device["port_table"].as_array().into_iter().flatten() {
+        if port["aggregated_by"] == *number {
+            ports.push(&port["port_idx"]);
         }
     }
-    ports
+    for port in device["port_overrides"].as_array().into_iter().flatten() {
+        let members = &port["aggregate_members"];
+        if port["port_idx"] == *number && !members.is_null() {
+            ports.extend(members.as_array()?);
+        }
+    }
+    ports.iter().all(|port| port.is_i64()).then_some(ports)
 }
 
 fn port_settings(device: &Value) -> Result<Vec<Value>, McpError> {
@@ -432,8 +438,9 @@ fn differences(sent: &[Value], stored: &[Value]) -> Vec<String> {
         };
         for (field, value) in port.as_object().into_iter().flatten() {
             let now = &same_port[field];
-            // The stored form of a custom port is the excluded list, as in the answers of this crate.
-            if field == "tagged_networkconf_ids" && is_empty(now) {
+            // The excluded list says the same, and it is compared too.
+            let said = !port["excluded_networkconf_ids"].is_null();
+            if field == "tagged_networkconf_ids" && is_empty(now) && said {
                 continue;
             }
             if value != now && !(is_empty(value) && is_empty(now)) {
