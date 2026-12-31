@@ -1,6 +1,6 @@
 # Architect review of `main`, 28 December 2026
 
-This is the list of open work now. It takes the place of the list of 23 December: R1 to R23, R25 to R28, R30 and R33 are done. The old file stays, because it says why each item was needed.
+This is the list of open work now. It takes the place of the list of 23 December: R1 to R23, R25 to R28, R30, R32 and R33 are done. The old file stays, because it says why each item was needed.
 
 "Run" means the behaviour was reproduced with a real program or a local fake. "Read" means code and vendor documentation only.
 
@@ -11,18 +11,9 @@ Fourteen pull requests came to `main` on 26 December without a verdict. They wer
 
 Work through the items in order. One item is one pull request. The rules are in `AGENTS.md`.
 
+From now on the servers get what keeps them right and safe, and nothing new. So R29, R24 and R34 come next, and what was only tidying up has left R34. The items under "Waiting" are taken up only if the architect says so.
+
 ## Open items
-
-### R32. Proton Mail: what became of a mail (run)
-
-- **Where:** `crates/proton-mcp`, `crates/mcp-core/src/approval`, `docker-compose.example.yml`.
-- **Must:**
-  - A tool says what became of a mail by its id: waiting, sent, not sent or not certain, without the text.
-  - Every refusal of Bridge that is certain leads to "nothing was sent", for example a sender that is no address of the account.
-  - `proton_create_draft` writes only into the drafts folder from the settings, so its input `drafts_mailbox` goes.
-  - `PROTON_BRIDGE_CERT_PATH` works with the certificate that Bridge writes. The compose example shows a Bridge that the container can reach.
-- **Only if the form of the queue file changes:** a test starts the new version with a file of the old one, and the old version with a file of the new one. Nothing goes out by itself. A stored file of today is in the tests already. Files that the server does not know stay where they are and never stop the start.
-- **Done when:** there is one test per point, and the compose example starts with the fake Bridge of the tests.
 
 ### R29. UniFi: a port that carries another device (read)
 
@@ -36,21 +27,30 @@ Work through the items in order. One item is one pull request. The rules are in 
 - **Must:** an input `connection_states`. Without it a BLOCK or REJECT policy covers every state and can also stop replies, so the answer says which states the policy covers.
 - **Done when:** the field is in the body in the published form, and the policy that is read back is compared with it.
 
+### R34. Builds and the secret scan, the rest of R20 (read)
+
+- **Where:** `docker/Dockerfile`, `.github/workflows/ci.yml`, `.github/workflows/security.yml`.
+- **Must:**
+  - Every build and every test uses `--locked`.
+  - The secret scan also reads merge commits, and it is red if git gave it nothing to read.
+- **Done when:** a changed version in `Cargo.toml` without its `Cargo.lock` stops each build, and an invented secret in a merge commit turns the scan red.
+
+## Waiting
+
 ### R31. Paperless: three limits (read)
 
 - **Where:** `crates/paperless-mcp/src`.
 - **Must:** the order by `correspondent` works, Paperless calls it `correspondent__name`. A title has at most 128 characters, and an archive number ends at 4294967295.
 - **Done when:** each of the three has one line in a test.
 
-### R34. Builds and documents, the rest of R20 (read)
+### R35. Proton Mail: three small things (run)
 
-- **Where:** `docker/Dockerfile`, `.github/workflows/ci.yml`, `.github/workflows/security.yml`, `crates/r3-read-only-table`, and the `Cargo.toml` of the servers.
+- **Where:** `crates/proton-mcp/src/config.rs`, `crates/proton-mcp/README.md`.
 - **Must:**
-  - Every build and every test uses `--locked`.
-  - The secret scan also reads merge commits, and it is red if git gave it nothing to read.
-  - The crate `r3-read-only-table` gets a name that fits both of its tables. The part that `tests/write_switch.rs` of the servers already checks with the real programs goes.
-  - What nothing uses goes: `validate_storage_name`, `validate_ipv4_or_cidr`, `validate_event_type`, and the dependency lines (`serde`, `tracing`, `tracing-subscriber`) that their crates do not use.
-- **Done when:** a changed version in `Cargo.toml` without its `Cargo.lock` stops each build, and an invented secret in a merge commit turns the scan red.
+  - A file in `PROTON_BRIDGE_CERT_PATH` that holds no real certificate stops the start, and the error names the file.
+  - The README says what happens after "You cannot send from this address": a second yes within 30 minutes takes 90 seconds and ends as "not certain", because Bridge still waits for its own first try. Nothing goes out.
+  - The compose test shows that the container also reaches the SMTP port of the example.
+- **Done when:** a test starts the server with a PEM block that is no certificate.
 
 ## By hand, now and then
 
