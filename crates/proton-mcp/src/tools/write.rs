@@ -55,10 +55,6 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
                 "in_reply_to": {
                     "type": "string",
                     "description": "Optional RFC 5322 Message-ID (<id@domain>) when drafting a reply"
-                },
-                "drafts_mailbox": {
-                    "type": "string",
-                    "description": "Optional Drafts mailbox override (default: Drafts)"
                 }
             },
             "required": ["to", "subject", "body"]
@@ -90,10 +86,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
                     Some(v) => Some(validate_message_id("in_reply_to", v)?),
                     None => None,
                 };
-                let drafts_mailbox = match opt_str(&args, "drafts_mailbox")? {
-                    Some(v) => validate_mailbox(v)?,
-                    None => c.drafts_mailbox().to_string(),
-                };
+                let drafts_mailbox = c.drafts_mailbox().to_string();
 
                 let result = c
                     .create_draft(DraftRequest {
@@ -270,6 +263,38 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<ProtonClient>) {
 pub(crate) struct Desk {
     pub hub: Arc<ApprovalHub>,
     pub default_from: Option<String>,
+}
+
+/// What became of a mail that waits, or waited, for the owner. It does not show the text.
+pub(crate) fn register_mail_status(reg: &mut ToolRegistry, desk: &Arc<Desk>) {
+    register_tool(
+        reg,
+        desk,
+        "proton_mail_status",
+        "Say what became of a mail by the id that proton_request_send returned: waiting, sent, not sent or not certain. It is also not certain while it is being sent, for at most five minutes. The answer has no text, no receivers and no subject.",
+        json!({
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": "The id returned by proton_request_send"
+                }
+            },
+            "required": ["id"]
+        }),
+        ToolAnnotations::read_only(),
+        |desk, args| {
+            Box::pin(async move {
+                let id = req_str(&args, "id")?;
+                if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(McpError::Validation(
+                        "'id' is the 32-character id of a mail".to_string(),
+                    ));
+                }
+                desk.hub.became(id.to_string()).await
+            })
+        },
+    );
 }
 
 /// The only tool that has to do with sending. It stores a mail for the owner.

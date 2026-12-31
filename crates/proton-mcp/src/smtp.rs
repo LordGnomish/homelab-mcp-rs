@@ -24,7 +24,7 @@ const LIMIT: Duration = Duration::from_secs(120);
 const GREETING: Duration = Duration::from_secs(5);
 
 /// Until the final dot it is certain that nothing went out. After it only Bridge knows, and for Bridge a lost answer of
-/// Proton is an error too. So an error is certain only if it says that no mail was sent.
+/// Proton is an error too. So an error is certain only if it comes from before the one step of Bridge that sends.
 pub(crate) async fn send(
     config: &ProtonConfig,
     tls: Arc<ClientConfig>,
@@ -35,15 +35,47 @@ pub(crate) async fn send(
     let mut bridge = ready.unwrap_or_else(slow).map_err(McpError::NotSent)?;
     match timeout(LIMIT, say(&mut bridge, ".\r\n")).await {
         Ok(Ok(answer)) if answer.starts_with("250") => Ok(()),
-        Ok(Ok(answer)) if answer.contains("No email was sent") => {
-            Err(McpError::NotSent(said(&answer)))
-        }
+        Ok(Ok(answer)) if refused(&answer) => Err(McpError::NotSent(said(&answer))),
         Ok(Ok(answer)) => Err(McpError::Internal(said(&answer))),
         Ok(Err(e)) => Err(McpError::Internal(broken(e))),
         Err(_) => Err(McpError::Internal(
             "Bridge did not answer at the end".to_string(),
         )),
     }
+}
+
+/// Whether Bridge 3.27.3 has stopped before `SendDraft`, its one step that sends. The first eight texts are from
+/// `internal/services/smtp/errormapper.go`, the others are its steps before that one in `smtp.go`, read on 30 December
+/// 2026. `failed to check send hash` is not here, because it speaks of an earlier try of the same mail without an end.
+fn refused(answer: &str) -> bool {
+    const CERTAIN: &[&str] = &[
+        "No email was sent",
+        "The sender address is not valid for this account",
+        "You cannot send from this address",
+        "The sender or recipient address is not valid",
+        "This message couldn't be sent because the email client sent a malformed message",
+        "This message uses an unsupported message format",
+        "Too many failed send attempts",
+        "The account is not available in Bridge",
+        "failed to read message",
+        "failed to create parser",
+        "failed to get mail settings",
+        "failed to unlock user keys",
+        "failed to unlock address keys",
+        "failed to get first key",
+        "failed to get sending key",
+        "failed to get public key",
+        "failed to parse message",
+        "smtp: send message: smtp: message too large draft",
+        "smtp: send message: smtp: invalid list of recipients draft",
+        "smtp: send message: failed to create draft",
+        "smtp: send message: failed to create attachments",
+        "smtp: send message: smtp: get recipients",
+        "smtp: send message: failed to create packages",
+    ];
+    // Bridge's own words come first. Behind them Proton can say anything.
+    let why = answer.strip_prefix("554 5.0.0 Error: ").unwrap_or_default();
+    CERTAIN.iter().any(|text| why.starts_with(text))
 }
 
 /// Connects and waits for the greeting. An error is the reason in words.
@@ -117,8 +149,11 @@ fn said(answer: &str) -> String {
     format!("Bridge said: {answer}")
 }
 
-fn broken(_: io::Error) -> String {
-    "the connection to Bridge broke off".to_string()
+fn broken(e: io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::InvalidData => format!("Bridge gave an answer that is not SMTP: {e}"),
+        _ => "the connection to Bridge broke off".to_string(),
+    }
 }
 
 async fn write<S>(bridge: &mut BufReader<S>, text: &str) -> io::Result<()>
@@ -129,20 +164,44 @@ where
     bridge.get_mut().flush().await
 }
 
-/// Writes one line and returns the last line of the answer.
+/// Writes one line and returns the last line of the answer. Every line has to be SMTP, with the same code. Otherwise the
+/// answer says nothing for certain, also if its last line looks good.
 async fn say<S>(bridge: &mut BufReader<S>, line: &str) -> io::Result<String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     write(bridge, line).await?;
+    let mut first = None;
     loop {
         let mut answer = String::new();
         bridge.take(2_000).read_line(&mut answer).await?;
         if !answer.ends_with('\n') {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        if answer.as_bytes().get(3) != Some(&b'-') {
-            return Ok(answer.trim_end().to_string());
+        let text = answer.trim_end();
+        match reply(&answer) {
+            Some((code, last)) if *first.get_or_insert(code) == code => {
+                if last {
+                    return Ok(text.to_string());
+                }
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, text)),
         }
+    }
+}
+
+/// The code of one line of an answer, and whether it is the last line. `None` if the line is not as in section 4.2 of
+/// RFC 5321. Letters outside of ASCII are fine, as in RFC 6531.
+fn reply(line: &str) -> Option<([u8; 3], bool)> {
+    let line = line.strip_suffix("\r\n")?;
+    let (&code, rest) = line.as_bytes().split_first_chunk()?;
+    let number = matches!(code, [b'2'..=b'5', b'0'..=b'5', b'0'..=b'9']);
+    if !number || line.contains(|c: char| c.is_control() && c != '\t') {
+        return None;
+    }
+    match rest.first() {
+        None | Some(b' ') => Some((code, true)),
+        Some(b'-') => Some((code, false)),
+        Some(_) => None,
     }
 }

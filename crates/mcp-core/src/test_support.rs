@@ -765,7 +765,8 @@ pub fn openssl(args: &[&str]) -> Vec<u8> {
     run.stdout
 }
 
-/// A new certificate for 127.0.0.1, like the one that Bridge makes for itself.
+/// A new certificate in the form of Bridge 3.27.3 (`NewTLSTemplate` in its `internal/certs/tls.go`, read on 30 December
+/// 2026): it is an authority of its own, and 127.0.0.1 is its only name.
 pub struct TestCertificate {
     pub pem: String,
     pub sha256: [u8; 32],
@@ -788,13 +789,13 @@ pub fn test_certificate() -> TestCertificate {
         "-subj",
         "/CN=127.0.0.1",
         "-addext",
-        "subjectAltName=IP:127.0.0.1,DNS:localhost",
+        "subjectAltName=IP:127.0.0.1",
         "-addext",
-        "basicConstraints=critical,CA:FALSE",
+        "basicConstraints=critical,CA:TRUE",
         "-addext",
-        "keyUsage=critical,digitalSignature",
+        "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign",
         "-addext",
-        "extendedKeyUsage=serverAuth",
+        "extendedKeyUsage=serverAuth,clientAuth",
     ]);
     let certificate = CertificateDer::from_pem_slice(&both).unwrap();
     let key = PrivateKeyDer::from_pem_slice(&both).unwrap();
@@ -858,7 +859,8 @@ pub async fn run_program(
     (answers, output.status.code(), log)
 }
 
-async fn ask(address: &str, method: &str, params: Value) -> Value {
+/// Asks a server whose token is `example-token`.
+pub async fn ask(address: &str, method: &str, params: Value) -> Value {
     let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
     let req = reqwest::Client::builder()
         .no_proxy()

@@ -19,7 +19,7 @@ Dual-licensed under **MIT** and **Apache-2.0**.
 | `immich-mcp` | `8772` | **8** by default (10 if `MCP_READ_ONLY=false`: 8 RO + 2 audited writes) | Immich 3 or later (checked at the start and by `/healthz`), `x-api-key` auth, strict UUID validation, smart/metadata search, audited album creation & asset assignment |
 | `metrics-mcp` | `8773` | **7** (strictly read-only) | Prometheus/VictoriaMetrics PromQL queries with timeout & 1000-point cap + Uptime Kuma `/metrics` exposition parser |
 | `nextcloud-mcp` | `8775` | **9** by default (13 if `MCP_READ_ONLY=false`: 9 RO + 4 audited writes) | Nextcloud WebDAV + OCS v2 API (`OCS-APIRequest: true`), strict WebDAV path normalization & traversal protection, `quick-xml` PROPFIND parser with decoded names, public-link shares only (`create_share` refuses notifying user/group/email shares; a link is read-only unless asked otherwise and needs an expiry date or a password plus `confirm_public_link=true`; the longest time for a link is a setting of Nextcloud), an OCS error inside HTTP 200 is an error, audited MKCOL/share/MOVE |
-| `proton-mcp` | `8776` | **4** by default (8 if `MCP_READ_ONLY=false`: 4 RO + 3 audited safe writes + 1 destructive batch move; 9 with the approval page) | Proton Mail Bridge loopback IMAP (`127.0.0.1:1143`), mandatory PEM or SHA-256 TLS pinning, bounded large-mailbox listing, `uid_validity` checks, sanitized IMAP search, RFC 5322 drafts by `APPEND`, a mail goes out only after the owner said yes on a page of its own (point 14), single and batch `UID MOVE` (never `EXPUNGE`), audited writes |
+| `proton-mcp` | `8776` | **4** by default (5 with the approval page; 8 if `MCP_READ_ONLY=false`: 4 RO + 3 audited safe writes + 1 destructive batch move; 10 with the approval page) | Proton Mail Bridge IMAP, mandatory PEM or SHA-256 TLS pinning, bounded large-mailbox listing, `uid_validity` checks, sanitized IMAP search, RFC 5322 drafts by `APPEND` into the drafts folder of the settings, a mail goes out only after the owner said yes on a page of its own (point 14), `proton_mail_status` says what became of that mail, single and batch `UID MOVE` (never `EXPUNGE`), audited writes |
 
 ## Security Model
 
@@ -46,7 +46,8 @@ Do you run a version from before 24 December 2026? Read [docs/upgrading.md](docs
 # Run checks and tests locally
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace # also the queries of teslamate-mcp, if TESLAMATE_TEST_DATABASE_URL names a Postgres
+cargo test --workspace # also the queries of teslamate-mcp, if TESLAMATE_TEST_DATABASE_URL names a Postgres,
+                       # and the compose example of proton-mcp, if PROTON_TEST_COMPOSE is set and Docker runs
 
 # Run an individual server locally
 export MCP_BEARER_TOKEN="replace-with-strong-random-token"

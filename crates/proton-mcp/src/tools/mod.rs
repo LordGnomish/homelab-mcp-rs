@@ -1,7 +1,7 @@
 mod read;
 mod write;
 
-pub(crate) use write::{register_request_send, Desk};
+pub(crate) use write::{register_mail_status, register_request_send, Desk};
 
 use std::sync::Arc;
 

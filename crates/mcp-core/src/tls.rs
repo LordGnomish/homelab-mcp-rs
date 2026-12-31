@@ -49,12 +49,17 @@ pub fn normalize_sha256_fingerprint(raw: &str) -> Result<[u8; 32], McpError> {
 /// without disabling TLS verification.
 #[derive(Debug)]
 pub struct PinnedCertVerifier {
-    expected_sha256: [u8; 32],
+    expected_sha256: Vec<[u8; 32]>,
     supported_algs: WebPkiSupportedAlgorithms,
 }
 
 impl PinnedCertVerifier {
     pub fn new(expected_sha256: [u8; 32]) -> Self {
+        Self::any(vec![expected_sha256])
+    }
+
+    /// The leaf matches if its digest is one of these.
+    pub fn any(expected_sha256: Vec<[u8; 32]>) -> Self {
         Self {
             expected_sha256,
             supported_algs: crypto_provider().signature_verification_algorithms,
@@ -72,7 +77,10 @@ impl ServerCertVerifier for PinnedCertVerifier {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, RustlsError> {
         let digest = Sha256::digest(end_entity.as_ref());
-        let matches = bool::from(digest.as_slice().ct_eq(&self.expected_sha256));
+        let mut matches = false;
+        for expected in &self.expected_sha256 {
+            matches |= bool::from(digest.as_slice().ct_eq(expected));
+        }
         if matches {
             Ok(ServerCertVerified::assertion())
         } else {
