@@ -140,11 +140,42 @@ const BEFORE_THE_SEND: &[&str] = &[
     "554 5.0.0 Error: smtp: send message: failed to create packages: no",
 ];
 
+/// What is not SMTP, or does not agree with itself. The first one of each pair looks like "sent", the second one like
+/// "not sent".
+const NO_SMTP: &[[&str; 2]] = &[
+    ["ok, sent", "no"],
+    ["2500 OK: queued", "5540 5.0.0 Error: No email was sent"],
+    ["25O 2.0.0 OK: queued", "S54 5.0.0 Error: No email was sent"],
+    ["290 2.0.0 OK: queued", "954 5.0.0 Error: No email was sent"],
+    ["250OK: queued", "554:5.0.0 Error: No email was sent"],
+    [
+        "250 2.0.0 OK: \0queued",
+        "554 5.0.0 Error: No email was sent\u{7}.",
+    ],
+    [
+        "250 2.0.0 OK: queued\r.",
+        "554 5.0.0 Error: No email was sent\r.",
+    ],
+    [
+        "250 2.0.0 OK: queued\n554 5.0.0 Error: no",
+        "554 5.0.0 Error: No email was sent\n250 2.0.0 OK: queued",
+    ],
+    [
+        "250-2.0.0 OK: queued\r\nno",
+        "554-5.0.0 Error: No email was sent\r\nno",
+    ],
+    [
+        "554-5.0.0 Error: no\r\n250 2.0.0 OK: queued",
+        "250-2.0.0 OK: queued\r\n554 5.0.0 Error: No email was sent",
+    ],
+];
+
 /// A Bridge that knows one login and one order of commands. Its lines, `GONE` and `LOST` were recorded on 24 December
 /// 2026 from Bridge 3.27.3, with the fake Proton of its own tests behind it. Only the web address in `LOST` is shorter.
 #[derive(Default)]
 struct Bridge {
-    /// Another answer to a command. The empty one ends the connection, `...` never comes.
+    /// Another answer to a command. The empty one ends the connection, `...` never comes, and with `...` behind it the
+    /// connection ends in the middle of the answer.
     says: Mutex<HashMap<&'static str, &'static str>>,
     /// All commands, also of older connections.
     heard: Mutex<Vec<String>>,
@@ -246,11 +277,10 @@ impl Bridge {
             "..." => std::future::pending().await,
             _ => {}
         }
-        stream
-            .get_mut()
-            .write_all(format!("{answer}\r\n").as_bytes())
-            .await
-            .ok()
+        let half = answer.strip_suffix("...");
+        let line = half.map_or(format!("{answer}\r\n"), str::to_string);
+        stream.get_mut().write_all(line.as_bytes()).await.ok()?;
+        half.is_none().then_some(())
     }
 }
 
@@ -1317,24 +1347,23 @@ async fn without_a_mail_out_the_owner_decides_again_and_otherwise_it_is_not_cert
         "",
         "451 4.0.0 not now",
         "354 go",
-        "nonsense",
+        "552 5.3.4 more than 250 MB",
         "554 5.0.0 The email was sent",
         "554 5.0.0 Error: failed to check send hash: failed to wait for message to be sent: context deadline exceeded",
         // Behind the step that sends, Proton may use any words. These are invented.
         "554 5.0.0 Error: smtp: send message: failed to send draft: 422 POST /mail/v4/messages/1: No email was sent (Code=2001, Status=422)",
-        // What is not SMTP, or does not agree with itself, says neither yes nor no.
-        "2500 OK: queued",
-        "250OK: queued",
-        "250 2.0.0 OK: queued\n554 5.0.0 Error: no",
-        "250-2.0.0 OK: queued\r\nno",
-        "554-5.0.0 Error: no\r\n250 2.0.0 OK: queued",
-        "250-2.0.0 OK: queued\r\n554 5.0.0 Error: No email was sent",
-        "554 5.0.0 Error: No email was sent\n250 2.0.0 OK: queued",
-    ] {
+        "250 2.0.0 OK: queued...",
+        "554 5.0.0 Error: No email was sent...",
+    ]
+    .iter()
+    .chain(NO_SMTP.as_flattened())
+    {
         let page = house.request(short_mail()).await.unwrap();
         house.says(".", answer);
         let html = house.send(&page).await;
         assert_eq!(title(&html), "Not certain", "{answer}");
+        let no_smtp = html.contains("an answer that is not SMTP");
+        assert_eq!(no_smtp, NO_SMTP.as_flattened().contains(answer), "{answer}");
         assert!(html.contains("Look in your mailbox") && html.contains("<p class=\"problem\">"));
         assert!(html.contains("The text."));
         assert!(!html.contains("<button>"), "nobody sends it twice");
@@ -1344,7 +1373,7 @@ async fn without_a_mail_out_the_owner_decides_again_and_otherwise_it_is_not_cert
         assert_eq!(status, 404, "files are only there for the decision");
         assert_eq!(house.log().last().unwrap()[2], "unknown");
     }
-    for answer in ["250", "250-2.0.0 OK\r\n250 2.0.0 queued"] {
+    for answer in ["250", "250 ", "250-2.0.0 OK\r\n250 2.0.0 für\tada"] {
         let page = house.request(short_mail()).await.unwrap();
         house.says(".", answer);
         assert_eq!(title(&house.send(&page).await), "Sent", "{answer}");

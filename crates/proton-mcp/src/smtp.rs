@@ -190,10 +190,15 @@ where
     }
 }
 
-/// The code of one line of an answer, and whether it is the last line (RFC 5321, section 4.2).
+/// The code of one line of an answer, and whether it is the last line. `None` if the line is not as in section 4.2 of
+/// RFC 5321. Letters outside of ASCII are fine, as in RFC 6531.
 fn reply(line: &str) -> Option<([u8; 3], bool)> {
-    let line = line.strip_suffix("\r\n")?.as_bytes();
-    let (&code, rest) = line.split_first_chunk()?;
+    let line = line.strip_suffix("\r\n")?;
+    let (&code, rest) = line.as_bytes().split_first_chunk()?;
+    let number = matches!(code, [b'2'..=b'5', b'0'..=b'5', b'0'..=b'9']);
+    if !number || line.contains(|c: char| c.is_control() && c != '\t') {
+        return None;
+    }
     match rest.first() {
         None | Some(b' ') => Some((code, true)),
         Some(b'-') => Some((code, false)),
