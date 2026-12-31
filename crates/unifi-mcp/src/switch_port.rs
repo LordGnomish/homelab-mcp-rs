@@ -8,7 +8,7 @@ use std::sync::Arc;
 use mcp_core::args::{opt_bool_or, opt_i64, opt_str, opt_str_list, req_i64, req_str};
 use mcp_core::error::McpError;
 use mcp_core::project::{project, take_list};
-use mcp_core::validate::{validate_id, validate_no_control_chars};
+use mcp_core::validate::{validate_id, validate_mac, validate_no_control_chars};
 use reqwest::Method;
 use serde_json::{json, Value};
 use urlencoding::encode;
@@ -45,7 +45,8 @@ pub async fn update(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
     for (field, value) in asked.as_object().into_iter().flatten() {
         wanted[place][field] = value.clone();
     }
-    if asked.get("tagged_networkconf_ids").is_some() {
+    let is_custom = asked.get("tagged_networkconf_ids").is_some();
+    if is_custom {
         finish_custom(&networks, &mut wanted[place]).map_err(McpError::before_write)?;
     }
     let new = &wanted[place];
@@ -80,7 +81,12 @@ pub async fn update(client: Arc<UniFiClient>, args: Value) -> Result<Value, McpE
         .audit()
         .intent("update_switch_port", &target, "update_port", change)
         .await?;
-    let res = replace(&client, &site, id, &before, &wanted).await;
+    let res = match replace(&client, &site, id, &before, &wanted).await {
+        Ok(stored) if is_custom => same_lans(&client, &site, &args, &networks)
+            .await
+            .map(|()| stored),
+        res => res,
+    };
     ticket.done(&res, Value::Null).await;
     let mut stored = res?.into_iter();
     let port = stored.find(|port| port["port_idx"] == number);
@@ -224,7 +230,26 @@ fn lan_ids(networks: &[Value]) -> Result<Vec<&str>, McpError> {
             ));
         }
     }
+    ids.sort_unstable();
+    if ids.windows(2).any(|two| two[0] == two[1]) {
+        return Err(upstream("the gateway lists a network twice".to_string()));
+    }
     Ok(ids)
+}
+
+/// The port stores which networks it does not tag. One that came in between would be tagged without a
+/// word, so the networks are read once more after the write.
+async fn same_lans(
+    client: &UniFiClient,
+    site: &str,
+    args: &Value,
+    before: &[Value],
+) -> Result<(), McpError> {
+    let now = networks(client, site, args).await.unwrap_or_default();
+    match (lan_ids(before), lan_ids(&now)) {
+        (Ok(before), Ok(now)) if before == now => Ok(()),
+        _ => Err(known("the settings are stored, but the networks have changed at the same moment or could not be read again, so the port may tag one that is not named. Look at list_networks and repeat the call.".to_string())),
+    }
 }
 
 /// `custom` tags every LAN that is not excluded, so all others are named. The native one stays
@@ -248,7 +273,6 @@ fn finish_custom(networks: &[Value], new: &mut Value) -> Result<(), McpError> {
         ));
     }
     excluded.retain(|id| !tagged.iter().any(|tagged| *tagged == id));
-    excluded.sort_unstable();
     new["forward"] = json!("customize");
     new["tagged_vlan_mgmt"] = json!("custom");
     new["excluded_networkconf_ids"] = json!(excluded);
@@ -309,55 +333,66 @@ fn refusal(device: &Value, devices: &[Value], new: &Value, confirmed: bool) -> O
     })
 }
 
+/// Kinds of UniFi devices on which the network starts, as unpoller v5.31.0 names them. Their uplink is
+/// the internet.
+const GATEWAYS: [&str; 5] = ["ugw", "usg", "ucg", "udm", "uxg"];
+
 /// Whether another UniFi device hangs on this port, or on a member of its aggregate: the switch lists
 /// it in `downlink_table`, or the device names the port as its uplink. What is not known counts as a
-/// no.
+/// no. A device that nobody can place may hang here.
 fn hangs(device: &Value, devices: &[Value], number: &Value, confirmed: bool) -> Option<String> {
     let unknown = Some(format!(
         "the switch does not say what hangs on port {number}"
     ));
-    let (Some(ports), Some(downlinks)) = (
+    let mac = |value: &Value| validate_mac(value.as_str()?).ok();
+    let (Some(ports), Some(downlinks), Some(own)) = (
         with_members(device, number),
         device["downlink_table"].as_array(),
+        mac(&device["mac"]),
     ) else {
         return unknown;
     };
-    if !device["mac"].is_string() || downlinks.iter().any(|entry| !entry["port_idx"].is_i64()) {
+    if downlinks.iter().any(|entry| !entry["port_idx"].is_i64()) {
         return unknown;
     }
     let here = |port: &Value| ports.contains(&port);
-    let same = |a: &Value, b: &Value| match (a.as_str(), b.as_str()) {
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-        _ => false,
+    let on_it = |other: &Value| {
+        let kind = match other["type"].as_str() {
+            Some("usw") => "switch",
+            Some("uap") => "access point",
+            _ => "UniFi device",
+        };
+        format!("port {number} has another {kind} on it")
     };
-    let mut kinds = Vec::new();
+    let mut found = Vec::new();
     for entry in downlinks.iter().filter(|entry| here(&entry["port_idx"])) {
-        let other = devices
-            .iter()
-            .find(|other| same(&other["mac"], &entry["mac"]));
-        kinds.push(other.map_or(&Value::Null, |other| &other["type"]));
+        let mut others = devices.iter();
+        let other = others.find(|other| mac(&other["mac"]) == mac(&entry["mac"]));
+        found.push(on_it(other.unwrap_or(&Value::Null)));
     }
     for other in devices {
-        let uplink = &other["uplink"];
-        if !same(&uplink["uplink_mac"], &device["mac"]) {
-            continue;
-        }
-        let listed = downlinks
-            .iter()
-            .any(|entry| same(&entry["mac"], &other["mac"]));
-        if here(&uplink["uplink_remote_port"]) {
-            kinds.push(&other["type"]);
-        } else if !uplink["uplink_remote_port"].is_i64() && !listed {
-            return unknown;
+        let name = mac(&other["mac"]);
+        let lists = |switch: &Value| {
+            let mut entries = switch["downlink_table"].as_array().into_iter().flatten();
+            name.is_some() && entries.any(|entry| mac(&entry["mac"]) == name)
+        };
+        // One that is switched off still names the last one.
+        let mut uplinks = [&other["uplink"], &other["last_uplink"]].into_iter();
+        match uplinks.find_map(|up| Some((mac(&up["uplink_mac"])?, &up["uplink_remote_port"]))) {
+            _ if name.as_ref() == Some(&own) => {}
+            Some((up, port)) if up == own && here(port) => found.push(on_it(other)),
+            Some((up, port)) if up == own && !port.is_i64() && !lists(device) => return unknown,
+            Some(_) => {}
+            None if GATEWAYS.contains(&other["type"].as_str().unwrap_or("")) => {}
+            None if devices.iter().any(lists) => {}
+            None => found.push(format!(
+                "the UniFi device {} does not say where it hangs, it may be port {number}",
+                other["name"]
+            )),
         }
     }
-    let kind = match kinds.first()?.as_str() {
-        Some("usw") => "switch",
-        Some("uap") => "access point",
-        _ => "UniFi device",
-    };
-    (!confirmed)
-        .then(|| format!("port {number} has another {kind} on it, that needs confirm_uplink=true"))
+    let why = found.into_iter().next()?;
+    (!confirmed).then(|| format!("{why}, that needs confirm_uplink=true"))
 }
 
 /// The port and the members of its aggregate, as its table and its settings name them. `None` if one
