@@ -88,15 +88,15 @@ pub(crate) async fn older_list(
     take_list(answer, "/data", what)
 }
 
+/// Every device of the site, as `stat/device` lists them.
+pub(crate) async fn list_devices(client: &UniFiClient, site: &str) -> Result<Vec<Value>, McpError> {
+    older_list(client, site, "stat/device", "devices").await
+}
+
 /// The one device with this name, MAC address or `_id`. Of two with the same name none is taken.
-pub(crate) async fn read_device(
-    client: &UniFiClient,
-    site: &str,
-    wanted: &str,
-) -> Result<Value, McpError> {
+pub(crate) fn pick_device(mut devices: Vec<Value>, wanted: &str) -> Result<Value, McpError> {
     let wanted = validate_no_control_chars(wanted, "device_name_or_mac", 128)?;
     let mac = wanted.replace('-', ":");
-    let mut devices = older_list(client, site, "stat/device", "devices").await?;
     devices.retain(|device| {
         let is = |field: &str, text: &str| {
             let value = device[field].as_str().unwrap_or("");
@@ -114,6 +114,15 @@ pub(crate) async fn read_device(
     }
     let device = devices.pop();
     device.ok_or_else(|| McpError::NotFound(format!("Switch not found: {wanted}")))
+}
+
+/// The one device with this name, MAC address or `_id`. Of two with the same name none is taken.
+pub(crate) async fn read_device(
+    client: &UniFiClient,
+    site: &str,
+    wanted: &str,
+) -> Result<Value, McpError> {
+    pick_device(list_devices(client, site).await?, wanted)
 }
 
 pub(super) fn paged_site_schema() -> Value {

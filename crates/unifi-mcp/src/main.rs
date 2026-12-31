@@ -225,9 +225,11 @@ mod tests {
     /// 2026: the fields that matter here, every value is made up. In an aggregate only the lead says
     /// that it is the uplink. A VPN and an internet line have `vlan_enabled` too.
     /// `vlan-only`, `site-vpn`, a VLAN as a text and one that is switched off were not in them, they
-    /// come from the source code of go-unifi, see below.
+    /// come from the source code of go-unifi, see below. `downlink_table` holds the UniFi devices
+    /// that hang on a port, with `mac` and `port_idx`, as in those answers; an empty list means none.
     const DEVICES: &str = r#"[
-        {"_id": "dev-001", "name": "example-switch", "mac": "00:11:22:33:44:55",
+        {"_id": "dev-001", "name": "example-switch", "mac": "00:11:22:33:44:55", "type": "usw",
+            "downlink_table": [],
             "port_table": [
                 {"port_idx": 1, "is_uplink": true, "aggregated_by": false},
                 {"port_idx": 2, "is_uplink": false, "aggregated_by": false},
@@ -240,7 +242,8 @@ mod tests {
                 {"port_idx": 3, "name": "Camera", "poe_mode": "auto", "forward": "native", "tagged_vlan_mgmt": "block_all",
                     "native_networkconf_id": "net-vlan20", "port_security_mac_address": [], "setting_preference": "auto"},
                 {"port_idx": 4, "name": "Desk", "poe_mode": "auto", "portconf_id": "prof-vlan10", "setting_preference": "auto"}]},
-        {"_id": "dev-002", "name": "strange-switch", "mac": "00:11:22:33:44:66",
+        {"_id": "dev-002", "name": "strange-switch", "mac": "00:11:22:33:44:66", "type": "usw",
+            "downlink_table": [],
             "port_table": [{"port_idx": 2, "is_uplink": false, "aggregated_by": false}]}
     ]"#;
     const NETWORKS: &str = r#"[
@@ -265,6 +268,9 @@ mod tests {
             "port_idx" | "lag_idx" => value.is_u64(),
             "name" | "portconf_id" | "native_networkconf_id" => value.is_string(),
             "aggregate_members" | "port_security_mac_address" => value.is_array(),
+            "tagged_networkconf_ids" | "excluded_networkconf_ids" => value
+                .as_array()
+                .is_some_and(|ids| ids.iter().all(Value::is_string)),
             "forward" => one_of(&["all", "native", "customize", "disabled"]),
             "tagged_vlan_mgmt" => one_of(&["auto", "block_all", "custom"]),
             "poe_mode" => one_of(&["auto", "off", "pasv24", "passthrough"]),
@@ -846,14 +852,15 @@ mod tests {
             .definition()
             .input_schema;
         for (field, offered) in [
-            ("forward", vec!["all", "native", "disabled"]),
-            ("tagged_vlan_mgmt", vec!["auto", "block_all"]),
+            ("forward", vec!["all", "native", "customize", "disabled"]),
+            ("tagged_vlan_mgmt", vec!["auto", "block_all", "custom"]),
             ("poe_mode", vec!["auto", "off", "pasv24", "passthrough"]),
         ] {
             assert_eq!(schema["properties"][field]["enum"], json!(offered));
             cases.extend(
                 offered
                     .iter()
+                    .filter(|v| **v != "customize" && **v != "custom")
                     .map(|v| (json!({ field: v }), field, json!(v))),
             );
         }
@@ -901,7 +908,7 @@ mod tests {
     #[tokio::test]
     async fn what_is_not_known_about_a_port_counts_as_a_no() {
         type Case = (u8, fn(&mut Value), &'static str);
-        let cases: [Case; 6] = [
+        let cases: [Case; 7] = [
             (8, |_| {}, "0 ports with the number 8"),
             (2, |switch| switch["port_table"] = Value::Null, "0 ports"),
             (
@@ -918,6 +925,11 @@ mod tests {
                 2,
                 |switch| switch["port_table"][1]["aggregated_by"] = Value::Null,
                 "does not say",
+            ),
+            (
+                2,
+                |switch| switch["downlink_table"] = Value::Null,
+                "does not say what hangs",
             ),
             (5, |_| {}, "change port 1 instead"),
         ];
@@ -943,6 +955,87 @@ mod tests {
             assert!(handle.writes().is_empty());
             args["confirm_uplink"] = json!(true);
             call(&handle, "update_switch_port", args).await.unwrap();
+        }
+    }
+
+    /// `downlink_table` names the UniFi device on the port; `type` `usw` is a switch.
+    #[tokio::test]
+    async fn a_switch_on_the_port_needs_the_confirm() {
+        let handle = v11().edit_devices(|devices| {
+            devices[0]["downlink_table"] = json!([{ "mac": "00:11:22:33:44:77", "port_idx": 2 }]);
+            devices.push(json!({
+                "_id": "dev-sw2", "name": "example-leaf", "mac": "00:11:22:33:44:77", "type": "usw"
+            }));
+        });
+        let mut args = port_args(2, json!({ "poe_mode": "off" }));
+        let (error, outcome) = failed(&handle, "update_switch_port", args.clone()).await;
+        assert!(error.contains("confirm_uplink=true"), "{error}");
+        assert!(error.contains("switch"), "{error}");
+        assert_eq!(outcome, "blocked");
+        assert!(handle.writes().is_empty());
+        args["confirm_uplink"] = json!(true);
+        call(&handle, "update_switch_port", args).await.unwrap();
+    }
+
+    /// `downlink_table` names the UniFi device on the port; `type` `uap` is an access point.
+    #[tokio::test]
+    async fn an_access_point_on_the_port_needs_the_confirm() {
+        let handle = v11().edit_devices(|devices| {
+            devices[0]["downlink_table"] = json!([{ "mac": "00:11:22:33:44:88", "port_idx": 2 }]);
+            devices.push(json!({
+                "_id": "dev-ap", "name": "example-ap", "mac": "00:11:22:33:44:88", "type": "uap"
+            }));
+        });
+        let mut args = port_args(2, json!({ "poe_mode": "off" }));
+        let (error, outcome) = failed(&handle, "update_switch_port", args.clone()).await;
+        assert!(error.contains("confirm_uplink=true"), "{error}");
+        assert!(error.contains("access point"), "{error}");
+        assert_eq!(outcome, "blocked");
+        assert!(handle.writes().is_empty());
+        args["confirm_uplink"] = json!(true);
+        call(&handle, "update_switch_port", args).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tagged_networks_bring_custom_and_customize() {
+        let handle = v11();
+        let args = port_args(
+            3,
+            json!({ "tagged_network_ids": ["net-vlan10"], "native_vlan_id": 20 }),
+        );
+        let stored = call(&handle, "update_switch_port", args).await.unwrap();
+        assert_eq!(stored["port"]["forward"], "customize");
+        assert_eq!(stored["port"]["tagged_vlan_mgmt"], "custom");
+        assert_eq!(
+            stored["port"]["tagged_networkconf_ids"],
+            json!(["net-vlan10"])
+        );
+        let requests = handle.requests();
+        let put = requests.iter().find(|r| r.method == "PUT").unwrap();
+        let port = put.body.as_ref().unwrap()["port_overrides"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|port| port["port_idx"] == 3)
+            .unwrap();
+        assert_eq!(port["forward"], "customize");
+        assert_eq!(port["tagged_vlan_mgmt"], "custom");
+        assert_eq!(port["tagged_networkconf_ids"], json!(["net-vlan10"]));
+        assert!(port["excluded_networkconf_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|id| id != "net-vlan10" && id != "net-vlan20"));
+        for args in [
+            json!({ "forward": "customize" }),
+            json!({ "tagged_vlan_mgmt": "custom" }),
+            json!({ "tagged_network_ids": ["net-none"] }),
+            json!({ "tagged_network_ids": ["net-vlan20"] }),
+        ] {
+            let handle = v11();
+            let result = call(&handle, "update_switch_port", port_args(3, args.clone())).await;
+            assert!(result.is_err(), "{args}: {result:?}");
+            assert!(handle.writes().is_empty(), "{args}");
         }
     }
 
