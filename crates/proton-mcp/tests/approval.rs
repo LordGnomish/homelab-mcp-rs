@@ -1322,6 +1322,14 @@ async fn without_a_mail_out_the_owner_decides_again_and_otherwise_it_is_not_cert
         "554 5.0.0 Error: failed to check send hash: failed to wait for message to be sent: context deadline exceeded",
         // Behind the step that sends, Proton may use any words. These are invented.
         "554 5.0.0 Error: smtp: send message: failed to send draft: 422 POST /mail/v4/messages/1: No email was sent (Code=2001, Status=422)",
+        // What is not SMTP, or does not agree with itself, says neither yes nor no.
+        "2500 OK: queued",
+        "250OK: queued",
+        "250 2.0.0 OK: queued\n554 5.0.0 Error: no",
+        "250-2.0.0 OK: queued\r\nno",
+        "554-5.0.0 Error: no\r\n250 2.0.0 OK: queued",
+        "250-2.0.0 OK: queued\r\n554 5.0.0 Error: No email was sent",
+        "554 5.0.0 Error: No email was sent\n250 2.0.0 OK: queued",
     ] {
         let page = house.request(short_mail()).await.unwrap();
         house.says(".", answer);
@@ -1335,6 +1343,11 @@ async fn without_a_mail_out_the_owner_decides_again_and_otherwise_it_is_not_cert
         let (status, _) = house.owner(&format!("{page}/files/0"), None).await;
         assert_eq!(status, 404, "files are only there for the decision");
         assert_eq!(house.log().last().unwrap()[2], "unknown");
+    }
+    for answer in ["250", "250-2.0.0 OK\r\n250 2.0.0 queued"] {
+        let page = house.request(short_mail()).await.unwrap();
+        house.says(".", answer);
+        assert_eq!(title(&house.send(&page).await), "Sent", "{answer}");
     }
     // Another program with another certificate answers on the port.
     house.config.cert_sha256 = Some([0; 32]);

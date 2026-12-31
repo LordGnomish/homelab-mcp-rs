@@ -149,8 +149,11 @@ fn said(answer: &str) -> String {
     format!("Bridge said: {answer}")
 }
 
-fn broken(_: io::Error) -> String {
-    "the connection to Bridge broke off".to_string()
+fn broken(e: io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::InvalidData => format!("Bridge gave an answer that is not SMTP: {e}"),
+        _ => "the connection to Bridge broke off".to_string(),
+    }
 }
 
 async fn write<S>(bridge: &mut BufReader<S>, text: &str) -> io::Result<()>
@@ -161,20 +164,39 @@ where
     bridge.get_mut().flush().await
 }
 
-/// Writes one line and returns the last line of the answer.
+/// Writes one line and returns the last line of the answer. Every line has to be SMTP, with the same code. Otherwise the
+/// answer says nothing for certain, also if its last line looks good.
 async fn say<S>(bridge: &mut BufReader<S>, line: &str) -> io::Result<String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     write(bridge, line).await?;
+    let mut first = None;
     loop {
         let mut answer = String::new();
         bridge.take(2_000).read_line(&mut answer).await?;
         if !answer.ends_with('\n') {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        if answer.as_bytes().get(3) != Some(&b'-') {
-            return Ok(answer.trim_end().to_string());
+        let text = answer.trim_end();
+        match reply(&answer) {
+            Some((code, last)) if *first.get_or_insert(code) == code => {
+                if last {
+                    return Ok(text.to_string());
+                }
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, text)),
         }
+    }
+}
+
+/// The code of one line of an answer, and whether it is the last line (RFC 5321, section 4.2).
+fn reply(line: &str) -> Option<([u8; 3], bool)> {
+    let line = line.strip_suffix("\r\n")?.as_bytes();
+    let (&code, rest) = line.split_first_chunk()?;
+    match rest.first() {
+        None | Some(b' ') => Some((code, true)),
+        Some(b'-') => Some((code, false)),
+        Some(_) => None,
     }
 }
