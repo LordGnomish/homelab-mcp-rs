@@ -328,22 +328,27 @@ fn refusal(device: &Value, devices: &[Value], new: &Value, confirmed: bool) -> O
     // Only the lead of an aggregate says that it is the uplink. Its settings may name a member that the
     // table does not know yet.
     let mut settings = device["port_overrides"].as_array().into_iter().flatten();
-    let named = settings.find_map(|lead| {
-        let is_member = lead["aggregate_members"].as_array()?.contains(number);
-        let is_lead = is_member && lead["op_mode"] != "switch" && lead["port_idx"] != *number;
-        lead["port_idx"].as_i64().filter(|_| is_lead)
+    let named = settings.find(|lead| {
+        let members = lead["aggregate_members"].as_array();
+        let is_member = members.is_some_and(|members| members.contains(number));
+        is_member && lead["op_mode"] != "switch" && lead["port_idx"] != *number
     });
-    if let Some(lead) = port["aggregated_by"].as_i64().or(named) {
+    let lead = &port["aggregated_by"];
+    let lead = named.map_or(lead, |named| &named["port_idx"]);
+    if lead.is_i64() {
         return Some(format!(
             "port {number} belongs to the aggregate of port {lead}, change port {lead} instead"
         ));
     }
-    if port["aggregated_by"] != false || !port["is_uplink"].is_boolean() {
+    let marks = [&port["is_uplink"], &port["stp_uplink"], &new["stp_uplink"]];
+    let is_clear = marks[1..]
+        .iter()
+        .all(|mark| mark.is_null() || mark.is_boolean());
+    if *lead != false || !marks[0].is_boolean() || !is_clear {
         return Some(format!(
             "the switch does not say whether port {number} is its uplink"
         ));
     }
-    let marks = [&port["is_uplink"], &port["stp_uplink"], &new["stp_uplink"]];
     if marks.iter().any(|mark| **mark == true) && !confirmed {
         return Some(format!(
             "port {number} is the uplink of this switch, that needs confirm_uplink=true"
@@ -370,33 +375,73 @@ fn refusal(device: &Value, devices: &[Value], new: &Value, confirmed: bool) -> O
 /// the internet. `uci` is a cable modem.
 const GATEWAYS: [&str; 6] = ["ugw", "usg", "ucg", "udm", "uxg", "uci"];
 
+/// One spelling for an address, `None` if it is none.
+fn mac(value: &Value) -> Option<String> {
+    validate_mac(value.as_str()?).ok()
+}
+
 /// What a device says about its uplink. One that is switched off names only the last one.
 fn uplink_of(device: &Value) -> &Value {
     let now = &device["uplink"];
-    match now["uplink_mac"].is_null() && now["up"] != true {
+    let is_off = now["uplink_mac"].is_null() && now["up"] != true;
+    match now.is_null() || (now.is_object() && is_off) {
         true => &device["last_uplink"],
         false => now,
     }
 }
 
+fn has_port(device: &Value, port: &Value) -> bool {
+    let mut table = device["port_table"].as_array().into_iter().flatten();
+    port.is_i64() && table.any(|one| one["port_idx"] == *port)
+}
+
+/// Whether the switch has this device in its list, on a port that it has.
+fn lists(switch: &Value, name: &Option<String>) -> bool {
+    let mut entries = switch["downlink_table"].as_array().into_iter().flatten();
+    name.is_some()
+        && entries.any(|entry| mac(&entry["mac"]) == *name && has_port(switch, &entry["port_idx"]))
+}
+
+/// On which device of the list this one hangs: by its own word, or because that one lists it. A port
+/// that the other one does not have is no word. Some gateways do not number their ports.
+fn parent<'a>(device: &Value, devices: &'a [Value]) -> Option<&'a Value> {
+    let (uplink, name) = (uplink_of(device), mac(&device["mac"]));
+    let (up, port) = (mac(&uplink["uplink_mac"]), &uplink["uplink_remote_port"]);
+    let said = devices
+        .iter()
+        .find(|one| up.is_some() && mac(&one["mac"]) == up);
+    let said = said.filter(|one| {
+        let mut table = one["port_table"].as_array().into_iter().flatten();
+        port.is_null() || has_port(one, port) || !table.any(|one| one["port_idx"].is_i64())
+    });
+    said.or_else(|| devices.iter().find(|one| lists(one, &name)))
+}
+
+/// The way from a device to where the network starts, itself first. `None` if it is a circle.
+fn way_up<'a>(device: &'a Value, devices: &'a [Value]) -> Option<Vec<&'a Value>> {
+    let mut way = vec![device];
+    while let Some(up) = parent(way[way.len() - 1], devices) {
+        if way.iter().any(|one| mac(&one["mac"]) == mac(&up["mac"])) {
+            return None;
+        }
+        way.push(up);
+    }
+    Some(way)
+}
+
 /// Whether another UniFi device hangs on this port, or on a member of its aggregate: the switch lists
-/// it in `downlink_table`, or the device names the port as its uplink. What is not known counts as a
-/// no. A device that nobody can place may hang here.
+/// it in `downlink_table`, or the device names the port as its uplink. Without these lists the answer
+/// is no. If they do not fit together, a device may hang here, and that asks for the confirm.
 fn hangs(device: &Value, devices: &[Value], number: &Value, confirmed: bool) -> Option<String> {
-    let unknown = Some(format!(
-        "the switch does not say what hangs on port {number}"
-    ));
-    let mac = |value: &Value| validate_mac(value.as_str()?).ok();
     let (Some(ports), Some(downlinks), Some(own)) = (
         with_members(device, number),
         device["downlink_table"].as_array(),
         mac(&device["mac"]),
     ) else {
-        return unknown;
+        return Some(format!(
+            "the switch does not say what hangs on port {number}"
+        ));
     };
-    if downlinks.iter().any(|entry| !entry["port_idx"].is_i64()) {
-        return unknown;
-    }
     let here = |port: &Value| ports.contains(&port);
     let on_it = |other: &Value| {
         let kind = match other["type"].as_str() {
@@ -406,67 +451,86 @@ fn hangs(device: &Value, devices: &[Value], number: &Value, confirmed: bool) -> 
         };
         format!("port {number} has another {kind} on it")
     };
-    // This switch and what stands on its way to the internet do not hang on it.
-    let mut above = vec![own.clone()];
-    let mut next = Some(device);
-    while let Some(up) = next
-        .and_then(|one| mac(&uplink_of(one)["uplink_mac"]))
-        .filter(|up| !above.contains(up))
-    {
-        next = devices
-            .iter()
-            .find(|one| mac(&one["mac"]).as_ref() == Some(&up));
-        above.push(up);
-    }
+    let maybe = |why: String| format!("{why}, it may be port {number}");
     let mut found = Vec::new();
-    for entry in downlinks.iter().filter(|entry| here(&entry["port_idx"])) {
+    for entry in downlinks {
         let mut others = devices.iter();
         let other = others.find(|other| mac(&other["mac"]) == mac(&entry["mac"]));
-        found.push(on_it(other.unwrap_or(&Value::Null)));
+        if here(&entry["port_idx"]) {
+            found.push(on_it(other.unwrap_or(&Value::Null)));
+        } else if !has_port(device, &entry["port_idx"]) {
+            found.push(maybe(
+                "the switch lists a device without its port".to_string(),
+            ));
+        }
     }
-    for other in devices {
-        let name = mac(&other["mac"]);
-        let lists = |switch: &Value| {
-            let mut entries = switch["downlink_table"].as_array().into_iter().flatten();
-            let is_other = name.is_some() && mac(&switch["mac"]) != name;
-            is_other && entries.any(|entry| mac(&entry["mac"]) == name)
-        };
+    let mut table = device["port_table"].as_array().into_iter().flatten();
+    if table.any(|port| port["aggregated_by"] != false && !has_port(device, &port["aggregated_by"]))
+    {
+        found.push(maybe(
+            "the switch does not say which ports belong together".to_string(),
+        ));
+    }
+    let mut names: Vec<String> = devices.iter().filter_map(|one| mac(&one["mac"])).collect();
+    names.sort_unstable();
+    if let Some(two) = names.windows(2).find(|two| two[0] == two[1]) {
+        found.push(maybe(format!(
+            "two UniFi devices have the address {}, and one of them hangs somewhere",
+            two[0]
+        )));
+    }
+    // What stands on the way from this switch to the internet does not hang on it.
+    let above = way_up(device, devices).unwrap_or_default();
+    let is_this = |other: &&Value| mac(&other["mac"]).as_ref() == Some(&own);
+    for other in devices.iter().filter(|other| !is_this(other)) {
+        let (name, uplink) = (mac(&other["mac"]), uplink_of(other));
+        let (up, port) = (mac(&uplink["uplink_mac"]), &uplink["uplink_remote_port"]);
         let who = other.get("name").unwrap_or(&other["mac"]);
-        let port = &uplink_of(other)["uplink_remote_port"];
-        match mac(&uplink_of(other)["uplink_mac"]) {
-            Some(up) if up == own && here(port) => found.push(on_it(other)),
-            Some(up) if up == own && !port.is_i64() && !lists(device) => found.push(format!(
-                "the UniFi device {who} hangs on this switch without saying where, it may be port {number}"
-            )),
-            _ if name.as_ref().is_some_and(|name| above.contains(name)) => {}
-            up if up.is_some() && up != name && devices.iter().any(|one| mac(&one["mac"]) == up) => {}
-            _ if GATEWAYS.contains(&other["type"].as_str().unwrap_or("")) => {}
-            _ if devices.iter().any(lists) => {}
-            _ => found.push(format!(
-                "nobody says where the UniFi device {who} hangs, it may be port {number}"
-            )),
+        let is_above = above
+            .iter()
+            .any(|one| name.is_some() && mac(&one["mac"]) == name);
+        let is_gateway = GATEWAYS.contains(&other["type"].as_str().unwrap_or(""));
+        let is_on_this = up.as_ref() == Some(&own);
+        if is_on_this && here(port) {
+            found.push(on_it(other));
+        } else if is_on_this && !has_port(device, port) && !lists(device, &name) {
+            found.push(maybe(format!(
+                "the UniFi device {who} hangs on this switch without saying where"
+            )));
+        } else if !is_above && !is_gateway && way_up(other, devices).is_none_or(|way| way.len() < 2)
+        {
+            found.push(maybe(format!(
+                "nobody says where the UniFi device {who} hangs"
+            )));
         }
     }
     let why = found.into_iter().next()?;
     (!confirmed).then(|| format!("{why}, that needs confirm_uplink=true"))
 }
 
-/// The port and the members of its aggregate, as its table and its settings name them. `None` if one
-/// of them is no number.
+/// The port and the members of its aggregate, as its table and its settings name them. `None` if they
+/// do not say clearly which ports belong to it.
 fn with_members<'a>(device: &'a Value, number: &'a Value) -> Option<Vec<&'a Value>> {
     let mut ports = vec![number];
     for port in device["port_table"].as_array().into_iter().flatten() {
-        if port["aggregated_by"] == *number {
+        let lead = &port["aggregated_by"];
+        if lead == number {
             ports.push(&port["port_idx"]);
         }
     }
+    let mut is_aggregate = false;
     for port in device["port_overrides"].as_array().into_iter().flatten() {
-        let members = &port["aggregate_members"];
-        if port["port_idx"] == *number && !members.is_null() {
-            ports.extend(members.as_array()?);
+        if port["port_idx"] == *number {
+            let mode = port["op_mode"].as_str().unwrap_or("");
+            is_aggregate |= ["aggregate", "routed_aggregate"].contains(&mode);
+            if !port["aggregate_members"].is_null() {
+                ports.extend(port["aggregate_members"].as_array()?);
+            }
         }
     }
-    ports.iter().all(|port| port.is_i64()).then_some(ports)
+    let is_clear = ports.iter().all(|port| has_port(device, port));
+    let is_alone = ports.iter().all(|port| *port == number);
+    (is_clear && !(is_aggregate && is_alone)).then_some(ports)
 }
 
 fn port_settings(device: &Value) -> Result<Vec<Value>, McpError> {

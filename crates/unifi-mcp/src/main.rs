@@ -260,7 +260,12 @@ mod tests {
                 {"port_idx": 4, "name": "Desk", "poe_mode": "auto", "portconf_id": "prof-vlan10", "setting_preference": "auto"}]},
         {"_id": "dev-002", "name": "strange-switch", "mac": "00:11:22:33:44:66", "type": "usw",
             "downlink_table": [], "uplink": {"uplink_mac": "00:11:22:33:44:77", "uplink_remote_port": 1},
-            "port_table": [{"port_idx": 2, "is_uplink": false, "aggregated_by": false}]},
+            "port_table": [
+                {"port_idx": 1, "is_uplink": true, "aggregated_by": false},
+                {"port_idx": 2, "is_uplink": false, "aggregated_by": false},
+                {"port_idx": 3, "is_uplink": false, "aggregated_by": false},
+                {"port_idx": 4, "is_uplink": false, "aggregated_by": false},
+                {"port_idx": 7, "is_uplink": false, "aggregated_by": false}]},
         {"_id": "dev-003", "name": "example-gateway", "mac": "00:11:22:33:44:77", "type": "udm"}
     ]"#;
     const NETWORKS: &str = r#"[
@@ -929,8 +934,29 @@ mod tests {
     #[tokio::test]
     async fn what_is_not_known_about_a_port_counts_as_a_no() {
         type Case = (u8, fn(&mut Value), &'static str);
-        let cases: [Case; 7] = [
+        let cases: [Case; 10] = [
             (8, |_| {}, "0 ports with the number 8"),
+            (
+                2,
+                |switch| switch["port_table"][1]["stp_uplink"] = json!("yes"),
+                "does not say",
+            ),
+            (
+                3,
+                |switch| switch["port_overrides"][1]["stp_uplink"] = json!("yes"),
+                "does not say",
+            ),
+            (
+                2,
+                |switch| {
+                    let nobody = json!({ "op_mode": "aggregate", "aggregate_members": [2, 3] });
+                    switch["port_overrides"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(nobody);
+                },
+                "does not say",
+            ),
             (2, |switch| switch["port_table"] = Value::Null, "0 ports"),
             (
                 2,
@@ -1012,7 +1038,8 @@ mod tests {
         const SWITCH: &str = "00:11:22:33:44:55";
         const OTHER: &str = "00:11:22:33:44:66";
         const NOWHERE: &str = "nobody says where";
-        let needs_it: [Case; 24] = [
+        const NO_PORT: &str = "lists a device without its port";
+        let needs_it: [Case; 35] = [
             (
                 2,
                 |all| {
@@ -1105,6 +1132,86 @@ mod tests {
                     all.push(other);
                 },
                 NOWHERE,
+            ),
+            // the switch lists it without a port that it has
+            (
+                2,
+                |all| all[0]["downlink_table"] = listed(Value::Null),
+                NO_PORT,
+            ),
+            (
+                2,
+                |all| all[0]["downlink_table"] = listed(json!("3")),
+                NO_PORT,
+            ),
+            (
+                2,
+                |all| all[0]["downlink_table"] = listed(json!(99)),
+                NO_PORT,
+            ),
+            // it names a port that is not there, on this switch and on the other one
+            (
+                2,
+                |all| all.push(leaf_with_uplink(SWITCH, json!(99))),
+                "without saying where",
+            ),
+            (
+                2,
+                |all| all.push(leaf_with_uplink(OTHER, json!(99))),
+                NOWHERE,
+            ),
+            (
+                2,
+                |all| {
+                    all[1]["downlink_table"] = listed(json!(99));
+                    all.push(leaf("uap"));
+                },
+                NOWHERE,
+            ),
+            // one without an address stands above this switch, and another one is somewhere
+            (
+                2,
+                |all| {
+                    all[1]["mac"] = Value::Null;
+                    all[1]["downlink_table"] = json!([{ "mac": SWITCH, "port_idx": 4 }]);
+                    let mut leaf = leaf("uap");
+                    leaf["mac"] = Value::Null;
+                    all.push(leaf);
+                },
+                NOWHERE,
+            ),
+            // two with one address, two that name each other, and this switch behind these two
+            (
+                2,
+                |all| all.extend([1, 2].map(|port| leaf_with_uplink(OTHER, json!(port)))),
+                "two UniFi devices",
+            ),
+            (
+                2,
+                |all| {
+                    all.push(leaf_with_uplink("00:11:22:33:44:BB", Value::Null));
+                    let mut second = leaf_with_uplink(LEAF, Value::Null);
+                    second["mac"] = json!("00:11:22:33:44:BB");
+                    all.push(second);
+                    all[0]["uplink"] = json!({ "uplink_mac": LEAF });
+                },
+                NOWHERE,
+            ),
+            // the record is no record
+            (
+                2,
+                |all| {
+                    let mut leaf = leaf_that_was_on(OTHER, 7);
+                    leaf["uplink"] = json!("example");
+                    all.push(leaf);
+                },
+                NOWHERE,
+            ),
+            // another port may belong to this one
+            (
+                2,
+                |all| all[0]["port_table"][2]["aggregated_by"] = json!("2"),
+                "which ports belong together",
             ),
             // it hangs on this switch, but where
             (
@@ -1206,7 +1313,16 @@ mod tests {
                 all.push(leaf("uap"));
             },
             // the network starts on these
-            |all| all.extend(["ugw", "usg", "ucg", "udm", "uxg", "uci"].map(leaf)),
+            |all| {
+                for (at, kind) in ["ugw", "usg", "ucg", "udm", "uxg", "uci"]
+                    .iter()
+                    .enumerate()
+                {
+                    let mut gateway = leaf(kind);
+                    gateway["mac"] = json!(format!("00:11:22:33:55:0{at}"));
+                    all.push(gateway);
+                }
+            },
             // the router is of another make, and this switch hangs on the first one, or on the second
             |all| {
                 all[0]["uplink"] = json!({ "uplink_mac": OTHER, "uplink_remote_port": 3 });
@@ -1227,11 +1343,13 @@ mod tests {
             let args = port_args(2, json!({ "poe_mode": "off" }));
             call(&handle, "update_switch_port", args).await.unwrap();
         }
-        let not_known: [fn(&mut Vec<Value>); 6] = [
+        let not_known: [fn(&mut Vec<Value>); 8] = [
             |all| all[0]["mac"] = Value::Null,
-            |all| all[0]["downlink_table"] = listed(Value::Null),
-            |all| all[0]["downlink_table"] = listed(json!("3")),
+            |all| all[0]["downlink_table"] = Value::Null,
             |all| all[0]["port_overrides"][2]["aggregate_members"] = json!("4-5"),
+            |all| all[0]["port_overrides"][2]["aggregate_members"] = json!([4, 99]),
+            |all| all[0]["port_overrides"][2]["op_mode"] = json!("aggregate"),
+            |all| all[0]["port_overrides"][2]["op_mode"] = json!("routed_aggregate"),
             |all| all[0]["port_overrides"][2]["aggregate_members"] = json!([4, "5"]),
             |all| all[0]["port_table"][2] = json!({ "aggregated_by": 4 }),
         ];
