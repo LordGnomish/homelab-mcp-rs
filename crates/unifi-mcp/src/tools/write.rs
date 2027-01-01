@@ -155,7 +155,7 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
         reg,
         client,
         "update_switch_port",
-        "Change one port of a switch: name, PoE, open or closed, and its VLANs or its port profile. list_switch_ports shows the port. The switch's own uplink needs confirm_uplink=true. What hangs on another port, for example a second switch, is not checked. Refused: a port that is not there or does not say whether it is the uplink, a member of an aggregate, and VLAN settings next to a port profile. The gateway replaces the settings of all ports, so a change that somebody else makes at the same moment is lost.",
+        "Change one port of a switch: name, PoE, open or closed, and its VLANs or its port profile. list_switch_ports shows the port. The answer is what the gateway has stored, a switch that it does not reach gets it later. The switch's own uplink needs confirm_uplink=true, and so does a port on which another UniFi device hangs, for example a switch or an access point, or may hang because that device does not say where. tagged_network_ids names the tagged networks: the port then uses custom and customize. The gateway stores the networks that are not tagged, so a network that is made later can be tagged too: send the list again then, the port itself does not show it. Refused: a port that is not there or does not say whether it is the uplink or what hangs on it, a member of an aggregate, VLAN settings next to a port profile, and custom or customize without that list. The gateway replaces the settings of all ports, so a change that somebody else makes at the same moment is lost.",
         json!({
             "type": "object",
             "properties": {
@@ -163,10 +163,11 @@ pub(super) fn register(reg: &mut ToolRegistry, client: &Arc<UniFiClient>) {
                 "port_idx": { "type": "integer", "minimum": 1, "maximum": 64 },
                 "native_network_id": { "type": "string", "description": "id from list_networks or _id from list_port_profiles" },
                 "native_vlan_id": { "type": "integer", "minimum": 1, "maximum": 4094, "description": "VLAN of a LAN, 1 is the LAN without a VLAN. forward and tagged_vlan_mgmt stay as they are: for an access port send native and block_all with it." },
+                "tagged_network_ids": { "type": "array", "maxItems": 200, "items": { "type": "string" }, "description": "ids from list_networks of the networks that the port tags. The native network stays untagged. With this list the port uses tagged_vlan_mgmt=custom and forward=customize." },
                 "port_profile_id": { "type": "string", "description": "_id from list_port_profiles" },
                 "port_name": { "type": "string" },
-                "tagged_vlan_mgmt": { "type": "string", "enum": ["auto", "block_all"], "description": "auto lets every tagged VLAN pass. The web page of the gateway stores auto with forward=all, and block_all with native and disabled." },
-                "forward": { "type": "string", "enum": ["all", "native", "disabled"], "description": "disabled closes the port, PoE stays as it is. A port that was closed in the web page of the gateway has no native network and PoE off: name both when you open it." },
+                "tagged_vlan_mgmt": { "type": "string", "enum": ["auto", "block_all", "custom"], "description": "auto lets every tagged VLAN pass. custom tags the networks in tagged_network_ids. The web page of the gateway stores auto with forward=all, block_all with native and disabled, and custom with customize." },
+                "forward": { "type": "string", "enum": ["all", "native", "customize", "disabled"], "description": "disabled closes the port, PoE stays as it is. customize belongs with tagged_network_ids. A port that was closed in the web page of the gateway has no native network and PoE off: name both when you open it." },
                 "poe_mode": { "type": "string", "enum": ["auto", "off", "pasv24", "passthrough"] },
                 "confirm_uplink": { "type": "boolean", "default": false },
                 "site_ref": { "type": "string" },

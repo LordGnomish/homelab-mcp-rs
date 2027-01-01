@@ -204,7 +204,8 @@ const MORE: &str = r##"{
 "source_ips": ["192.0.2.7"], "source_network_ids": ["cccccccc-0000-4000-8000-000000000003"], "source_ports": [443],
 "destination_ips": ["192.0.2.0/24"], "destination_network_ids": ["cccccccc-0000-4000-8000-000000000003"], "destination_ports": ["80-81"],
 "site_id": "site-1", "site_ref": "default", "network_id": "net-new", "local_dns_record": "lab.example.com",
-"port_name": "lab", "port_profile_id": "profile-1", "share_with": "family"
+"port_name": "lab", "port_profile_id": "profile-1", "share_with": "family",
+"tagged_network_ids": ["net-old"]
 }"##;
 
 /// What the upstreams have stored, by path.
@@ -252,6 +253,7 @@ const STORED: &str = r#"{
     {"name": "before", "snaptime": 1700000000, "description": "example-hidden"}]},
 "/proxy/network/integration/v1/info": {"applicationVersion": "11.1.65"},
 "/proxy/network/api/s/default/stat/device": {"data": [{"_id": "dev-1", "name": "example-switch",
+    "mac": "00:11:22:33:44:55", "type": "usw", "downlink_table": [],
     "port_table": [{"port_idx": 2, "is_uplink": false, "aggregated_by": false, "mac_table": [{"hostname": "example-hidden"}]},
         {"port_idx": 3, "is_uplink": false, "aggregated_by": false}],
     "port_overrides": [{"port_idx": 1}, {"port_idx": 2, "native_networkconf_id": "net-old", "poe_mode": "auto"}]}]},

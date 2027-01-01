@@ -122,9 +122,13 @@ mod tests {
         requests: Vec<RecordedRequest>,
         created: u32,
         devices: Vec<Value>,
+        networks: Vec<Value>,
+        /// What somebody else does to the networks at the moment of a write.
+        on_write: fn(&mut Vec<Value>),
         /// What the gateway does to a policy, or to the settings of all ports, when it stores them.
         on_store: fn(&mut Value),
-        /// One entry per request of this method for policies or devices, `None` is a normal answer.
+        /// One entry per request of this method for policies, devices or networks, `None` is a normal
+        /// answer.
         faults: HashMap<&'static str, VecDeque<Option<Fault>>>,
     }
 
@@ -168,6 +172,8 @@ mod tests {
                     requests: Vec::new(),
                     created: 0,
                     devices: serde_json::from_str(DEVICES).unwrap(),
+                    networks: serde_json::from_str(NETWORKS).unwrap(),
+                    on_write: |_| {},
                     on_store: |_| {},
                     faults: HashMap::new(),
                 })),
@@ -219,15 +225,27 @@ mod tests {
             change(&mut self.inner.lock().unwrap().devices);
             self
         }
+
+        fn on_write(self, change: fn(&mut Vec<Value>)) -> Self {
+            self.inner.lock().unwrap().on_write = change;
+            self
+        }
+
+        fn edit_networks(self, change: impl FnOnce(&mut Vec<Value>)) -> Self {
+            change(&mut self.inner.lock().unwrap().networks);
+            self
+        }
     }
 
     /// Devices and networks in the form of real answers of UniFi Network 11.1, recorded in December
     /// 2026: the fields that matter here, every value is made up. In an aggregate only the lead says
     /// that it is the uplink. A VPN and an internet line have `vlan_enabled` too.
     /// `vlan-only`, `site-vpn`, a VLAN as a text and one that is switched off were not in them, they
-    /// come from the source code of go-unifi, see below.
+    /// come from the source code of go-unifi, see below. `downlink_table`, empty when nothing hangs
+    /// there, and `uplink` are as in the answers that unpoller v5.31.0 has for its tests.
     const DEVICES: &str = r#"[
-        {"_id": "dev-001", "name": "example-switch", "mac": "00:11:22:33:44:55",
+        {"_id": "dev-001", "name": "example-switch", "mac": "00:11:22:33:44:55", "type": "usw",
+            "downlink_table": [],
             "port_table": [
                 {"port_idx": 1, "is_uplink": true, "aggregated_by": false},
                 {"port_idx": 2, "is_uplink": false, "aggregated_by": false},
@@ -240,8 +258,15 @@ mod tests {
                 {"port_idx": 3, "name": "Camera", "poe_mode": "auto", "forward": "native", "tagged_vlan_mgmt": "block_all",
                     "native_networkconf_id": "net-vlan20", "port_security_mac_address": [], "setting_preference": "auto"},
                 {"port_idx": 4, "name": "Desk", "poe_mode": "auto", "portconf_id": "prof-vlan10", "setting_preference": "auto"}]},
-        {"_id": "dev-002", "name": "strange-switch", "mac": "00:11:22:33:44:66",
-            "port_table": [{"port_idx": 2, "is_uplink": false, "aggregated_by": false}]}
+        {"_id": "dev-002", "name": "strange-switch", "mac": "00:11:22:33:44:66", "type": "usw",
+            "downlink_table": [], "uplink": {"uplink_mac": "00:11:22:33:44:77", "uplink_remote_port": 1},
+            "port_table": [
+                {"port_idx": 1, "is_uplink": true, "aggregated_by": false},
+                {"port_idx": 2, "is_uplink": false, "aggregated_by": false},
+                {"port_idx": 3, "is_uplink": false, "aggregated_by": false},
+                {"port_idx": 4, "is_uplink": false, "aggregated_by": false},
+                {"port_idx": 7, "is_uplink": false, "aggregated_by": false}]},
+        {"_id": "dev-003", "name": "example-gateway", "mac": "00:11:22:33:44:77", "type": "udm"}
     ]"#;
     const NETWORKS: &str = r#"[
         {"_id": "net-lan", "purpose": "corporate", "vlan_enabled": false, "vlan": 60},
@@ -265,6 +290,9 @@ mod tests {
             "port_idx" | "lag_idx" => value.is_u64(),
             "name" | "portconf_id" | "native_networkconf_id" => value.is_string(),
             "aggregate_members" | "port_security_mac_address" => value.is_array(),
+            "tagged_networkconf_ids" | "excluded_networkconf_ids" => value
+                .as_array()
+                .is_some_and(|ids| ids.iter().all(Value::is_string)),
             "forward" => one_of(&["all", "native", "customize", "disabled"]),
             "tagged_vlan_mgmt" => one_of(&["auto", "block_all", "custom"]),
             "poe_mode" => one_of(&["auto", "off", "pasv24", "passthrough"]),
@@ -276,6 +304,7 @@ mod tests {
                 "routed_aggregate",
             ]),
             "setting_preference" => one_of(&["auto", "manual"]),
+            "stp_uplink" => value.is_boolean(),
             _ => false,
         }
     }
@@ -315,7 +344,10 @@ mod tests {
             state.requests.push(request.clone());
             let faults = state.faults.get_mut(method.as_str());
             faults
-                .filter(|_| path.contains("/firewall/policies") || path.contains("/device"))
+                .filter(|_| {
+                    let parts = ["/firewall/policies", "/device", "/networkconf"];
+                    parts.iter().any(|part| path.contains(part))
+                })
                 .and_then(VecDeque::pop_front)
                 .flatten()
         };
@@ -376,11 +408,11 @@ mod tests {
                 }
                 (state.on_store)(&mut ports);
                 state.devices[0]["port_overrides"] = ports;
+                (state.on_write)(&mut state.networks);
                 Json(json!({ "meta": { "rc": "ok" } })).into_response()
             }
             ("GET", "/proxy/network/api/s/default/rest/networkconf") => {
-                let networks: Value = serde_json::from_str(NETWORKS).unwrap();
-                Json(json!({ "data": networks })).into_response()
+                Json(json!({ "data": state.networks })).into_response()
             }
             ("GET", "/proxy/network/api/s/default/rest/portconf") => Json(json!({
                 "data": [{ "_id": "prof-vlan10", "name": "VLAN10-Server" }, { "_id": "prof-other", "name": "Other" }]
@@ -846,14 +878,15 @@ mod tests {
             .definition()
             .input_schema;
         for (field, offered) in [
-            ("forward", vec!["all", "native", "disabled"]),
-            ("tagged_vlan_mgmt", vec!["auto", "block_all"]),
+            ("forward", vec!["all", "native", "customize", "disabled"]),
+            ("tagged_vlan_mgmt", vec!["auto", "block_all", "custom"]),
             ("poe_mode", vec!["auto", "off", "pasv24", "passthrough"]),
         ] {
             assert_eq!(schema["properties"][field]["enum"], json!(offered));
             cases.extend(
                 offered
                     .iter()
+                    .filter(|v| **v != "customize" && **v != "custom")
                     .map(|v| (json!({ field: v }), field, json!(v))),
             );
         }
@@ -901,8 +934,29 @@ mod tests {
     #[tokio::test]
     async fn what_is_not_known_about_a_port_counts_as_a_no() {
         type Case = (u8, fn(&mut Value), &'static str);
-        let cases: [Case; 6] = [
+        let cases: [Case; 10] = [
             (8, |_| {}, "0 ports with the number 8"),
+            (
+                2,
+                |switch| switch["port_table"][1]["stp_uplink"] = json!("yes"),
+                "does not say",
+            ),
+            (
+                3,
+                |switch| switch["port_overrides"][1]["stp_uplink"] = json!("yes"),
+                "does not say",
+            ),
+            (
+                2,
+                |switch| {
+                    let nobody = json!({ "op_mode": "aggregate", "aggregate_members": [2, 3] });
+                    switch["port_overrides"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(nobody);
+                },
+                "does not say",
+            ),
             (2, |switch| switch["port_table"] = Value::Null, "0 ports"),
             (
                 2,
@@ -918,6 +972,11 @@ mod tests {
                 2,
                 |switch| switch["port_table"][1]["aggregated_by"] = Value::Null,
                 "does not say",
+            ),
+            (
+                2,
+                |switch| switch["downlink_table"] = Value::Null,
+                "does not say what hangs",
             ),
             (5, |_| {}, "change port 1 instead"),
         ];
@@ -946,6 +1005,627 @@ mod tests {
         }
     }
 
+    const LEAF: &str = "00:11:22:33:44:AA";
+
+    /// What the switch says about a device on one of its ports.
+    fn listed(port: Value) -> Value {
+        json!([{ "mac": LEAF, "port_idx": port }])
+    }
+
+    fn leaf(kind: &str) -> Value {
+        json!({ "_id": "dev-leaf", "name": "example-leaf", "mac": LEAF.to_lowercase(), "type": kind })
+    }
+
+    /// What the device itself says about its way to the switch.
+    fn leaf_with_uplink(switch: &str, port: Value) -> Value {
+        let mut leaf = leaf("uap");
+        leaf["uplink"] = json!({ "uplink_mac": switch, "uplink_remote_port": port });
+        leaf
+    }
+
+    /// It is switched off and says only where it was last.
+    fn leaf_that_was_on(switch: &str, port: u8) -> Value {
+        let mut leaf = leaf("uap");
+        leaf["last_uplink"] = json!({ "uplink_mac": switch, "uplink_remote_port": port });
+        leaf
+    }
+
+    /// The switch lists what hangs on its ports, and each device names its uplink. One of the two is
+    /// enough. A device that nobody can place may hang here. The kind is only a word in the answer.
+    #[tokio::test]
+    async fn another_unifi_device_on_the_port_needs_the_confirm() {
+        type Case = (u8, fn(&mut Vec<Value>), &'static str);
+        const SWITCH: &str = "00:11:22:33:44:55";
+        const OTHER: &str = "00:11:22:33:44:66";
+        const NOWHERE: &str = "nobody says where";
+        const NO_PORT: &str = "lists a device without its port";
+        let needs_it: [Case; 35] = [
+            (
+                2,
+                |all| {
+                    all[0]["downlink_table"] = listed(json!(2));
+                    all.push(leaf("usw"));
+                },
+                "another switch",
+            ),
+            (
+                2,
+                |all| {
+                    all[0]["downlink_table"] = listed(json!(2));
+                    all.push(leaf("uap"));
+                },
+                "another access point",
+            ),
+            (
+                2,
+                |all| {
+                    all[0]["downlink_table"] = listed(json!(2));
+                    all.push(leaf("ubb"));
+                },
+                "another UniFi device",
+            ),
+            // nobody knows this one
+            (
+                2,
+                |all| all[0]["downlink_table"] = listed(json!(2)),
+                "another UniFi device",
+            ),
+            (
+                2,
+                |all| all.push(leaf_with_uplink(SWITCH, json!(2))),
+                "another access point",
+            ),
+            (
+                2,
+                |all| all[0]["downlink_table"] = json!([{ "port_idx": 2 }]),
+                "another UniFi device",
+            ),
+            (
+                2,
+                |all| all.push(leaf_that_was_on(SWITCH, 2)),
+                "another access point",
+            ),
+            (2, |all| all.push(leaf("usw")), NOWHERE),
+            (
+                2,
+                |all| all.push(leaf_with_uplink("unknown", json!(2))),
+                NOWHERE,
+            ),
+            (
+                2,
+                |all| all.push(leaf_with_uplink("00-11-22-33-44-55", json!(2))),
+                "another access point",
+            ),
+            // it lists itself
+            (
+                2,
+                |all| {
+                    let mut leaf = leaf("usw");
+                    leaf["downlink_table"] = listed(json!(1));
+                    all.push(leaf);
+                },
+                NOWHERE,
+            ),
+            // it is on, so the last uplink is an old one
+            (
+                2,
+                |all| {
+                    let mut leaf = leaf_that_was_on(OTHER, 7);
+                    leaf["uplink"] = json!({ "up": true });
+                    all.push(leaf);
+                },
+                NOWHERE,
+            ),
+            // the answer names it, with its address if there is no name
+            (
+                2,
+                |all| all.push(json!({ "mac": LEAF, "type": "uap" })),
+                LEAF,
+            ),
+            // that one of the others has no address does not place it
+            (
+                2,
+                |all| {
+                    all.push(leaf("uap"));
+                    let mut other = leaf_with_uplink(OTHER, json!(7));
+                    other["mac"] = Value::Null;
+                    all.push(other);
+                },
+                NOWHERE,
+            ),
+            // the switch lists it without a port that it has
+            (
+                2,
+                |all| all[0]["downlink_table"] = listed(Value::Null),
+                NO_PORT,
+            ),
+            (
+                2,
+                |all| all[0]["downlink_table"] = listed(json!("3")),
+                NO_PORT,
+            ),
+            (
+                2,
+                |all| all[0]["downlink_table"] = listed(json!(99)),
+                NO_PORT,
+            ),
+            // it names a port that is not there, on this switch and on the other one
+            (
+                2,
+                |all| all.push(leaf_with_uplink(SWITCH, json!(99))),
+                "without saying where",
+            ),
+            (
+                2,
+                |all| all.push(leaf_with_uplink(OTHER, json!(99))),
+                NOWHERE,
+            ),
+            (
+                2,
+                |all| {
+                    all[1]["downlink_table"] = listed(json!(99));
+                    all.push(leaf("uap"));
+                },
+                NOWHERE,
+            ),
+            // one without an address stands above this switch, and another one is somewhere
+            (
+                2,
+                |all| {
+                    all[1]["mac"] = Value::Null;
+                    all[1]["downlink_table"] = json!([{ "mac": SWITCH, "port_idx": 4 }]);
+                    let mut leaf = leaf("uap");
+                    leaf["mac"] = Value::Null;
+                    all.push(leaf);
+                },
+                NOWHERE,
+            ),
+            // two with one address, two that name each other, and this switch behind these two
+            (
+                2,
+                |all| all.extend([1, 2].map(|port| leaf_with_uplink(OTHER, json!(port)))),
+                "two UniFi devices",
+            ),
+            (
+                2,
+                |all| {
+                    all.push(leaf_with_uplink("00:11:22:33:44:BB", Value::Null));
+                    let mut second = leaf_with_uplink(LEAF, Value::Null);
+                    second["mac"] = json!("00:11:22:33:44:BB");
+                    all.push(second);
+                    all[0]["uplink"] = json!({ "uplink_mac": LEAF });
+                },
+                NOWHERE,
+            ),
+            // the record is no record
+            (
+                2,
+                |all| {
+                    let mut leaf = leaf_that_was_on(OTHER, 7);
+                    leaf["uplink"] = json!("example");
+                    all.push(leaf);
+                },
+                NOWHERE,
+            ),
+            // another port may belong to this one
+            (
+                2,
+                |all| all[0]["port_table"][2]["aggregated_by"] = json!("2"),
+                "which ports belong together",
+            ),
+            // it hangs on this switch, but where
+            (
+                2,
+                |all| all.push(leaf_with_uplink(SWITCH, Value::Null)),
+                "without saying where",
+            ),
+            (2, |all| all.push(leaf_with_uplink(LEAF, json!(1))), NOWHERE),
+            (
+                3,
+                |all| all[0]["port_overrides"][1]["stp_uplink"] = json!(true),
+                "the uplink of this switch",
+            ),
+            (
+                2,
+                |all| {
+                    all[0]["downlink_table"] = listed(json!(2));
+                    all.push(leaf("uci"));
+                },
+                "another UniFi device",
+            ),
+            // it stands above this switch and says that it hangs here all the same
+            (
+                2,
+                |all| {
+                    all[0]["uplink"] = json!({ "uplink_mac": OTHER, "uplink_remote_port": 3 });
+                    all[1]["uplink"] = json!({ "uplink_mac": SWITCH, "uplink_remote_port": 2 });
+                },
+                "another switch",
+            ),
+            // a device that is not in the list may itself hang here
+            (
+                2,
+                |all| all.push(leaf_with_uplink("00:11:22:33:44:99", json!(7))),
+                NOWHERE,
+            ),
+            // it has an uplink now, and it is not the last one
+            (
+                2,
+                |all| {
+                    let mut leaf = leaf_that_was_on(OTHER, 7);
+                    leaf["uplink"] = json!({ "uplink_mac": "unknown" });
+                    all.push(leaf);
+                },
+                NOWHERE,
+            ),
+            (
+                2,
+                |all| {
+                    let mut leaf = leaf("uap");
+                    leaf["mac"] = Value::Null;
+                    all.push(leaf);
+                    all[1]["downlink_table"] = json!([{ "port_idx": 1 }]);
+                },
+                NOWHERE,
+            ),
+            // on a member of the aggregate, that only the table or only the settings name
+            (
+                4,
+                |all| {
+                    all[0]["port_table"][2]["aggregated_by"] = json!(4);
+                    all[0]["downlink_table"] = listed(json!(3));
+                },
+                "another UniFi device",
+            ),
+            (
+                4,
+                |all| {
+                    all[0]["port_overrides"][2]["aggregate_members"] = json!([4, 2]);
+                    all[0]["downlink_table"] = listed(json!(2));
+                },
+                "another UniFi device",
+            ),
+        ];
+        for (number, change, words) in needs_it {
+            let handle = v11().edit_devices(change);
+            let mut args = port_args(number, json!({ "poe_mode": "off" }));
+            let (error, outcome) = failed(&handle, "update_switch_port", args.clone()).await;
+            assert!(error.contains(words), "{words}: {error}");
+            assert!(error.contains("confirm_uplink=true"), "{error}");
+            assert_eq!(outcome, "blocked");
+            assert!(handle.writes().is_empty());
+            args["confirm_uplink"] = json!(true);
+            call(&handle, "update_switch_port", args).await.unwrap();
+        }
+        let does_not: [fn(&mut Vec<Value>); 9] = [
+            |all| all[0]["downlink_table"] = listed(json!(3)),
+            |all| all.push(leaf_with_uplink(OTHER, json!(2))),
+            |all| all.push(leaf_that_was_on(OTHER, 2)),
+            // it hangs on the other one now
+            |all| {
+                let mut leaf = leaf_that_was_on(SWITCH, 2);
+                leaf["uplink"] = json!({ "uplink_mac": OTHER, "uplink_remote_port": 7 });
+                all.push(leaf);
+            },
+            // it does not say where, but the other switch does
+            |all| {
+                all[1]["downlink_table"] = listed(json!(7));
+                all.push(leaf("uap"));
+            },
+            // the network starts on these
+            |all| {
+                for (at, kind) in ["ugw", "usg", "ucg", "udm", "uxg", "uci"]
+                    .iter()
+                    .enumerate()
+                {
+                    let mut gateway = leaf(kind);
+                    gateway["mac"] = json!(format!("00:11:22:33:55:0{at}"));
+                    all.push(gateway);
+                }
+            },
+            // the router is of another make, and this switch hangs on the first one, or on the second
+            |all| {
+                all[0]["uplink"] = json!({ "uplink_mac": OTHER, "uplink_remote_port": 3 });
+                all[1]["uplink"] = json!({ "uplink_mac": "00:11:22:33:44:99" });
+            },
+            |all| {
+                all[0]["uplink"] = json!({ "uplink_mac": LEAF, "uplink_remote_port": 3 });
+                all.push(leaf_with_uplink(OTHER, json!(4)));
+                all[1]["uplink"] = Value::Null;
+            },
+            |all| {
+                all[0]["downlink_table"] = listed(json!(3));
+                all.push(leaf_with_uplink(SWITCH, Value::Null));
+            },
+        ];
+        for change in does_not {
+            let handle = v11().edit_devices(change);
+            let args = port_args(2, json!({ "poe_mode": "off" }));
+            call(&handle, "update_switch_port", args).await.unwrap();
+        }
+        let not_known: [fn(&mut Vec<Value>); 8] = [
+            |all| all[0]["mac"] = Value::Null,
+            |all| all[0]["downlink_table"] = Value::Null,
+            |all| all[0]["port_overrides"][2]["aggregate_members"] = json!("4-5"),
+            |all| all[0]["port_overrides"][2]["aggregate_members"] = json!([4, 99]),
+            |all| all[0]["port_overrides"][2]["op_mode"] = json!("aggregate"),
+            |all| all[0]["port_overrides"][2]["op_mode"] = json!("routed_aggregate"),
+            |all| all[0]["port_overrides"][2]["aggregate_members"] = json!([4, "5"]),
+            |all| all[0]["port_table"][2] = json!({ "aggregated_by": 4 }),
+        ];
+        for change in not_known {
+            let handle = v11().edit_devices(change);
+            let args = port_args(4, json!({ "poe_mode": "off", "confirm_uplink": true }));
+            let (error, outcome) = failed(&handle, "update_switch_port", args).await;
+            assert!(error.contains("does not say what hangs"), "{error}");
+            assert_eq!(outcome, "blocked");
+            assert!(handle.writes().is_empty());
+        }
+    }
+
+    /// `custom` tags every LAN that is not excluded, so every other one is named.
+    #[tokio::test]
+    async fn a_port_tags_exactly_the_named_networks() {
+        // the first and the last are the same network
+        let tagged = json!({ "tagged_network_ids": [NET, "net-guest", "net-vlan10"] });
+        let handle = v11().on_store(|ports| {
+            // some versions keep only the excluded ones
+            drop(
+                ports[1]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("tagged_networkconf_ids"),
+            )
+        });
+        let args = port_args(3, tagged.clone());
+        call(&handle, "update_switch_port", args.clone())
+            .await
+            .unwrap();
+        let requests = handle.requests();
+        let put = requests.iter().position(|r| r.method == "PUT").unwrap();
+        assert!(requests[put - 1].path.ends_with("/stat/device"));
+        let looks = |part: &[RecordedRequest]| {
+            let looks = part.iter().filter(|r| r.path.ends_with("/networkconf"));
+            looks.count()
+        };
+        // one look for all of them, and one after the write
+        assert_eq!((looks(&requests[..put]), looks(&requests[put..])), (1, 1));
+        let port = &handle.last_write_body()["port_overrides"][1];
+        assert_eq!(
+            *port,
+            json!({ "port_idx": 3, "name": "Camera", "poe_mode": "auto", "setting_preference": "auto",
+                "port_security_mac_address": [], "native_networkconf_id": "net-vlan20",
+                "forward": "customize", "tagged_vlan_mgmt": "custom",
+                "tagged_networkconf_ids": ["net-vlan10", "net-guest"],
+                "excluded_networkconf_ids": ["net-lan", "net-only", "net-twin-1", "net-twin-2"] })
+        );
+        let again = call(&handle, "update_switch_port", args).await;
+        assert!(again.unwrap_err().contains("nothing to change"));
+        // an empty list tags nothing
+        let none = port_args(3, json!({ "tagged_network_ids": [] }));
+        call(&handle, "update_switch_port", none).await.unwrap();
+        let excluded = &handle.last_write_body()["port_overrides"][1]["excluded_networkconf_ids"];
+        assert_eq!(excluded.as_array().unwrap().len(), 6);
+
+        let stored: [fn(&mut Value); 3] = [
+            |ports| {
+                drop(
+                    ports[1]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("excluded_networkconf_ids"),
+                )
+            },
+            |ports| ports[1]["excluded_networkconf_ids"] = json!(["net-lan"]),
+            |ports| ports[1]["tagged_networkconf_ids"] = json!(["net-guest"]),
+        ];
+        for change in stored {
+            let handle = v11().on_store(change);
+            let args = port_args(3, tagged.clone());
+            let (error, _) = failed(&handle, "update_switch_port", args).await;
+            assert!(error.contains("differ from the request: port 3"), "{error}");
+        }
+        // the only list of another port is gone
+        let handle = v11()
+            .edit_devices(|all| {
+                all[0]["port_overrides"][2] =
+                    json!({ "port_idx": 4, "tagged_networkconf_ids": ["net-guest"] })
+            })
+            .on_store(|ports| ports[2] = json!({ "port_idx": 4 }));
+        let (error, _) = failed(&handle, "update_switch_port", port_args(3, tagged)).await;
+        assert!(error.contains("differ from the request: port 4"), "{error}");
+    }
+
+    /// The settings of port 1 name port 5, the table of the switch does not know it yet.
+    #[tokio::test]
+    async fn a_member_of_an_aggregate_is_changed_at_its_lead() {
+        for (mode, is_member) in [("aggregate", true), ("switch", false)] {
+            let handle = v11().edit_devices(|all| {
+                all[0]["port_table"][4]["aggregated_by"] = json!(false);
+                all[0]["port_overrides"][0]["op_mode"] = json!(mode);
+            });
+            let args = port_args(5, json!({ "poe_mode": "off", "confirm_uplink": true }));
+            match call(&handle, "update_switch_port", args).await {
+                Err(error) => assert!(is_member && error.contains("change port 1 instead")),
+                Ok(_) => assert!(!is_member),
+            }
+            assert_eq!(handle.writes().len(), usize::from(!is_member));
+        }
+    }
+
+    /// The lists of a custom port belong to its native network and to both of its modes.
+    #[tokio::test]
+    async fn a_custom_port_is_changed_together_with_its_list() {
+        let tagged = json!({ "tagged_network_ids": ["net-guest"] });
+        for (args, is_fine) in [
+            (json!({ "native_vlan_id": 10 }), false),
+            (json!({ "forward": "all" }), false),
+            (json!({ "forward": "native" }), false),
+            (json!({ "tagged_vlan_mgmt": "auto" }), false),
+            (json!({ "tagged_vlan_mgmt": "block_all" }), false),
+            (
+                json!({ "native_vlan_id": 10, "tagged_network_ids": ["net-guest"] }),
+                true,
+            ),
+            (
+                json!({ "forward": "native", "tagged_vlan_mgmt": "block_all" }),
+                true,
+            ),
+            (json!({ "forward": "disabled" }), true),
+            (json!({ "poe_mode": "off" }), true),
+        ] {
+            let handle = v11();
+            call(&handle, "update_switch_port", port_args(3, tagged.clone()))
+                .await
+                .unwrap();
+            let result = call(&handle, "update_switch_port", port_args(3, args.clone())).await;
+            assert_eq!(result.is_ok(), is_fine, "{args}: {result:?}");
+            assert!(
+                is_fine
+                    || result
+                        .unwrap_err()
+                        .contains("name them in tagged_network_ids")
+            );
+            assert_eq!(handle.writes().len(), 1 + usize::from(is_fine), "{args}");
+        }
+    }
+
+    /// The port stores ids. What they stand for has to be the same before and after the write.
+    #[tokio::test]
+    async fn a_network_that_changes_during_the_write_is_told() {
+        let tagged = json!({ "tagged_network_ids": ["net-guest"] });
+        let changes: [fn(&mut Vec<Value>); 7] = [
+            |all| all.push(json!({ "_id": "net-late", "purpose": "corporate" })),
+            |all| all.push(json!({ "_id": "net-late", "purpose": "example-new-kind" })),
+            |all| all.push(json!({ "purpose": "corporate" })),
+            |all| all[3]["vlan"] = json!(31),
+            |all| all[3]["vlan_enabled"] = json!(false),
+            |all| all[3]["purpose"] = json!("wan"),
+            |all| drop(all.remove(3)),
+        ];
+        for args in [tagged.clone(), json!({ "native_vlan_id": 10 })] {
+            let mut handles = changes.map(|change| v11().on_write(change)).to_vec();
+            let not_read_again = [None, None, None, Some(Fault::NotDone(500))];
+            handles.push(v11().faults("GET", &not_read_again));
+            for handle in handles {
+                let args = port_args(3, args.clone());
+                let (error, outcome) = failed(&handle, "update_switch_port", args).await;
+                assert!(error.contains("the settings are stored, but"), "{error}");
+                assert!(error.contains("not certain what the port carries"));
+                assert_eq!(outcome, "error");
+                assert_eq!(handle.writes().len(), 1);
+            }
+        }
+        // an internet line is no LAN, and a call without a network does not look at them
+        let handle = v11().on_write(|all| all.push(json!({ "_id": "net-dsl", "purpose": "wan" })));
+        call(&handle, "update_switch_port", port_args(3, tagged))
+            .await
+            .unwrap();
+        let handle = v11().on_write(|all| drop(all.remove(3)));
+        let args = port_args(3, json!({ "poe_mode": "off" }));
+        call(&handle, "update_switch_port", args).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_port_is_tagged_with_something_that_is_not_known() {
+        let guest = json!({ "tagged_network_ids": ["net-guest"] });
+        for (number, args, words) in [
+            (
+                3,
+                json!({ "forward": "customize" }),
+                "need tagged_network_ids",
+            ),
+            (
+                3,
+                json!({ "tagged_vlan_mgmt": "custom" }),
+                "need tagged_network_ids",
+            ),
+            (3, json!({ "tagged_network_ids": ["net-none"] }), "0 LANs"),
+            (3, json!({ "tagged_network_ids": ["net-wan"] }), "0 LANs"),
+            (
+                3,
+                json!({ "tagged_network_ids": ["net-vlan20"] }),
+                "stays untagged",
+            ),
+            (
+                3,
+                json!({ "tagged_network_ids": ["net-guest"], "forward": "all" }),
+                "goes with forward=customize",
+            ),
+            (
+                3,
+                json!({ "tagged_network_ids": ["net-guest"], "tagged_vlan_mgmt": "block_all" }),
+                "goes with tagged_vlan_mgmt=custom",
+            ),
+            (
+                3,
+                json!({ "tagged_network_ids": vec!["net-guest"; 201] }),
+                "at most 200",
+            ),
+            (2, guest.clone(), "no native network"),
+        ] {
+            let handle = v11();
+            let result = call(&handle, "update_switch_port", port_args(number, args)).await;
+            let error = result.unwrap_err();
+            assert!(error.contains(words), "{words}: {error}");
+            assert!(handle.writes().is_empty(), "{words}");
+        }
+        type Case = (fn(&mut Vec<Value>), Value, &'static str);
+        let networks: [Case; 9] = [
+            (|all| all[3]["vlan"] = Value::Null, guest.clone(), "0 LANs"),
+            (|all| all[3]["vlan"] = json!("abc"), guest.clone(), "0 LANs"),
+            (
+                |all| all[3]["vlan_enabled"] = Value::Null,
+                guest.clone(),
+                "0 LANs",
+            ),
+            (
+                |all| all[0]["_id"] = Value::Null,
+                guest.clone(),
+                "without an id",
+            ),
+            (
+                |all| all[0]["_id"] = json!(""),
+                guest.clone(),
+                "without an id",
+            ),
+            (
+                |all| all[0]["_id"] = Value::Null,
+                json!({ "native_vlan_id": 1 }),
+                "without an id",
+            ),
+            (
+                |all| all.push(all[0].clone()),
+                guest.clone(),
+                "lists a network twice",
+            ),
+            (
+                |all| all[0]["purpose"] = json!("example-new-kind"),
+                guest.clone(),
+                "not known here",
+            ),
+            (
+                |all| all[0]["purpose"] = Value::Null,
+                guest.clone(),
+                "not known here",
+            ),
+        ];
+        for (change, args, words) in networks {
+            let handle = v11().edit_networks(change);
+            let result = call(&handle, "update_switch_port", port_args(3, args)).await;
+            let error = result.unwrap_err();
+            assert!(error.contains(words), "{words}: {error}");
+            let is_said = error.contains("nothing was sent") || words == "0 LANs";
+            assert!(is_said && handle.writes().is_empty(), "{error}");
+        }
+        let handle = v11().edit_devices(|all| {
+            all[0]["port_overrides"][1]["native_networkconf_id"] = json!("net-gone");
+        });
+        let result = call(&handle, "update_switch_port", port_args(3, guest)).await;
+        assert!(result.unwrap_err().contains("no native network"));
+        assert!(handle.writes().is_empty());
+    }
+
     #[tokio::test]
     async fn a_port_has_a_profile_or_vlan_settings() {
         for (number, args, is_fine) in [
@@ -967,6 +1647,12 @@ mod tests {
             assert_eq!(result.is_ok(), is_fine, "{args}: {result:?}");
             assert_eq!(handle.writes().len(), usize::from(is_fine), "{args}");
         }
+        // an empty list is no setting
+        let handle = v11().edit_devices(|all| {
+            all[0]["port_overrides"][2]["excluded_networkconf_ids"] = json!([]);
+        });
+        let args = port_args(4, json!({ "poe_mode": "off" }));
+        call(&handle, "update_switch_port", args).await.unwrap();
     }
 
     #[tokio::test]
